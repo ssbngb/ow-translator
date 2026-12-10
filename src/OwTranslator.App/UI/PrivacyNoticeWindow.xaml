@@ -1,0 +1,65 @@
+<Window x:Class="OwTranslator.App.UI.PrivacyNoticeWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="clr-namespace:OwTranslator.App.UI"
+        Title="OW Translator"
+        Icon="pack://application:,,,/Resources/app.ico"
+        Width="520"
+        SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize"
+        Background="{DynamicResource BgDeepBrush}"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        FontFamily="{StaticResource AppFontFamily}">
+    <Grid Margin="28,26,28,24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" HorizontalAlignment="Center" Margin="0,0,0,22">
+            <ui:OwLogoMark Width="68" Height="68" HorizontalAlignment="Center" Margin="0,0,0,12" />
+            <TextBlock Text="欢迎使用 OW Translator" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" />
+            <TextBlock Text="零入侵反作弊安全 · 透明数据隐私说明" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="13" Margin="0,4,0,0" HorizontalAlignment="Center" />
+        </StackPanel>
+
+        <Border Grid.Row="1" Style="{StaticResource InsetGroupCard}" Margin="0,0,0,22">
+            <StackPanel>
+                <StackPanel Margin="18,14,18,13">
+                    <TextBlock Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" FontSize="13.5" Text="永不离机的数据" />
+                    <TextBlock Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"
+                               Text="截图、OCR 图像、选区坐标与结构化前缀 [玩家名]: 均仅在本机处理，绝不上传。" />
+                </StackPanel>
+                <Border Style="{StaticResource FullDivider}" />
+                <StackPanel Margin="18,13,18,13">
+                    <TextBlock Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" FontSize="13.5" Text="远端翻译发送范围" />
+                    <TextBlock Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"
+                               Text="非离线模式下仅经 HTTPS 发送剥离前缀后的正文或回话输入（正文内手打提及的人名如 heal Kim99 会随正文外发）。" />
+                </StackPanel>
+                <Border Style="{StaticResource FullDivider}" />
+                <StackPanel Margin="18,13,18,13">
+                    <TextBlock Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" FontSize="13.5" Text="通道与故障降级" />
+                    <TextBlock Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"
+                               Text="免费模式默认走 Bing Web / MyMemory（5,000 字/天）/ 可选 Google；AI 模式默认开启故障降级至免费链（可关闭严格单通道），随时可切「纯本地离线」。" />
+                </StackPanel>
+                <Border Style="{StaticResource FullDivider}" />
+                <StackPanel Margin="18,13,18,14">
+                    <TextBlock Foreground="{DynamicResource AccentGreenTextBrush}" FontWeight="SemiBold" FontSize="13.5" Text="反作弊零风险承诺" />
+                    <TextBlock Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"
+                               Text="零注入、零读内存、零模拟按键（安全剪贴板回话），API Key 通过 DPAPI 本地加密保存。" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <Button Grid.Column="0" Style="{StaticResource SecondaryButton}" Height="40" Content="先进入主页" Click="EnterMainButton_Click" />
+            <Button Grid.Column="2" Style="{StaticResource PrimaryButton}" Height="40" Content="去框选聊天区域" Click="CalibrateNowButton_Click" />
+        </Grid>
+    </Grid>
+</Window>

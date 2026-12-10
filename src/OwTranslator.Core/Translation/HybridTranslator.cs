@@ -1,0 +1,76 @@
+using OwTranslator.Core.Models;
+
+namespace OwTranslator.Core.Translation;
+
+public sealed class HybridTranslator : ITranslator
+{
+    private static readonly TimeSpan MaxRemoteBudget = TimeSpan.FromSeconds(3);
+    private readonly PolicyGate gate;
+    private readonly GlossaryStore glossary;
+    private readonly TimeProvider clock;
+    private readonly RemoteTranslationSession session;
+    private readonly OpenAiCompatibleTranslator ai;
+    private readonly FallbackFreeTranslator free;
+
+    public event Action<ProviderObservation>? ProviderObserved
+    {
+        add => session.Observed += value;
+        remove => session.Observed -= value;
+    }
+
+    public HybridTranslator(PolicyGate gate, GlossaryStore glossary, TimeProvider? timeProvider = null)
+    {
+        this.gate = gate;
+        this.glossary = glossary;
+        clock = timeProvider ?? TimeProvider.System;
+        session = new(gate, clock);
+        ai = new(gate);
+        free = new(gate, clock, session);
+    }
+
+    public async Task<TranslationResult?> TranslateAsync(TranslationRequest request, TimeSpan remaining, CancellationToken ct)
+    {
+        long started = clock.GetTimestamp();
+        ct.ThrowIfCancellationRequested();
+        var snapshot = gate.Snapshot;
+        if (snapshot.Generation != request.PolicyGeneration || !gate.IsCurrent(request.PolicyGeneration, request.TimelineEpoch))
+            throw new OperationCanceledException("Translation policy or timeline changed.");
+        if (remaining <= TimeSpan.Zero || string.IsNullOrWhiteSpace(request.Text) ||
+            request.TargetLang is DetectedLanguage.Unknown or DetectedLanguage.Mixed) return null;
+
+        var terms = glossary.Snapshot;
+        if (terms.TryTranslate(request.Text, request.SourceLang, request.TargetLang, out var direct))
+        {
+            if (!gate.IsCurrent(request.PolicyGeneration, request.TimelineEpoch)) throw new OperationCanceledException();
+            return new(direct, ProviderId.LocalGlossary);
+        }
+        var config = snapshot.Config;
+        if (config.TranslationMode == TranslationMode.LocalOnly) return null;
+        using var budget = new TranslationBudget(clock, started, remaining < MaxRemoteBudget ? remaining : MaxRemoteBudget, ct);
+        if (config.TranslationMode == TranslationMode.Ai)
+        {
+            var cached = session.FindCached(ai, request, config, terms, budget, ct);
+            if (cached != null) return cached;
+            var result = await session.AttemptAsync(ai, request, config, terms, null, budget, ct).ConfigureAwait(false);
+            if (result != null || !config.AllowAiFallback) return result;
+        }
+        var freeCached = free.FindCached(request, config, terms, budget, ct);
+        if (freeCached != null) return freeCached;
+        return await free.TranslateAsync(request, config, terms, budget, ct).ConfigureAwait(false);
+    }
+
+    public async Task<bool> TestConnectivityAsync(CancellationToken ct = default)
+    {
+        long started = clock.GetTimestamp();
+        var snapshot = gate.Snapshot;
+        var config = snapshot.Config;
+        if (config.TranslationMode == TranslationMode.LocalOnly)
+            throw new InvalidOperationException("Connectivity testing is disabled in local-only mode.");
+        RemoteTranslator primary = config.TranslationMode == TranslationMode.Ai ? ai : free.Primary;
+        var probe = new TranslationRequest("Hello", DetectedLanguage.English, DetectedLanguage.Chinese,
+            TranslationDirection.Incoming, snapshot.Generation);
+        using var budget = new TranslationBudget(clock, started, primary.Timeout, ct);
+        return await session.AttemptAsync(primary, probe, config, glossary.Snapshot, null,
+            budget, ct, probe: true).ConfigureAwait(false) != null;
+    }
+}

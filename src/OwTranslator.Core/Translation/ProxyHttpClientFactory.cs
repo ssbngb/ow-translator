@@ -1,0 +1,58 @@
+using System.Net;
+using System.Text.RegularExpressions;
+using OwTranslator.Core.Models;
+
+namespace OwTranslator.Core.Translation;
+
+public static partial class ProxyHttpClientFactory
+{
+    // Uri canonicalizes alternate IPv4 forms (127.1, hexadecimal, decimal).
+    // Check the configured authority as written before allowing cleartext.
+    [GeneratedRegex(@"^http://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:[/\?#]|$)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CleartextLoopback();
+
+    internal static bool IsSafeDestination(Uri uri) =>
+        uri.IsAbsoluteUri && uri.Host.Length > 0 && uri.UserInfo.Length == 0 && uri.Fragment.Length == 0 &&
+        !uri.OriginalString.Contains('\\') && (uri.Scheme == Uri.UriSchemeHttps ||
+        (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback && CleartextLoopback().IsMatch(uri.OriginalString)));
+
+    internal static Uri ValidateApiBase(string value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || !IsSafeDestination(uri) || uri.Query.Length > 0)
+            throw new ArgumentException("The API base must be an HTTPS endpoint or an explicit HTTP loopback endpoint.");
+        return uri;
+    }
+
+    internal static void ValidateProxy(ProxyConfig proxy)
+    {
+        ArgumentNullException.ThrowIfNull(proxy);
+        if (proxy.Mode is ProxyMode.Direct or ProxyMode.System) return;
+        string expectedScheme = proxy.Mode switch
+        {
+            ProxyMode.Http => "http",
+            ProxyMode.Socks5 => "socks5",
+            _ => throw new ArgumentException("Unknown proxy mode.")
+        };
+        if (proxy.Address is not { IsAbsoluteUri: true } address || address.Scheme != expectedScheme ||
+            address.Host.Length == 0 || address.AbsolutePath != "/" || address.Query.Length > 0 ||
+            address.Fragment.Length > 0)
+            throw new ArgumentException("The proxy address must match its selected proxy mode.");
+    }
+
+    public static SocketsHttpHandler CreateHandler(Uri destination, ProxyConfig proxy)
+    {
+        if (!IsSafeDestination(destination)) throw new ArgumentException("Unsafe transport destination.", nameof(destination));
+        ValidateProxy(proxy);
+        bool useProxy = !destination.IsLoopback && proxy.Mode != ProxyMode.Direct;
+        return new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            UseProxy = useProxy,
+            Proxy = useProxy && proxy.Mode is ProxyMode.Http or ProxyMode.Socks5 ? new WebProxy(proxy.Address!) : null,
+            AutomaticDecompression = DecompressionMethods.All,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+        };
+    }
+}

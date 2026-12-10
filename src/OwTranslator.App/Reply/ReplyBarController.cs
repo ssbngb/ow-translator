@@ -1,0 +1,255 @@
+using System.Net.Http;
+using OwTranslator.Core.Models;
+using OwTranslator.Core.Parsing;
+using OwTranslator.Core.Translation;
+
+namespace OwTranslator.App.Reply;
+
+public enum ReplyBarState { Hidden, Editing, Translating, TranslationFailed, Copying, ClipboardFailed, CopiedToast }
+
+public sealed record ReplyBarSnapshot(long SessionId, ReplyBarState State, ForegroundState ForegroundState,
+    string Draft, string? RetryText, DetectedLanguage AutoTarget)
+{
+    public bool IsVisible => State != ReplyBarState.Hidden;
+}
+
+public sealed class ReplyBarController(ITranslator translator, IReplyClipboard clipboard, IForegroundWindowService foreground,
+    Func<long> policyGeneration, Action<string, long> recordCopiedReply, Func<long> nowMs, TimeProvider clock) : IDisposable
+{
+    private readonly object sync = new();
+    private ReplyBarState state;
+    private ForegroundState foregroundState = ForegroundState.ExternalForeground;
+    private ForegroundState previousForeground = ForegroundState.ExternalForeground;
+    private DetectedLanguage autoTarget = DetectedLanguage.English;
+    private nint previousHwnd, window;
+    private string draft = "";
+    private string? retryText;
+    private long session;
+    private CancellationTokenSource? sessionCts;
+    private ITimer? toast;
+    private bool disposed;
+
+    public event Action<ReplyBarSnapshot>? StateChanged;
+    public ReplyBarSnapshot Snapshot
+    {
+        get { lock (sync) return new(session, state, foregroundState, draft, retryText, autoTarget); }
+    }
+
+    public void SetWindowHandle(nint hwnd) { lock (sync) window = hwnd; }
+
+    public void SetForegroundState(ForegroundState value)
+    {
+        lock (sync)
+        {
+            if (disposed || foregroundState == value) return;
+            foregroundState = value;
+        }
+        Publish();
+    }
+
+    public void SetLastSpeakerLanguage(DetectedLanguage language)
+    {
+        if (language is not (DetectedLanguage.English or DetectedLanguage.Korean or DetectedLanguage.Japanese)) return;
+        lock (sync)
+        {
+            if (disposed || autoTarget == language) return;
+            autoTarget = language;
+        }
+        Publish();
+    }
+
+    public void Open(nint previousHwnd)
+    {
+        CancellationTokenSource? old;
+        lock (sync)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            old = RenewSession(open: true);
+            if (previousHwnd != window || this.previousHwnd == 0)
+            {
+                this.previousHwnd = previousHwnd;
+                previousForeground = foregroundState;
+            }
+            if (window != 0 && foreground.GetForegroundWindow() == window)
+                foregroundState = ForegroundState.ReplyBarForeground;
+            state = retryText == null ? ReplyBarState.Editing : ReplyBarState.ClipboardFailed;
+        }
+        Cancel(old);
+        Publish();
+    }
+
+    public void SetDraft(string text)
+    {
+        lock (sync)
+        {
+            if (state is not (ReplyBarState.Editing or ReplyBarState.TranslationFailed or ReplyBarState.ClipboardFailed)
+                || draft == text) return;
+            draft = text;
+            retryText = null;
+            state = ReplyBarState.Editing;
+        }
+        Publish();
+    }
+
+    public async Task SubmitAsync(string inputText, DetectedLanguage? explicitTarget = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(inputText);
+        if (explicitTarget is DetectedLanguage.Mixed or DetectedLanguage.Unknown)
+            throw new ArgumentOutOfRangeException(nameof(explicitTarget));
+        CancellationTokenSource? old;
+        CancellationToken token;
+        long id;
+        DetectedLanguage target;
+        lock (sync)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (state == ReplyBarState.Hidden) throw new InvalidOperationException("Open the reply bar before submitting.");
+            old = RenewSession(open: true);
+            token = sessionCts!.Token;
+            id = session;
+            state = ReplyBarState.Translating;
+            draft = inputText;
+            retryText = null;
+            target = explicitTarget ?? autoTarget;
+        }
+        Cancel(old);
+        Publish();
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            var request = new TranslationRequest(inputText, LanguageDetector.Analyze(inputText).Language, target,
+                TranslationDirection.Outgoing, policyGeneration());
+            var result = await translator.TranslateAsync(request, TimeSpan.FromSeconds(3), token).ConfigureAwait(false);
+            lock (sync)
+            {
+                if (!IsCurrent(id)) return;
+                retryText = string.IsNullOrWhiteSpace(result?.Text) ? null : result.Text;
+                state = retryText == null ? ReplyBarState.TranslationFailed : ReplyBarState.Copying;
+            }
+            Publish();
+            if (result != null && !string.IsNullOrWhiteSpace(result.Text))
+                await CopyAsync(id, result.Text, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or TimeoutException)
+        {
+            lock (sync)
+            {
+                if (!IsCurrent(id)) return;
+                state = ReplyBarState.TranslationFailed;
+            }
+            Publish();
+        }
+    }
+
+    public Task RetryCopy()
+    {
+        string text;
+        long id;
+        CancellationToken token;
+        lock (sync)
+        {
+            if (state != ReplyBarState.ClipboardFailed || retryText == null) return Task.CompletedTask;
+            state = ReplyBarState.Copying;
+            text = retryText;
+            id = session;
+            token = sessionCts!.Token;
+        }
+        Publish();
+        return CopyAsync(id, text, token);
+    }
+
+    private async Task CopyAsync(long id, string text, CancellationToken ct)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            Task? wait = null;
+            lock (sync)
+            {
+                if (!IsCurrent(id) || state != ReplyBarState.Copying) return;
+                // Session validation and the irreversible write are serialized with Esc, open and resubmit.
+                var write = clipboard.TrySetText(window, text);
+                if (write == ClipboardWriteResult.Success)
+                {
+                    recordCopiedReply(text, nowMs());
+                    draft = "";
+                    retryText = null;
+                    state = ReplyBarState.CopiedToast;
+                    toast = clock.CreateTimer(_ => Close(id, external: false), null,
+                        TimeSpan.FromSeconds(1), Timeout.InfiniteTimeSpan);
+                }
+                else if (write == ClipboardWriteResult.Busy && attempt < 3)
+                    wait = Task.Delay(TimeSpan.FromMilliseconds(20), clock, ct);
+                else state = ReplyBarState.ClipboardFailed;
+            }
+            if (wait == null) { Publish(); return; }
+            try { await wait.ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+        }
+    }
+
+    public void CancelByEsc() => Close(null, external: false);
+    public void OnExternalDeactivate() => Close(null, external: true);
+
+    private void Close(long? toastSession, bool external)
+    {
+        CancellationTokenSource? old;
+        lock (sync)
+        {
+            if (disposed || state == ReplyBarState.Hidden ||
+                (toastSession.HasValue && (session != toastSession || state != ReplyBarState.CopiedToast))) return;
+            old = RenewSession(open: false);
+            state = ReplyBarState.Hidden;
+            if (external) foregroundState = ForegroundState.ExternalForeground;
+            else
+            {
+                draft = "";
+                retryText = null;
+                if (window != 0 && previousHwnd != 0 && foreground.GetForegroundWindow() == window)
+                    foreground.TrySetForegroundWindow(previousHwnd);
+                var active = foreground.GetForegroundWindow();
+                foregroundState = active != 0 && active == previousHwnd ? previousForeground :
+                    active != 0 && active == window ? ForegroundState.ReplyBarForeground : ForegroundState.ExternalForeground;
+            }
+            previousHwnd = 0;
+        }
+        Cancel(old);
+        Publish();
+    }
+
+    private bool IsCurrent(long id) => !disposed && session == id && state != ReplyBarState.Hidden;
+
+    private CancellationTokenSource? RenewSession(bool open)
+    {
+        session++;
+        toast?.Dispose();
+        toast = null;
+        var old = sessionCts;
+        sessionCts = open ? new() : null;
+        return old;
+    }
+
+    private static void Cancel(CancellationTokenSource? source)
+    {
+        if (source == null) return;
+        try { source.Cancel(); }
+        finally { source.Dispose(); }
+    }
+
+    private void Publish() => StateChanged?.Invoke(Snapshot);
+
+    public void Dispose()
+    {
+        CancellationTokenSource? old;
+        lock (sync)
+        {
+            if (disposed) return;
+            disposed = true;
+            old = RenewSession(open: false);
+            state = ReplyBarState.Hidden;
+            draft = "";
+            retryText = null;
+        }
+        Cancel(old);
+    }
+}

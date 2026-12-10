@@ -1,0 +1,214 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using OwTranslator.Core.Models;
+using OwTranslator.Core.Pipeline;
+using OwTranslator.Ocr.Imaging;
+using OwTranslator.Ocr.OneOcr;
+using OwTranslator.Ocr.WinOcr;
+
+namespace OwTranslator.Ocr.Smoke;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        if (args is ["--free-chain"]) return FreeChainSmoke.RunAsync().GetAwaiter().GetResult();
+        if (args is ["--pipe-peer", var name]) return PipeBenchmark.RunPeer(name).GetAwaiter().GetResult();
+        if (args is ["--job-owner", var exe, var cache])
+            return RunJobOwner(exe, cache).GetAwaiter().GetResult();
+        if (args.Length != 1 || !File.Exists(args[0]))
+        {
+            Console.Error.WriteLine("Pass the path of the built OwTranslator.App.exe.");
+            return 2;
+        }
+        var frames = Enumerable.Range(0, 10).Select(RenderChat).ToArray();
+        Console.WriteLine($"10 synthetic EN/KO/JA/ZH frames, 501x251 BGRA, stride=2016, padding=12, scale=1.5");
+        return Run(Path.GetFullPath(args[0]), frames).GetAwaiter().GetResult();
+    }
+
+    private static CaptureFrame RenderChat(int index)
+    {
+        const int width = 501, height = 251, stride = 2016;
+        var visual = new DrawingVisual();
+        using (var graphics = visual.RenderOpen())
+        {
+            graphics.DrawRectangle(Brushes.Black, null, new Rect(0, 0, width, height));
+            (string Font, string Text)[] rows = [
+                ("Segoe UI", "[Mercy]: I need healing"),
+                ("Malgun Gothic", "[Ana]: 힐 좀 주세요"),
+                ("Yu Gothic", "[Genji]: 回復をお願いします"),
+                ("Microsoft YaHei UI", "[Mei]: 请保护队友")
+            ];
+            for (int i = 0; i < rows.Length; i++)
+            {
+                var text = new FormattedText(rows[i].Text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                    new Typeface(rows[i].Font), 26, Brushes.White, 1);
+                graphics.DrawText(text, new Point(12 + index, 10 + i * 56));
+            }
+        }
+        var bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(visual);
+        byte[] data = new byte[stride * height];
+        Array.Fill(data, (byte)0xa5);
+        bitmap.CopyPixels(data, stride, 0);
+        return new(width, height, stride, data, index, 0, 0);
+    }
+
+    private static async Task<int> Run(string exe, CaptureFrame[] frames)
+    {
+        CaptureFrame frame = frames[0];
+        bool passed = true;
+        for (int i = 0; i < 100; i++) TextPresenceHeuristic.HasBrightTextBand(frame);
+        const int iterations = 2000;
+        var heuristic = Stopwatch.StartNew();
+        int hits = 0;
+        for (int i = 0; i < iterations; i++)
+            if (TextPresenceHeuristic.HasBrightTextBand(frame)) hits++;
+        Console.WriteLine($"Bright text heuristic {heuristic.Elapsed.TotalMilliseconds / iterations:F4} ms/frame, {hits}/{iterations} hits");
+        string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "OWTranslator", "oneocr", "smoke-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(cache);
+        try
+        {
+            await PipeBenchmark.Measure(frames);
+            var locator = CreateLocator(exe, cache);
+            using var client = new OneOcrWorkerClient(exe, locator);
+            var timer = Stopwatch.StartNew();
+            await client.StartAsync();
+            Console.WriteLine($"OneOCR startup {timer.Elapsed.TotalMilliseconds:F1} ms; state={client.State}");
+            if (client.State != OcrEngineState.Ready) throw new InvalidOperationException(client.LastFailure);
+            var manifest = JsonSerializer.Deserialize<OneOcrRuntime>(File.ReadAllBytes(Path.Combine(cache, "active-manifest.json")))
+                ?? throw new InvalidDataException("Empty runtime manifest.");
+            Console.WriteLine($"Isolated runtime version={manifest.PackageVersion}, fingerprint={manifest.Fingerprint}, directory={manifest.DirectoryPath}");
+            await MeasureRecognition(client, frames);
+            await VerifyJobLifetime(exe, cache);
+            await FaultSmoke.Verify(exe, client, locator, manifest.Fingerprint, frame);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("OneOCR smoke failed: " + ex);
+            passed = false;
+        }
+        finally { Directory.Delete(cache, recursive: true); }
+
+        try
+        {
+            var probe = new WindowsMediaOcrEngine([]);
+            Console.WriteLine("WinRT installed: " + string.Join(", ", probe.AvailableLanguages));
+            if (probe.AvailableLanguages.Count == 0) throw new InvalidOperationException("No installed OCR languages.");
+            foreach (var language in probe.AvailableLanguages)
+            {
+                var windows = new WindowsMediaOcrEngine([language]);
+                var timer = Stopwatch.StartNew();
+                var lines = await windows.RecognizeAsync(frame, 1.5);
+                Console.WriteLine($"WinRT {language} {timer.Elapsed.TotalMilliseconds:F1} ms; state={windows.State}");
+                PrintLines(lines, frame);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("WinRT smoke failed: " + ex);
+            passed = false;
+        }
+        return passed ? 0 : 1;
+    }
+
+    // Use the locator's test constructor so every job and injected failure shares only this run's cache.
+    [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
+    private static extern OneOcrRuntimeLocator NewLocator(string manualDirectory, string cache);
+
+    private static OneOcrRuntimeLocator CreateLocator(string exe, string cache) =>
+        NewLocator(Path.Combine(Path.GetDirectoryName(exe)!, "runtimes", "oneocr"), cache);
+
+    private static async Task MeasureRecognition(OneOcrWorkerClient client, CaptureFrame[] frames)
+    {
+        using var harness = Process.GetCurrentProcess();
+        using var worker = Process.GetProcessById(client.WorkerProcessId!.Value);
+        PrintLines(await client.RecognizeAsync(frames[0], 1.5), frames[0]);
+        var latency = new double[frames.Length];
+        var harnessMemory = new double[frames.Length];
+        var workerMemory = new double[frames.Length];
+        var transcripts = new Dictionary<string, int>();
+        for (int i = 0; i < frames.Length; i++)
+        {
+            long start = Stopwatch.GetTimestamp();
+            var lines = await client.RecognizeAsync(frames[i], 1.5);
+            latency[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            PrintLines(lines, frames[i], print: false);
+            string transcript = string.Join(" | ", lines.Select(line => line.Text));
+            transcripts[transcript] = transcripts.GetValueOrDefault(transcript) + 1;
+            harnessMemory[i] = ProcessMetrics.PrivateWorkingSetMiB(harness);
+            workerMemory[i] = ProcessMetrics.PrivateWorkingSetMiB(worker);
+        }
+        Report("OneOCR end-to-end including pipe, preprocessing and inference", latency, "ms");
+        Report($"Smoke harness PID {harness.Id} private working set after each frame", harnessMemory, "MiB");
+        Report($"Published worker PID {worker.Id} private working set after each frame", workerMemory, "MiB");
+        foreach (var (transcript, count) in transcripts)
+            Console.WriteLine($"Timed frames ({count}/{frames.Length}): {transcript}");
+    }
+
+    internal static void Report(string label, double[] values, string unit)
+    {
+        var sorted = values.Order().ToArray();
+        double Quantile(double p) => sorted[(int)Math.Ceiling(p * sorted.Length) - 1];
+        Console.WriteLine($"{label} [{unit}] n={values.Length} mean={values.Average():F3} P50={Quantile(.5):F3} P95={Quantile(.95):F3} (nearest rank) samples=[{string.Join(", ", values.Select(v => v.ToString("F3", CultureInfo.InvariantCulture)))}]");
+    }
+
+    internal static void PrintLines(IReadOnlyList<OcrLine> lines, CaptureFrame frame, bool print = true)
+    {
+        if (lines.Count == 0) throw new InvalidDataException("OCR returned no lines for the chat image.");
+        foreach (var line in lines)
+        {
+            var b = line.BBox;
+            if (b.IsEmpty || b.Left < 0 || b.Top < 0 || b.Right > frame.Width || b.Bottom > frame.Height)
+                throw new InvalidDataException("Line outside the source image.");
+            if (print) Console.WriteLine($"  {line.Text}  [{b.Left:F1},{b.Top:F1},{b.Right:F1},{b.Bottom:F1})");
+        }
+    }
+
+    private static async Task<int> RunJobOwner(string exe, string cache)
+    {
+        using var client = new OneOcrWorkerClient(exe, CreateLocator(exe, cache));
+        await client.StartAsync();
+        if (client.State != OcrEngineState.Ready) return 1;
+        Console.WriteLine(client.WorkerProcessId);
+        Console.Out.Flush();
+        await Task.Delay(Timeout.Infinite);
+        return 0;
+    }
+
+    private static async Task VerifyJobLifetime(string exe, string cache)
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!)
+        {
+            UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true
+        };
+        start.ArgumentList.Add("--job-owner");
+        start.ArgumentList.Add(exe);
+        start.ArgumentList.Add(cache);
+        using var owner = Process.Start(start)!;
+        try
+        {
+            var id = await owner.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            if (!int.TryParse(id, out int pid)) throw new IOException("The child did not publish a ready worker PID.");
+            using var worker = Process.GetProcessById(pid);
+            if (worker.HasExited) throw new IOException("The worker exited before its owner.");
+            owner.Kill(entireProcessTree: false);
+            await worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
+            Console.WriteLine($"Job Object: worker {pid} exited after owner {owner.Id} was killed.");
+        }
+        finally
+        {
+            if (!owner.HasExited) owner.Kill(entireProcessTree: true);
+        }
+    }
+}

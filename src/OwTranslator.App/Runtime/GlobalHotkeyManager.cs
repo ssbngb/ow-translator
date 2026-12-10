@@ -1,0 +1,198 @@
+using System.ComponentModel;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using OwTranslator.Core.Models;
+
+[assembly: InternalsVisibleTo("OwTranslator.Core.Tests")]
+
+namespace OwTranslator.App.Runtime;
+
+public enum HotkeyAction { Reply, Calibrate, Pause, ToggleOverlay }
+public readonly record struct HotkeyChord(uint Modifiers, uint VirtualKey);
+
+internal interface IHotkeyRegistrar
+{
+    int Register(nint hwnd, int id, HotkeyChord chord);
+    int Unregister(nint hwnd, int id);
+}
+
+/// <summary>Bind, rebind and dispose on the thread that owns the HWND. Handle WM_HOTKEY via TryGetAction.</summary>
+public sealed class GlobalHotkeyManager : IDisposable
+{
+    public const int WmHotkey = 0x0312;
+    private const uint Alt = 1, Control = 2, Shift = 4, Win = 8;
+
+    private readonly nint hwnd;
+    private readonly IHotkeyRegistrar registrar;
+    private readonly int ownerThread = Environment.CurrentManagedThreadId;
+    private readonly HashSet<HotkeyChord> registered = [];
+    private Dictionary<int, HotkeyAction> actions = [];
+    private bool disposed;
+
+    public GlobalHotkeyManager(nint hwnd) : this(hwnd, new Win32Registrar()) { }
+
+    internal GlobalHotkeyManager(nint hwnd, IHotkeyRegistrar registrar)
+    {
+        if (hwnd == 0) throw new ArgumentException("A message-receiving window handle is required.", nameof(hwnd));
+        this.hwnd = hwnd;
+        this.registrar = registrar;
+    }
+
+    public static bool TryParse(string? text, out HotkeyChord chord, out string? error)
+    {
+        chord = default;
+        string[] parts = (text ?? "").Split('+', StringSplitOptions.TrimEntries);
+        uint modifiers = 0;
+        for (int i = 0; i < parts.Length - 1; i++)
+        {
+            uint flag = parts[i].ToUpperInvariant() switch
+            {
+                "ALT" => Alt, "CTRL" or "CONTROL" => Control, "SHIFT" => Shift, "WIN" => Win, _ => 0
+            };
+            if (flag == 0 || (modifiers & flag) != 0)
+            {
+                error = $"Invalid or repeated modifier '{parts[i]}' in '{text}'.";
+                return false;
+            }
+            modifiers |= flag;
+        }
+        uint key = ParseVirtualKey(parts[^1]);
+        if (key is 0 or 0x7b)
+        {
+            error = key == 0x7b ? "F12 is reserved by Windows for the debugger." : $"Unsupported key in '{text}'.";
+            return false;
+        }
+        chord = new(modifiers, key);
+        error = null;
+        return true;
+    }
+
+    private static uint ParseVirtualKey(string name)
+    {
+        if (name.Any(c => c > 127)) return 0;
+        string key = name.ToUpperInvariant();
+        if (key.Length == 1 && char.IsAsciiLetterOrDigit(key[0])) return key[0];
+        if (key.Length >= 2 && key[0] == 'F' && key[1] != '0' && uint.TryParse(key.AsSpan(1),
+            NumberStyles.None, CultureInfo.InvariantCulture, out uint number) && number is >= 1 and <= 24)
+            return 0x70 + number - 1;
+        return key switch
+        {
+            "ESC" or "ESCAPE" => 0x1b, "TAB" => 0x09, "ENTER" or "RETURN" => 0x0d,
+            "SPACE" => 0x20, "PAGEUP" => 0x21, "PAGEDOWN" => 0x22, "END" => 0x23,
+            "HOME" => 0x24, "LEFT" => 0x25, "UP" => 0x26, "RIGHT" => 0x27, "DOWN" => 0x28,
+            "INSERT" => 0x2d, "DELETE" => 0x2e, "BACKSPACE" => 0x08, _ => 0
+        };
+    }
+
+    // The ID belongs to the chord, so swapping actions needs no unregister/register gap.
+    private static int Id(HotkeyChord chord) => 0x2000 + (int)((chord.Modifiers << 8) | chord.VirtualKey);
+
+    public bool TryRebind(HotkeySettings settings, out string? error)
+    {
+        CheckThread();
+        ObjectDisposedException.ThrowIf(disposed, this);
+        var requested = new Dictionary<HotkeyChord, (HotkeyAction Action, string Text)>();
+        (HotkeyAction Action, string Text)[] bindings = [
+            (HotkeyAction.Reply, settings.Reply), (HotkeyAction.Calibrate, settings.Calibrate),
+            (HotkeyAction.Pause, settings.Pause), (HotkeyAction.ToggleOverlay, settings.ToggleOverlay)];
+        foreach (var binding in bindings)
+        {
+            if (!TryParse(binding.Text, out var chord, out error)) return false;
+            if (!requested.TryAdd(chord, binding))
+            {
+                error = $"'{binding.Text}' is assigned to both {requested[chord].Action} and {binding.Action}.";
+                return false;
+            }
+        }
+
+        var added = new List<HotkeyChord>();
+        foreach (var (chord, binding) in requested)
+        {
+            if (registered.Contains(chord)) continue;
+            int code = registrar.Register(hwnd, Id(chord), chord);
+            if (code != 0)
+            {
+                foreach (var staged in added) Release(staged);
+                error = $"Cannot register '{binding.Text}' for {binding.Action} ({code}): {new Win32Exception(code).Message}";
+                return false;
+            }
+            registered.Add(chord);
+            added.Add(chord);
+        }
+
+        var released = new List<HotkeyChord>();
+        foreach (var retired in registered.Except(requested.Keys).ToArray())
+        {
+            int code = Release(retired);
+            if (code == 0)
+            {
+                released.Add(retired);
+                continue;
+            }
+            error = $"Could not release the previous hotkey ({code}): {new Win32Exception(code).Message}";
+            foreach (var staged in added) Release(staged);
+            foreach (var previous in released)
+            {
+                int id = Id(previous);
+                int restore = registrar.Register(hwnd, id, previous);
+                if (restore == 0) registered.Add(previous);
+                else
+                {
+                    actions.Remove(id);
+                    error += $" Restoring hotkey 0x{id:X} failed ({restore}).";
+                }
+            }
+            return false;
+        }
+        actions = requested.ToDictionary(pair => Id(pair.Key), pair => pair.Value.Action);
+        error = null;
+        return true;
+    }
+
+    public bool TryGetAction(nint wParam, out HotkeyAction action)
+    {
+        CheckThread();
+        action = default;
+        long id = wParam;
+        return !disposed && id is >= 0 and <= 0xbfff && actions.TryGetValue((int)id, out action);
+    }
+
+    private int Release(HotkeyChord chord)
+    {
+        int code = registrar.Unregister(hwnd, Id(chord));
+        if (code is 0 or 1419) { registered.Remove(chord); return 0; } // Already unregistered.
+        return code;
+    }
+
+    private void CheckThread()
+    {
+        if (Environment.CurrentManagedThreadId != ownerThread)
+            throw new InvalidOperationException("Global hotkeys must be changed and dispatched on the HWND owner thread.");
+    }
+
+    public void Dispose()
+    {
+        CheckThread();
+        if (disposed) return;
+        actions.Clear();
+        foreach (var chord in registered.ToArray()) Release(chord);
+        disposed = true;
+    }
+
+    private sealed class Win32Registrar : IHotkeyRegistrar
+    {
+        public int Register(nint hwnd, int id, HotkeyChord chord) =>
+            RegisterHotKey(hwnd, id, chord.Modifiers | 0x4000 /* MOD_NOREPEAT */, chord.VirtualKey)
+                ? 0 : LastError();
+        public int Unregister(nint hwnd, int id) => UnregisterHotKey(hwnd, id) ? 0 : LastError();
+        private static int LastError()
+        {
+            int error = Marshal.GetLastPInvokeError();
+            return error != 0 ? error : 31;
+        }
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RegisterHotKey(nint hwnd, int id, uint modifiers, uint vk);
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool UnregisterHotKey(nint hwnd, int id);
+    }
+}

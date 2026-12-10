@@ -1,0 +1,59 @@
+<Window x:Class="OwTranslator.App.UI.TranslationOverlayWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="OW Translator Overlay"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        Topmost="True"
+        ShowActivated="False"
+        ResizeMode="NoResize"
+        Focusable="False"
+        IsHitTestVisible="False">
+    <Grid x:Name="RootGrid" VerticalAlignment="Bottom">
+        <ScrollViewer VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+            <ItemsControl x:Name="LinesList" Focusable="False">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Border Margin="0,2.5" CornerRadius="8" Padding="0" Background="{Binding CardBackground}"
+                                BorderBrush="#18FFFFFF" BorderThickness="0.8">
+                            <Border.RenderTransform>
+                                <TranslateTransform x:Name="LineSlide" Y="0" />
+                            </Border.RenderTransform>
+                            <Border.Triggers>
+                                <EventTrigger RoutedEvent="FrameworkElement.Loaded">
+                                    <BeginStoryboard>
+                                        <Storyboard>
+                                            <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.22">
+                                                <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+                                            </DoubleAnimation>
+                                            <DoubleAnimation Storyboard.TargetName="LineSlide" Storyboard.TargetProperty="Y" From="8" To="0" Duration="0:0:0.22">
+                                                <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+                                            </DoubleAnimation>
+                                        </Storyboard>
+                                    </BeginStoryboard>
+                                </EventTrigger>
+                            </Border.Triggers>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="3.5" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0" CornerRadius="8,0,0,8" Background="{Binding ChannelBrush}" />
+                                <TextBlock Grid.Column="1" Margin="11,6,13,6" TextWrapping="Wrap" LineHeight="{Binding LineHeight}"
+                                           FontFamily="{StaticResource AppFontFamily}" FontSize="{Binding FontSize}">
+                                    <TextBlock.Effect>
+                                        <DropShadowEffect Color="#000000" BlurRadius="3" ShadowDepth="1" Opacity="0.85" />
+                                    </TextBlock.Effect>
+                                    <Run Text="{Binding SenderPrefix, Mode=OneWay}" Foreground="{Binding SenderBrush}" FontWeight="SemiBold" />
+                                    <Run Text="{Binding TranslatedBody, Mode=OneWay}" Foreground="#FFFFFF" FontWeight="Medium" />
+                                </TextBlock>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </ScrollViewer>
+    </Grid>
+</Window>

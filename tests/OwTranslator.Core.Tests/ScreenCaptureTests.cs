@@ -1,0 +1,164 @@
+using OwTranslator.Ocr.Capture;
+using Xunit;
+
+namespace OwTranslator.Core.Tests;
+
+public class ScreenCaptureTests
+{
+    private static readonly CaptureSelection Game = new(new(2, 3, 4, 2, 100, 90), 10, 25, 2048, 0,
+        ReplyBarWindow: 11, TranslationOverlayWindow: 12);
+    private static readonly DesktopCaptureState Clear = new(10, 25, true, false,
+        new(-250, 40, 100, 90), new(-800,0,1600,600), []);
+
+    [Fact]
+    public void ClientRelativeAnchorFollowsGameToANegativeScreenCoordinate()
+    {
+        var desktop = new Desktop(Clear, Clear);
+        var clock = new ManualTimeProvider();
+        clock.Advance(TimeSpan.FromMilliseconds(1350));
+        var result = desktop.CreateCapturer(clock).Capture(Game, 2, 3);
+        var frame = Assert.IsType<OwTranslator.Core.Models.CaptureFrame>(result.Frame);
+        Assert.Equal(new PhysicalRect(-248,43,4,2), desktop.Copied);
+        Assert.Equal((8,4,2,16,1350L,2L,3L), (frame.BgraData.Length / 4,frame.Width,frame.Height,frame.Stride,
+            frame.CapturedAtMs, frame.CaptureGeneration,frame.TimelineEpoch));
+        Assert.Equal(255, frame.BgraData[3]);
+    }
+
+    [Theory]
+    [InlineData("foreground", CaptureStatus.ExternalForeground)]
+    [InlineData("pid", CaptureStatus.TargetChanged)]
+    [InlineData("identity", CaptureStatus.TargetChanged)]
+    [InlineData("minimized", CaptureStatus.GameMinimized)]
+    [InlineData("hidden", CaptureStatus.GameHidden)]
+    [InlineData("resize", CaptureStatus.ClientSizeChanged)]
+    [InlineData("foreign", CaptureStatus.Occluded)]
+    [InlineData("overlay", CaptureStatus.Occluded)]
+    [InlineData("reply", CaptureStatus.ReplyBarIntersects)]
+    [InlineData("offscreen", CaptureStatus.InvalidSelection)]
+    public void EachGuardSkipsBeforeCopyAndDiscardsAfterCopy(string change, CaptureStatus expected)
+    {
+        var covers = new PhysicalRect(-248,43,1,1);
+        var changed = change switch
+        {
+            "foreground" => Clear with { ForegroundWindow = 42 },
+            "pid" => Clear with { GameProcessId = 26 },
+            "identity" => Clear with { IsOverwatch = false },
+            "minimized" => Clear with { GameMinimized = true },
+            "hidden" => Clear with { GameVisible = false },
+            "resize" => Clear with { Client = new(-250,40,101,90) },
+            "foreign" => Clear with { Windows = [new(42,covers,false)] },
+            "overlay" => Clear with { Windows = [new(12,covers,true)] },
+            "reply" => Clear with { Windows = [new(11,covers,true)] },
+            "offscreen" => Clear with { Client = new(-9999,40,100,90) },
+            _ => throw new ArgumentException()
+        };
+        var pre = new Desktop(changed);
+        Assert.Equal(expected, pre.CreateCapturer().Capture(Game,0,0).Status);
+        Assert.Null(pre.Copied);
+        var post = new Desktop(Clear, changed).CreateCapturer().Capture(Game,0,0);
+        Assert.Equal(expected, post.Status);
+        Assert.Null(post.Frame);
+    }
+
+    [Fact]
+    public void MovementOrLegalForegroundChangeDuringBlitDiscardsFrame()
+    {
+        foreach (var after in new[] { Clear with { Client = new(-251,40,100,90) }, Clear with { ForegroundWindow = 11 }})
+        {
+            var result = new Desktop(Clear,after).CreateCapturer().Capture(Game,0,0);
+            Assert.Null(result.Frame);
+            Assert.Equal(CaptureStatus.ChangedDuringCapture, result.Status);
+        }
+    }
+
+    [Fact]
+    public void ReplyMayBeForegroundWhenClearAndTouchingOverlayDoesNotIntersect()
+    {
+        var state = Clear with { ForegroundWindow = 11, Windows =
+            [new(11,new(-244,43,2,3),false),new(12,new(-248,45,4,4),true),new(49,new(-248,43,4,2),true)] };
+        Assert.NotNull(new Desktop(state,state).CreateCapturer().Capture(Game,0,0).Frame);
+    }
+
+    [Theory]
+    [InlineData(0x20, false, 0, 0, CaptureStatus.Occluded)]
+    [InlineData(0x80020, false, 0, 0, CaptureStatus.Occluded)]
+    [InlineData(0x80020, true, 1, 0, CaptureStatus.Occluded)]
+    [InlineData(0x80020, true, 2, 1, CaptureStatus.Occluded)]
+    [InlineData(0x80020, true, 2, 0, CaptureStatus.Captured)]
+    public void ClickThroughWindowsMustHaveProvenZeroOpacityToBeSkipped(int style, bool queried,
+        uint flags, byte alpha, CaptureStatus expected)
+    {
+        var window = CaptureWindow.FromLayerAttributes(42, new(-248,43,4,2), style, queried, flags, alpha);
+        var state = Clear with { Windows = [window] };
+        Assert.Equal(expected, new Desktop(state,state).CreateCapturer().Capture(Game,0,0).Status);
+    }
+
+    [Fact]
+    public void DemoSkipsGameChecksButStillBlocksIntersectingReplyBar()
+    {
+        var demo = Game with { DemoMode = true, Anchor = new(-248,43,4,2,0,0) };
+        var state = Clear with { ForegroundWindow = 92, GameProcessId = 0, IsOverwatch = false, GameMinimized = true,
+            Windows = [new(42,new(-248,43,4,2),false)] };
+        Assert.NotNull(new Desktop(state,state).CreateCapturer().Capture(demo,0,0).Frame);
+        var covered = state with { Windows = [new(11,new(-248,43,4,2),true)] };
+        Assert.Equal(CaptureStatus.ReplyBarIntersects,
+            new Desktop(state,covered).CreateCapturer().Capture(demo,0,0).Status);
+    }
+
+    [Fact]
+    public void DisplayChangeWhileCopyingInvalidatesFrameAndCalibratedSelection()
+    {
+        var desktop = new Desktop(Clear,Clear);
+        var capture = desktop.CreateCapturer();
+        desktop.DuringCopy = capture.NotifyDisplayChanged;
+        Assert.Equal(CaptureStatus.DisplayChanged, capture.Capture(Game,0,0).Status);
+        Assert.Null(capture.Capture(Game,0,0).Frame);
+        Assert.NotEqual(Game.DisplayGeneration, capture.DisplayGeneration);
+    }
+
+    [Fact]
+    public void MultiMonitorSelectionCanStraddleAdjoiningScreensButCannotIncludeAnUnmappedGap()
+    {
+        var adjoining = Clear with { Monitors = [new(-800,0,554,600), new(-246,0,1046,600)] };
+        var gap = adjoining with { Monitors = [new(-800,0,552,600), new(-246,0,1046,600)] };
+        Assert.NotNull(new Desktop(adjoining,adjoining).CreateCapturer().Capture(Game,0,0).Frame);
+        Assert.Equal(CaptureStatus.InvalidSelection, new Desktop(adjoining,gap).CreateCapturer().Capture(Game,0,0).Status);
+    }
+
+    [Theory]
+    [InlineData(2048,2048,2048,true)]
+    [InlineData(2049,2048,4096,false)]
+    [InlineData(10,1025,1024,false)]
+    [InlineData(0,2,2000,false)]
+    [InlineData(int.MaxValue,int.MaxValue,int.MaxValue,false)]
+    public void CalibrationChecksBackendDimensionsAndSixteenMiB(int w,int h,int limit,bool valid)
+    {
+        Assert.Equal(valid, CaptureSelection.IsSizeAllowed(w,h,limit));
+    }
+
+    [Theory]
+    [InlineData(1000, 2048, 8192, true)]
+    [InlineData(1000, 2048, 8193, false)]
+    [InlineData(1000, 2048, 3999, false)]
+    [InlineData(int.MaxValue, 1, int.MaxValue, false)]
+    public void CalibrationCountsRowPaddingAndRejectsShortStrides(int width, int height, int stride, bool valid)
+    {
+        Assert.Equal(valid, CaptureSelection.IsSizeAllowed(width, height, stride, int.MaxValue));
+    }
+
+    private sealed class Desktop(params DesktopCaptureState[] states) : ICaptureDesktop, IWindowMonitor
+    {
+        internal BitBltScreenCapturer CreateCapturer(TimeProvider? clock = null) =>
+            new(new WindowOcclusionChecker(this), this, clock);
+        private int next;
+        public PhysicalRect? Copied { get; private set; }
+        public Action? DuringCopy { get; set; }
+        public DesktopCaptureState ReadState(CaptureSelection selection) => states[next++];
+        public byte[] CopyPixels(PhysicalRect rect)
+        {
+            Copied = rect;
+            DuringCopy?.Invoke();
+            return new byte[rect.Width * rect.Height * 4];
+        }
+    }
+}

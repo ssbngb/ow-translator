@@ -1,0 +1,17 @@
+bin/
+obj/
+.vs/
+*.user
+config.json
+*secret*
+*.key
+
+oneocr.dll
+oneocr.onemodel
+oneocr*
+!src/OwTranslator.Ocr/OneOcr/
+onnxruntime.dll
+onnxruntime*
+runtimes/oneocr/
+publish/
+dist/

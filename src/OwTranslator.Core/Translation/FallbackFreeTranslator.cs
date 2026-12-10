@@ -1,0 +1,39 @@
+using OwTranslator.Core.Models;
+
+namespace OwTranslator.Core.Translation;
+
+internal sealed class FallbackFreeTranslator(PolicyGate gate, TimeProvider clock, RemoteTranslationSession session)
+{
+    internal EdgeFreeTranslator Primary { get; } = new(gate, clock);
+    private readonly MyMemoryTranslator memory = new(gate);
+    private readonly GoogleFreeTranslator google = new(gate);
+
+    private RemoteTranslator[] Services(AppConfig config) =>
+        config.EnableGoogleFallback || config.Proxy.Mode != ProxyMode.Direct
+            ? [Primary, memory, google] : [Primary, memory];
+
+    internal TranslationResult? FindCached(TranslationRequest request, AppConfig config,
+        GlossaryEngine glossary, TranslationBudget budget, CancellationToken ct)
+    {
+        foreach (var service in Services(config))
+        {
+            if (budget.Remaining <= TimeSpan.Zero) return null;
+            var cached = session.FindCached(service, request, config, glossary, budget, ct);
+            if (cached != null) return cached;
+        }
+        return null;
+    }
+
+    internal async Task<TranslationResult?> TranslateAsync(TranslationRequest request, AppConfig config,
+        GlossaryEngine glossary, TranslationBudget budget, CancellationToken ct)
+    {
+        var phrase = glossary.Protect(request.Text, request.SourceLang, request.TargetLang);
+        foreach (var service in Services(config))
+        {
+            if (budget.Remaining <= TimeSpan.Zero) return null;
+            var result = await session.AttemptAsync(service, request, config, glossary, phrase, budget, ct).ConfigureAwait(false);
+            if (result != null) return result;
+        }
+        return null;
+    }
+}

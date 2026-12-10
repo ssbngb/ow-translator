@@ -1,0 +1,120 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace OwTranslator.Ocr.Capture;
+
+public sealed class Win32WindowMonitor : IWindowMonitor
+{
+    public DesktopCaptureState ReadState(CaptureSelection selection)
+    {
+        var desktop = new PhysicalRect(GetSystemMetrics(76), GetSystemMetrics(77),
+            GetSystemMetrics(78), GetSystemMetrics(79)); // SM_*VIRTUALSCREEN
+        var windows = new List<CaptureWindow>();
+        AddVisibleWindow(windows, selection.ReplyBarWindow);
+        AddVisibleWindow(windows, selection.TranslationOverlayWindow);
+        nint game = selection.GameWindow;
+        uint pid = 0;
+        PhysicalRect client = default;
+        bool identified = false, minimized = false, visible = false;
+        if (!selection.DemoMode && game != 0 && GetAncestor(game, 2 /* GA_ROOT */) == game)
+        {
+            GetWindowThreadProcessId(game, out pid);
+            identified = pid != 0 && pid == selection.GameProcessId && IsOverwatchProcess(pid);
+            minimized = IsIconic(game);
+            visible = IsWindowVisible(game) && !IsCloaked(game);
+            if (identified && !minimized && visible)
+            {
+                if (!GetClientRect(game, out var bounds)) throw LastError();
+                Point origin = new();
+                if (!ClientToScreen(game, ref origin)) throw LastError();
+                client = new(origin.X, origin.Y, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top);
+                var visited = new HashSet<nint> { game };
+                for (nint hwnd = GetWindow(game, 3 /* GW_HWNDPREV */); hwnd != 0; hwnd = GetWindow(hwnd, 3))
+                {
+                    if (!visited.Add(hwnd) || visited.Count > 4096)
+                        throw new Win32Exception("Window stacking order changed during the guard.");
+                    if (hwnd != selection.ReplyBarWindow && hwnd != selection.TranslationOverlayWindow)
+                        AddVisibleWindow(windows, hwnd);
+                }
+                if (Marshal.GetLastPInvokeError() != 0) throw LastError();
+            }
+        }
+        var monitors = GetSystemMetrics(80 /* SM_CMONITORS */) > 1 ? ReadMonitors() : null;
+        return new(GetForegroundWindow(), pid, identified, minimized, client, desktop, windows, visible, monitors);
+    }
+
+    private static bool IsOverwatchProcess(uint pid)
+    {
+        using var process = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
+        if (process.IsInvalid) return false;
+        int size = 512;
+        var path = new StringBuilder(size);
+        if (!QueryFullProcessImageName(process, 0, path, ref size))
+        {
+            if (Marshal.GetLastPInvokeError() != 122 /* ERROR_INSUFFICIENT_BUFFER */) return false;
+            size = 32768;
+            path.EnsureCapacity(size);
+            if (!QueryFullProcessImageName(process, 0, path, ref size)) return false;
+        }
+        return string.Equals(Path.GetFileName(path.ToString()), "Overwatch.exe", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static List<PhysicalRect> ReadMonitors()
+    {
+        var monitors = new List<PhysicalRect>();
+        bool Collect(nint monitor, nint dc, ref NativeRect bounds, nint data)
+        {
+            monitors.Add(new(bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top));
+            return true;
+        }
+        if (!EnumDisplayMonitors(0, 0, Collect, 0)) throw LastError();
+        return monitors;
+    }
+
+    private static void AddVisibleWindow(List<CaptureWindow> windows, nint hwnd)
+    {
+        if (hwnd == 0 || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
+        if (IsCloaked(hwnd)) return;
+        if (!GetWindowRect(hwnd, out var bounds)) throw LastError();
+        int style = GetWindowLong(hwnd, -20 /* GWL_EXSTYLE */);
+        if (style == 0 && Marshal.GetLastPInvokeError() != 0) throw LastError();
+        byte alpha = 255;
+        uint flags = 0;
+        bool queried = (style & CaptureWindow.LayeredStyle) != 0 &&
+            GetLayeredWindowAttributes(hwnd, out _, out alpha, out flags);
+        windows.Add(CaptureWindow.FromLayerAttributes(hwnd,
+            new(bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top), style, queried, flags, alpha));
+    }
+
+    private static Win32Exception LastError() => new(Marshal.GetLastPInvokeError());
+
+    private static bool IsCloaked(nint hwnd) =>
+        DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, out int cloaked, sizeof(int)) == 0 && cloaked != 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point { public int X, Y; }
+
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    private delegate bool MonitorCallback(nint monitor, nint dc, ref NativeRect bounds, nint data);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumDisplayMonitors(nint dc, nint clip, MonitorCallback callback, nint data);
+    [DllImport("user32.dll")] private static extern bool IsIconic(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);
+    [DllImport("user32.dll", SetLastError = true)] private static extern nint GetWindow(nint hwnd, uint command);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool GetClientRect(nint hwnd, out NativeRect rect);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool ClientToScreen(nint hwnd, ref Point point);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool GetWindowRect(nint hwnd, out NativeRect rect);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)] private static extern int GetWindowLong(nint hwnd, int index);
+    [DllImport("user32.dll")] private static extern bool GetLayeredWindowAttributes(nint hwnd, out uint key, out byte alpha, out uint flags);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, uint attribute, out int value, int size);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder path, ref int size);
+}

@@ -1,0 +1,199 @@
+using OwTranslator.Core.Models;
+using OwTranslator.Core.Pipeline;
+using Xunit;
+
+namespace OwTranslator.Core.Tests;
+
+public sealed class SelfEchoFilterTests
+{
+    private const string Reply = "I need healing";
+    private static readonly FilterSettings MySettings = new() { EnableSelfEchoFilter = true, DisplayName = "Kim#1234" };
+
+    // Use the public commit path. Retaining every visible row exercises replay and multiplicity as well.
+    private sealed class Replay
+    {
+        private readonly List<ParsedMessage> visible = [];
+        private long now;
+        public MultiFrameConsensus Consensus { get; }
+        public FilterSettings Settings { get; set; } = MySettings;
+
+        public Replay() => Consensus = new MultiFrameConsensus(() => now);
+
+        public void Copy(string body, long copiedAtMs) =>
+            Consensus.SelfEchoFilter.RecordCopiedReply(body, copiedAtMs);
+
+        public void Add(string? name, string body) =>
+            visible.Add(new ParsedMessage(name, body, ChatChannel.Team, DetectedLanguage.English));
+
+        public CaptureFrame Begin(long capturedAtMs)
+        {
+            now = capturedAtMs;
+            var frame = new CaptureFrame(1, 1, 4, [0, 0, 0, 255], capturedAtMs, 0, 0);
+            Assert.True(Consensus.BeginFrame(frame));
+            return frame;
+        }
+
+        public IReadOnlyList<CommitResult> Finish(CaptureFrame frame, long returnedAtMs)
+        {
+            now = returnedAtMs;
+            return Consensus.CompleteFrame(frame, visible, Settings);
+        }
+
+        public IReadOnlyList<CommitResult> Observe(long atMs) => Finish(Begin(atMs), atMs);
+
+        public CommitResult Append(string? sender, string body, long atMs)
+        {
+            Add(sender, body);
+            Assert.Empty(Observe(atMs));
+            return Assert.Single(Observe(atMs + 1));
+        }
+    }
+
+    [Fact]
+    public void CopyDuringOcrCannotConsumeMessageFromEarlierCapture()
+    {
+        var replay = new Replay();
+        replay.Add("Kim", Reply);
+        var oldFrame = replay.Begin(1000);
+        replay.Copy(Reply, 1050);
+        Assert.Empty(replay.Finish(oldFrame, 1100));
+        var old = Assert.Single(replay.Observe(1200)).Message;
+        Assert.Equal(1000, old.FirstObservedAtMs);
+        Assert.Equal(MessageStatus.Pending, old.Status);
+        Assert.Equal(MessageStatus.SuppressedSelfEcho, replay.Append("Kim", Reply, 1250).Message.Status);
+    }
+
+    [Fact]
+    public void CommittedRowsNeverReconsumeCopiesAndSuppressedStatusStaysInTimeline()
+    {
+        var replay = new Replay();
+        var old = replay.Append("Kim", Reply, 900);
+        replay.Copy(Reply, 1000);
+        Assert.Empty(replay.Observe(1100));
+        Assert.Empty(replay.Observe(1200));
+        var suppressed = replay.Append("Kim", Reply, 1300);
+        Assert.Empty(replay.Observe(1400));
+        var following = replay.Append("Kim", Reply, 1500);
+        Assert.Equal(new[] { old.Message.Seq, suppressed.Message.Seq, following.Message.Seq },
+            replay.Consensus.Timeline.Messages.Select(m => m.Seq));
+        Assert.Equal(new[] { MessageStatus.Pending, MessageStatus.SuppressedSelfEcho, MessageStatus.Pending },
+            replay.Consensus.Timeline.Messages.Select(m => m.Status));
+    }
+
+    [Fact]
+    public void TwoIdenticalCopiesConsumeOldestEligibleEntryFirst()
+    {
+        var replay = new Replay();
+        replay.Copy(Reply, 1000);
+        replay.Copy(Reply, 2000);
+        Assert.Equal(MessageStatus.SuppressedSelfEcho, replay.Append("Kim", Reply, 2100).Message.Status);
+        // Only the second copy is still eligible.
+        Assert.Equal(MessageStatus.SuppressedSelfEcho, replay.Append("Kim", Reply, 11500).Message.Status);
+        Assert.Equal(MessageStatus.Pending, replay.Append("Kim", Reply, 11900).Message.Status);
+    }
+
+    [Fact]
+    public void FailedClipboardAttemptOnlyBecomesEligibleAfterSuccessfulRetry()
+    {
+        var replay = new Replay();
+        Assert.Equal(MessageStatus.Pending, replay.Append("Kim", Reply, 1000).Message.Status);
+        replay.Copy(Reply, 1200);
+        Assert.Equal(MessageStatus.SuppressedSelfEcho, replay.Append("Kim", Reply, 1300).Message.Status);
+    }
+
+    [Theory]
+    [InlineData(1000, MessageStatus.SuppressedSelfEcho)]
+    [InlineData(11000, MessageStatus.SuppressedSelfEcho)]
+    [InlineData(11001, MessageStatus.Pending)]
+    public void FirstObservationControlsInclusiveWindow(long firstObserved, MessageStatus expected)
+    {
+        var replay = new Replay();
+        replay.Copy(Reply, 1000);
+        Assert.Equal(expected, replay.Append("Kim", Reply, firstObserved).Message.Status);
+    }
+
+    [Theory]
+    [InlineData("Kim", "heal Ana!", "heal Ana?", MessageStatus.Pending)]
+    [InlineData("Kim", "heal Ana", "heal  Anna", MessageStatus.Pending)]
+    [InlineData("  [kIM]  ", " Ｈｅａｌ　Ａｎａ！ ", "HEAL\t\r\nAna!", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("Kimm", Reply, Reply, MessageStatus.Pending)]
+    [InlineData("Ki", Reply, Reply, MessageStatus.Pending)]
+    [InlineData("Kіm", Reply, Reply, MessageStatus.Pending)] // Cyrillic small і
+    [InlineData("Ｋim", Reply, Reply, MessageStatus.Pending)]
+    [InlineData("Streamer", Reply, Reply, MessageStatus.Pending)]
+    [InlineData(null, Reply, Reply, MessageStatus.Pending)]
+    [InlineData(" ", Reply, Reply, MessageStatus.Pending)]
+    [InlineData("Kim", "힐좀", "힐좀", MessageStatus.Pending)]
+    [InlineData("Kim", "gg", "GG", MessageStatus.Pending)]
+    [InlineData("Kim", "c9", "c9", MessageStatus.Pending)]
+    [InlineData("Kim", "🎮🎮", "🎮🎮", MessageStatus.Pending)]
+    public void RequiresExactNameAndNormalizedSubstantiveBody(
+        string? sender, string copied, string observed, MessageStatus expected)
+    {
+        var replay = new Replay();
+        replay.Copy(copied, 1000);
+        Assert.Equal(expected, replay.Append(sender, observed, 1050).Message.Status);
+    }
+
+    [Theory]
+    [InlineData("Kim#1234", "Kim")] // A teammate with another tag has the same visible name.
+    [InlineData("Streamer", "Streamer")] // Anonymous streamer name collides with the configured name.
+    public void IdenticalVisibleNameAndBodyAreKnownCollisions(string configured, string visible)
+    {
+        var replay = new Replay { Settings = MySettings with { DisplayName = configured } };
+        replay.Copy(Reply, 1000);
+        Assert.Equal(MessageStatus.SuppressedSelfEcho, replay.Append(visible, Reply, 1100).Message.Status);
+    }
+
+    [Fact]
+    public void DisabledSuppressionPreservesReplyAndCopy()
+    {
+        var replay = new Replay { Settings = MySettings with { EnableSelfEchoFilter = false } };
+        replay.Copy(Reply, 1000);
+        Assert.Equal(MessageStatus.Pending, replay.Append("Kim", Reply, 1050).Message.Status);
+        replay.Settings = MySettings;
+        Assert.Equal(MessageStatus.SuppressedSelfEcho, replay.Append("Kim", Reply, 1100).Message.Status);
+    }
+
+    [Fact]
+    public void PotentialBindingDoesNotConsumeAndPreservesVisibleSender()
+    {
+        var replay = new Replay { Settings = MySettings with { DisplayName = " " } };
+        replay.Copy(Reply, 1000);
+        var suggested = replay.Append("kIm", Reply, 1010);
+        Assert.Equal(MessageStatus.Pending, suggested.Message.Status);
+        Assert.True(suggested.SuppressAutoTargetLangUpdate);
+        Assert.Equal("kIm", suggested.SuggestedDisplayName);
+        Assert.Empty(replay.Observe(1020));
+        replay.Settings = MySettings;
+        Assert.Equal(MessageStatus.SuppressedSelfEcho, replay.Append("Kim", Reply, 1100).Message.Status);
+    }
+
+    [Theory]
+    [InlineData(null, Reply, Reply, 1200)]
+    [InlineData(" ", Reply, Reply, 1200)]
+    [InlineData("Kim", Reply, Reply, 11001)]
+    [InlineData("Kim", Reply, "heal someone else", 1200)]
+    [InlineData("Kim", "gg", "gg", 1200)]
+    public void IneligibleRowsCannotOfferBinding(string? sender, string copied, string observed, long firstSeen)
+    {
+        var replay = new Replay { Settings = MySettings with { DisplayName = null } };
+        replay.Copy(copied, 1000);
+        var kept = replay.Append(sender, observed, firstSeen);
+        Assert.Equal(MessageStatus.Pending, kept.Message.Status);
+        Assert.False(kept.SuppressAutoTargetLangUpdate);
+        Assert.Null(kept.SuggestedDisplayName);
+    }
+
+    [Fact]
+    public void CopyQueueKeepsLastFiveEligibleEntries()
+    {
+        var replay = new Replay();
+        for (int i = 0; i < 6; i++)
+            replay.Copy($"reply number {i}", 1000 + i);
+        replay.Copy("gg", 1006);
+        Assert.Equal(MessageStatus.Pending, replay.Append("Kim", "reply number 0", 1100).Message.Status);
+        for (int i = 1; i < 6; i++)
+            Assert.Equal(MessageStatus.SuppressedSelfEcho, replay.Append("Kim", $"reply number {i}", 1100 + 10 * i).Message.Status);
+    }
+}
