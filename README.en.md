@@ -9,7 +9,21 @@
 ![License](https://img.shields.io/badge/License-MIT-2EA043?style=flat-square)
 ![Anti-Cheat](https://img.shields.io/badge/Game%20Boundary-Zero%20Injection-FA9C1E?style=flat-square)
 
-**Contents**: [Highlights](#highlights) · [Quick Start](#quick-start) · [Default Hotkeys](#default-hotkeys) · [Translation Modes](#translation-modes) · [Platform Support](#platform-support) · [Local OCR Setup](#local-ocr-setup) · [Privacy & Anti-Cheat](#privacy-security--anti-cheat-boundary) · [Build, Test & Package](#build-test--package)
+**Contents**: [Screenshots](#screenshots) · [Highlights](#highlights) · [Quick Start](#quick-start) · [Default Hotkeys](#default-hotkeys) · [Translation Modes](#translation-modes) · [Platform Support](#platform-support) · [Local OCR Setup](#local-ocr-setup) · [Privacy & Anti-Cheat](#privacy-security--anti-cheat-boundary) · [Build, Test & Package](#build-test--package)
+
+---
+
+## Screenshots
+
+> **Non-overlapping Click-Through HUD & `F6` Reply Bar** — anchors cleanly outside the calibrated chat region, preserves original player names & channel color bars, and filters system events automatically:
+
+![Click-through HUD overlay and F6 reply bar demo](docs/assets/overlay-reply-demo.png)
+
+> **Main Companion UI · Live Dark / Light Theme Switching** — telemetry cards, instant translation sandbox, and floating control dock:
+
+| Dark Mode (Default) | Light Mode |
+| :---: | :---: |
+| ![Main dashboard in Dark Mode](docs/assets/home-dark.png) | ![Main dashboard in Light Mode](docs/assets/home-light.png) |
 
 ---
 
@@ -73,6 +87,8 @@ Switch strategies anytime on the **Translation Engine** page:
 | **Free (`Free`)** | Local glossary → session cache → **Microsoft Bing Web** (`cn.bing.com`) → **MyMemory**; may also try **Google** if a non-direct proxy is configured or Google fallback is explicitly enabled. | Zero-config out-of-the-box use (best-effort free chain) |
 | **AI (`Ai`)** | Sends text to your configured OpenAI-compatible endpoint (preset: DeepSeek `deepseek-flash` with thinking mode disabled by default). If **Allow AI Fallback** is enabled, failed requests fall back to eligible free providers within the remaining budget. | Highest translation quality, context awareness & reliability |
 | **Local Only (`LocalOnly`)** | Exact local glossary phrase matching only. **No remote cache lookup and zero network traffic.** | Offline use or strict no-egress setups |
+
+![Translation engine and proxy settings](docs/assets/translation-engine.png)
 
 <details>
 <summary><strong>Free-Chain Live Test Notes & Quotas (Click to expand)</strong></summary>
