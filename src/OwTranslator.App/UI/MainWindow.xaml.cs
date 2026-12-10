@@ -972,6 +972,68 @@ public partial class MainWindow : Window
         }
     }
 
+    private void ResetOverlayFilterSettings_Click(object sender, RoutedEventArgs e)
+    {
+        var confirm = MessageBox.Show(
+            this,
+            "将把悬浮窗外观（位置、背景条长度与宽度、字号、不透明度、条数、间距、空闲淡出）、频道与过滤开关及快捷键恢复为默认值。\n\n已保存的翻译引擎、API Key、聊天选区和自定义词典不会被清除。确定继续？",
+            "恢复默认设置",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question,
+            MessageBoxResult.No);
+
+        if (confirm != MessageBoxResult.Yes) return;
+        ResetOverlayFilterToDefaults();
+    }
+
+    internal void ResetOverlayFilterToDefaults()
+    {
+        overlayAutoSaveTimer.Stop();
+        var defaults = new AppConfig();
+        var effectiveHotkeys = defaults.Hotkeys;
+        string? hotkeyWarning = null;
+
+        if (defaults.Hotkeys != host.Config.Hotkeys)
+        {
+            if (hotkeys != null && !hotkeys.TryRebind(defaults.Hotkeys, out string? hkError))
+            {
+                effectiveHotkeys = host.Config.Hotkeys;
+                HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 69, 58));
+                HotkeyStatusText.Text = $"✗ 默认热键注册失败：{hkError}";
+                hotkeyWarning = $"默认热键注册失败（{hkError}），已保留当前热键";
+            }
+            else
+            {
+                HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(48, 209, 88));
+                HotkeyStatusText.Text = $"✓ 已恢复默认热键：{defaults.Hotkeys.Reply} · {defaults.Hotkeys.Calibrate} · {defaults.Hotkeys.Pause} · {defaults.Hotkeys.ToggleOverlay}";
+            }
+        }
+
+        var nextConfig = host.Config with
+        {
+            OverlayPosition = defaults.OverlayPosition,
+            OverlayCompactWidth = defaults.OverlayCompactWidth,
+            OverlayMaxWidthDip = defaults.OverlayMaxWidthDip,
+            MaxVisibleLines = defaults.MaxVisibleLines,
+            OverlayGapDip = defaults.OverlayGapDip,
+            FontSizeDip = defaults.FontSizeDip,
+            OverlayOpacity = defaults.OverlayOpacity,
+            IdleFadeSeconds = defaults.IdleFadeSeconds,
+            Hotkeys = effectiveHotkeys,
+            Filters = defaults.Filters
+        };
+
+        if (hotkeyWarning != null)
+        {
+            if (TryApplyConfig(nextConfig, null))
+                ShowFeedback($"外观与过滤已恢复默认，但{hotkeyWarning}", isError: true);
+        }
+        else
+        {
+            TryApplyConfig(nextConfig, "已恢复悬浮窗外观、过滤与快捷键默认设置");
+        }
+    }
+
     // ==================== PAGE 4: GLOSSARY & OCR ====================
 
     private void OcrModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)

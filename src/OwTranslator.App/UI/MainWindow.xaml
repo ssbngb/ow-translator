@@ -570,7 +570,17 @@
                             </Grid>
                         </Border>
 
-                        <Button Style="{StaticResource PrimaryButton}" HorizontalAlignment="Right" Content="保存悬浮窗与过滤设置" Click="SaveOverlayFilterSettings_Click" />
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="ResetOverlayFilterBtn" Grid.Column="0" Style="{StaticResource SecondaryButton}"
+                                    Content="恢复默认设置" Click="ResetOverlayFilterSettings_Click" />
+                            <Button Grid.Column="2" Style="{StaticResource PrimaryButton}"
+                                    Content="保存悬浮窗与过滤设置" Click="SaveOverlayFilterSettings_Click" />
+                        </Grid>
                     </StackPanel>
                 </ScrollViewer>
 
