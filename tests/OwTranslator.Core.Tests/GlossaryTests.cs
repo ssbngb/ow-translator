@@ -13,12 +13,90 @@ public sealed class GlossaryTests
     [InlineData("タンク差", Japanese, English, "tank diff")]
     [InlineData("补师差距", Chinese, Korean, "힐차이")]
     [InlineData("ヒール", Japanese, Chinese, "治疗")]
+    [InlineData("ㄱㄱ", Korean, Chinese, "走起")]
+    [InlineData("ㅈㅅ", Korean, Chinese, "我的锅")]
+    [InlineData("ㅅㄱ", Korean, Chinese, "打得好，辛苦了")]
+    [InlineData("ㄴㄴ", Korean, Chinese, "没事")]
+    [InlineData("정치질", Korean, Chinese, "压力队友")]
+    [InlineData("한타", Korean, Chinese, "团战")]
+    [InlineData("궁온", Korean, Chinese, "大招好了")]
+    [InlineData("집결", Korean, Chinese, "集结号令")]
+    [InlineData("アンチピック", Japanese, Chinese, "针对换人")]
+    [InlineData("リグル", Japanese, Chinese, "集合")]
+    [InlineData("ドンマイ", Japanese, Chinese, "没事")]
+    [InlineData("パーク", Japanese, Chinese, "威能")]
+    [InlineData("widow", English, Chinese, "黑百合")]
+    [InlineData("mercy", English, Chinese, "天使")]
+    [InlineData("wuyang", English, Chinese, "无漾")]
+    [InlineData("backcap", English, Chinese, "偷车")]
+    [InlineData("nanoblade", English, Chinese, "激素刀")]
     public void BuiltInPhrasesTranslateAcrossAllFourLanguages(string text, DetectedLanguage source,
         DetectedLanguage target, string expected)
     {
         var terms = new GlossaryStore().Snapshot;
         Assert.True(terms.TryTranslate(text, source, target, out var translated));
         Assert.Equal(expected, translated);
+    }
+
+    [Fact]
+    public void BuiltInGlossaryPreventsFalsePositivesAndSubstringCollisions()
+    {
+        var terms = new GlossaryStore().Snapshot;
+
+        Assert.Equal("we can beat them", terms.Protect("we can beat them", English, Chinese).Text);
+        Assert.Equal("join my discord", terms.Protect("join my discord", English, Chinese).Text);
+
+        var turret = terms.Protect("avoid the turret", English, Chinese);
+        Assert.Equal("avoid the ⟪OW0⟫", turret.Text);
+        Assert.True(turret.TryRestore(turret.Text, out var turretRestored));
+        Assert.Equal("avoid the 炮台", turretRestored);
+
+        var reinShield = terms.Protect("라인 방벽 깨졌어", Korean, Chinese);
+        Assert.True(reinShield.TryRestore(reinShield.Text, out var reinShieldRestored));
+        Assert.Equal("莱因哈特 护盾 깨졌어", reinShieldRestored);
+
+        var frontline = terms.Protect("앞라인 밀려", Korean, Chinese);
+        Assert.True(frontline.TryRestore(frontline.Text, out var frontlineRestored));
+        Assert.Equal("前排 밀려", frontlineRestored);
+
+        var callout = terms.Protect("브리핑 좀", Korean, Chinese);
+        Assert.True(callout.TryRestore(callout.Text, out var calloutRestored));
+        Assert.Equal("报点 좀", calloutRestored);
+
+        var blizzard = terms.Protect("ブリザード来た", Japanese, Chinese);
+        Assert.True(blizzard.TryRestore(blizzard.Text, out var blizzardRestored));
+        Assert.Equal("暴雪来た", blizzardRestored);
+
+        var supportOut = terms.Protect("请保护一下辅助", Chinese, English);
+        Assert.True(supportOut.TryRestore(supportOut.Text, out var supportRestored));
+        Assert.Equal("请保护一下support", supportRestored);
+    }
+
+    [Fact]
+    public void BuiltInGlossaryCoversAllHeroesAndHasNoMixedLookupConflicts()
+    {
+        var terms = new GlossaryStore().Snapshot;
+
+        string[] heroes =
+        [
+            "Ana", "Anran", "Ashe", "Baptiste", "Bastion", "Brigitte", "Cassidy", "D.Mon", "Doctrine",
+            "Domina", "Doomfist", "D.Va", "Echo", "Emre", "Freja", "Genji", "Hanzo", "Hazard", "Hudson",
+            "Illari", "Jetpack Cat", "Junker Queen", "Junkrat", "Juno", "Kiriko", "Lifeweaver", "Lúcio",
+            "Mauga", "Mei", "Mercy", "Mizuki", "Moira", "Orisa", "Pharah", "Ramattra", "Reaper",
+            "Reinhardt", "Roadhog", "Shion", "Sierra", "Sigma", "Sojourn", "Soldier: 76", "Sombra",
+            "Symmetra", "Torbjörn", "Tracer", "Vendetta", "Venture", "Widowmaker", "Winston",
+            "Wrecking Ball", "Wuyang", "Zarya", "Zenyatta"
+        ];
+        foreach (string hero in heroes)
+        {
+            Assert.True(terms.TryTranslate(hero, English, Chinese, out _), $"Missing hero EN->ZH: {hero}");
+            Assert.True(terms.TryTranslate(hero, English, Korean, out _), $"Missing hero EN->KO: {hero}");
+            Assert.True(terms.TryTranslate(hero, English, Japanese, out _), $"Missing hero EN->JA: {hero}");
+        }
+
+        // Shared cross-language tokens must agree unambiguously under Mixed lookup.
+        foreach (string shared in new[] { "C9", "EMP", "GG", "DPS", "AFK", "D.Va", "D.Mon" })
+            Assert.True(terms.TryTranslate(shared, Mixed, Chinese, out _), $"Mixed lookup conflict: {shared}");
     }
 
     [Fact]

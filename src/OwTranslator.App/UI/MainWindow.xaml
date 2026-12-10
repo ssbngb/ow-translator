@@ -287,7 +287,7 @@
                             <RadioButton x:Name="ModeLocalRadio" Grid.Column="4" GroupName="TransMode" Style="{StaticResource ModeCardRadio}" Checked="TransModeRadio_Changed">
                                 <StackPanel>
                                     <TextBlock Text="纯本地离线" FontSize="15" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" />
-                                    <TextBlock Text="零网络请求 · 仅本地 1,100+ 术语词典" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,5,0,0" TextWrapping="Wrap" />
+                                    <TextBlock Text="零网络请求 · 仅本地 4,400+ 术语词典" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,5,0,0" TextWrapping="Wrap" />
                                 </StackPanel>
                             </RadioButton>
                         </Grid>

@@ -11,8 +11,10 @@ public static partial class LanguageDetector
 {
     private static readonly HashSet<string> ShortSlang = new(StringComparer.OrdinalIgnoreCase)
     {
-        "tank", "diff", "c9", "hp", "1hp", "dps", "sup", "ult", "cd", "cc",
-        "gg", "wp", "ez", "nt", "aoe", "op", "ow", "ow2"
+        "tank", "diff", "c9", "hp", "1hp", "dps", "sup", "supp", "ult", "cd", "cc",
+        "gg", "ggwp", "wp", "glhf", "ez", "nt", "ns", "mb", "aoe", "op", "ow", "ow2",
+        "afk", "dc", "ot", "tp", "emp", "nano", "suzu", "anti", "grav", "mtd", "otp",
+        "potg", "mvp", "dva", "jq", "dj", "kiri", "rein", "bap", "zen", "sig", "hog", "brig"
     };
 
     [GeneratedRegex("[A-Za-z0-9]+", RegexOptions.CultureInvariant)]
