@@ -412,8 +412,8 @@
                                     <TextBlock Grid.Column="0" Text="锚定位置（空间不足自动翻侧，绝不遮挡原文）" VerticalAlignment="Center" FontSize="13.5" Foreground="{DynamicResource TextPrimaryBrush}" />
                                     <Border Grid.Column="1" Background="{DynamicResource BgSegmentTrackBrush}" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" CornerRadius="8" Padding="2" VerticalAlignment="Center">
                                         <StackPanel Orientation="Horizontal">
-                                            <RadioButton x:Name="SetPosAboveRadio" GroupName="SetPos" Style="{StaticResource PillRadio}" Content="正上方" />
-                                            <RadioButton x:Name="SetPosBelowRadio" GroupName="SetPos" Style="{StaticResource PillRadio}" Content="正下方" />
+                                            <RadioButton x:Name="SetPosAboveRadio" GroupName="SetPos" Style="{StaticResource PillRadio}" Content="正上方" Checked="OverlayAppearance_Changed" />
+                                            <RadioButton x:Name="SetPosBelowRadio" GroupName="SetPos" Style="{StaticResource PillRadio}" Content="正下方" Checked="OverlayAppearance_Changed" />
                                         </StackPanel>
                                     </Border>
                                 </Grid>
@@ -444,15 +444,15 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0">
                                         <TextBlock Text="最大显示条数 (1–10)" Style="{StaticResource FieldLabel}" />
-                                        <TextBox x:Name="MaxLinesBox" />
+                                        <TextBox x:Name="MaxLinesBox" TextChanged="OverlayAppearanceText_Changed" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="2">
                                         <TextBlock Text="原文间距 DIP" Style="{StaticResource FieldLabel}" />
-                                        <TextBox x:Name="OverlayGapBox" />
+                                        <TextBox x:Name="OverlayGapBox" TextChanged="OverlayAppearanceText_Changed" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="4">
                                         <TextBlock Text="空闲淡出秒数 (0=常驻)" Style="{StaticResource FieldLabel}" />
-                                        <TextBox x:Name="IdleFadeBox" />
+                                        <TextBox x:Name="IdleFadeBox" TextChanged="OverlayAppearanceText_Changed" />
                                     </StackPanel>
                                 </Grid>
                                 <Border Style="{StaticResource FullDivider}" />

@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -12,14 +14,95 @@ namespace OwTranslator.App.UI;
 
 public partial class TranslationOverlayWindow : Window
 {
-    public sealed record OverlayLineItem(
-        string SenderPrefix,
-        string TranslatedBody,
-        Brush ChannelBrush,
-        Brush SenderBrush,
-        Brush CardBackground,
-        double FontSize,
-        double LineHeight);
+    public sealed class OverlayLineItem : INotifyPropertyChanged
+    {
+        private Brush cardBackground;
+        private Brush cardBorderBrush;
+        private double fontSize;
+        private double lineHeight;
+
+        public OverlayLineItem(
+            long seq,
+            string senderPrefix,
+            string translatedBody,
+            Brush channelBrush,
+            Brush senderBrush,
+            Brush cardBackground,
+            Brush cardBorderBrush,
+            double fontSize,
+            double lineHeight,
+            bool animateEntrance)
+        {
+            Seq = seq;
+            SenderPrefix = senderPrefix;
+            TranslatedBody = translatedBody;
+            ChannelBrush = channelBrush;
+            SenderBrush = senderBrush;
+            this.cardBackground = cardBackground;
+            this.cardBorderBrush = cardBorderBrush;
+            this.fontSize = fontSize;
+            this.lineHeight = lineHeight;
+            AnimateEntrance = animateEntrance;
+        }
+
+        public long Seq { get; }
+        public string SenderPrefix { get; }
+        public string TranslatedBody { get; }
+        public Brush ChannelBrush { get; }
+        public Brush SenderBrush { get; }
+        public bool AnimateEntrance { get; }
+
+        public Brush CardBackground
+        {
+            get => cardBackground;
+            private set { if (!ReferenceEquals(cardBackground, value)) { cardBackground = value; OnPropertyChanged(); } }
+        }
+
+        public Brush CardBorderBrush
+        {
+            get => cardBorderBrush;
+            private set { if (!ReferenceEquals(cardBorderBrush, value)) { cardBorderBrush = value; OnPropertyChanged(); } }
+        }
+
+        public double FontSize
+        {
+            get => fontSize;
+            private set { if (Math.Abs(fontSize - value) > 0.01) { fontSize = value; OnPropertyChanged(); } }
+        }
+
+        public double LineHeight
+        {
+            get => lineHeight;
+            private set { if (Math.Abs(lineHeight - value) > 0.01) { lineHeight = value; OnPropertyChanged(); } }
+        }
+
+        public void ApplyStyle(Brush bg, Brush border, double newFontSize, double newLineHeight)
+        {
+            CardBackground = bg;
+            CardBorderBrush = border;
+            FontSize = newFontSize;
+            LineHeight = newLineHeight;
+        }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        private void OnPropertyChanged([CallerMemberName] string? name = null) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    }
+
+    private static readonly ChatMessage[] PreviewSamples =
+    [
+        new(1, "Kim", "탱차이 힐좀", ChatChannel.Team, DetectedLanguage.Korean, 0, 0, MessageStatus.Translated, "坦克差距，求奶一口"),
+        new(2, "Kenji", "ナイスウルト！そのまま押そう", ChatChannel.All, DetectedLanguage.Japanese, 0, 0, MessageStatus.Translated, "大招放得漂亮！直接往前压"),
+        new(3, "MercyMain", "c9!! get on point", ChatChannel.Team, DetectedLanguage.English, 0, 0, MessageStatus.Translated, "C9 了！！快踩点"),
+        new(4, "Minji", "들어가서 궁 쓰자", ChatChannel.Group, DetectedLanguage.Korean, 0, 0, MessageStatus.Translated, "进点开大吧"),
+        new(5, "Sora", "後ろにトレーサーいるよ", ChatChannel.Team, DetectedLanguage.Japanese, 0, 0, MessageStatus.Translated, "后排有猎空注意保一下"),
+        new(6, "Alex", "ana 1hp behind", ChatChannel.Team, DetectedLanguage.English, 0, 0, MessageStatus.Translated, "安娜残血在后方"),
+        new(7, "Jisoo", "나노 줄게 들어가", ChatChannel.Whisper, DetectedLanguage.Korean, 0, 0, MessageStatus.Translated, "给你纳米激素，冲吧"),
+        new(8, "Haru", "回復ありがとう！", ChatChannel.Team, DetectedLanguage.Japanese, 0, 0, MessageStatus.Translated, "谢谢治疗！"),
+        new(9, "Nova", "group up before push", ChatChannel.Team, DetectedLanguage.English, 0, 0, MessageStatus.Translated, "先集合再一起推进"),
+        new(10, null, "heal plz", ChatChannel.Team, DetectedLanguage.English, 0, 0, MessageStatus.Translated, "求治疗（未知发送者示例）")
+    ];
 
     private readonly ObservableCollection<OverlayLineItem> items = [];
     private readonly DispatcherTimer idleFadeTimer;
@@ -52,6 +135,8 @@ public partial class TranslationOverlayWindow : Window
 
     public bool IsUserVisible => userVisible;
     public bool IsSuspendedNoSpace => suspendedNoSpace;
+    public bool IsPreviewMode => previewMode;
+    public bool HasCaptureRect => currentCaptureRect is { Width: > 0, Height: > 0 };
     public nint WindowHandle => hwnd;
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -74,17 +159,13 @@ public partial class TranslationOverlayWindow : Window
         if (enabled)
         {
             idleFadeTimer.Stop();
-            RebuildItems(
-            [
-                new ChatMessage(1, "Kim", "탱차이 힐좀", ChatChannel.Team, DetectedLanguage.Korean, 0, 0, MessageStatus.Translated, "坦克差距，求奶一口"),
-                new ChatMessage(2, "Kenji", "ナイスウルト！", ChatChannel.All, DetectedLanguage.Japanese, 0, 0, MessageStatus.Translated, "大招放得漂亮！"),
-                new ChatMessage(3, null, "heal plz", ChatChannel.Team, DetectedLanguage.English, 0, 0, MessageStatus.Translated, "求治疗（未知发送者示例）")
-            ]);
-            AnimateOpacity(1.0, 150);
+            SyncItems(PreviewSamples, animateNew: false);
+            AnimateOpacity(1.0, 120);
         }
         else
         {
-            RebuildItems(latestMessages);
+            SyncItems(latestMessages, animateNew: false);
+            RestartIdleTimerIfNeeded();
         }
         Reposition();
         RefreshVisibility();
@@ -93,8 +174,7 @@ public partial class TranslationOverlayWindow : Window
     public void UpdateConfig(AppConfig config)
     {
         currentConfig = config;
-        if (!previewMode) RebuildItems(latestMessages);
-        else SetPreviewMode(true);
+        SyncItems(previewMode ? PreviewSamples : latestMessages, animateNew: false);
         Reposition();
         RestartIdleTimerIfNeeded();
     }
@@ -111,7 +191,7 @@ public partial class TranslationOverlayWindow : Window
         if (previewMode) return;
 
         bool hadContent = items.Count > 0;
-        RebuildItems(messages);
+        SyncItems(messages, animateNew: true);
         Reposition();
 
         if (items.Count > 0)
@@ -128,7 +208,8 @@ public partial class TranslationOverlayWindow : Window
 
     public (OverlayLayoutResult? Overlay, ReplyBarLayoutResult? ReplyBar) ComputeLayout(double replyWidthDip = 460, double replyHeightDip = 94)
     {
-        if (currentCaptureRect is not { Width: > 0, Height: > 0 } rect)
+        var effectiveRect = GetEffectiveCaptureRect();
+        if (effectiveRect is not { Width: > 0, Height: > 0 } rect)
             return (null, null);
 
         try
@@ -153,6 +234,31 @@ public partial class TranslationOverlayWindow : Window
         }
     }
 
+    private PhysicalRect? GetEffectiveCaptureRect()
+    {
+        if (currentCaptureRect is { Width: > 0, Height: > 0 } rect)
+            return rect;
+
+        if (!previewMode)
+            return null;
+
+        // When previewing without a calibrated capture box yet, anchor to a virtual
+        // reference box on the primary monitor with ample room both above and below.
+        try
+        {
+            var display = DisplayWorkAreaProvider.GetFor(new PhysicalRect(0, 0, 1, 1));
+            int w = Math.Min((int)Math.Round(480 * display.DpiScaleX), Math.Max(260, display.WorkArea.Width / 2));
+            int h = Math.Min((int)Math.Round(120 * display.DpiScaleY), Math.Max(80, display.WorkArea.Height / 6));
+            int x = display.WorkArea.X + (int)Math.Round(48 * display.DpiScaleX);
+            int y = display.WorkArea.Y + (display.WorkArea.Height - h) / 2;
+            return new PhysicalRect(x, y, w, h);
+        }
+        catch
+        {
+            return new PhysicalRect(48, 420, 480, 120);
+        }
+    }
+
     private void Reposition()
     {
         var (layout, _) = ComputeLayout();
@@ -166,7 +272,7 @@ public partial class TranslationOverlayWindow : Window
         if (layout.SuspendedNoSpace)
         {
             SetSuspendedNoSpace(true);
-            Hide();
+            if (IsVisible) Hide();
             return;
         }
 
@@ -174,7 +280,10 @@ public partial class TranslationOverlayWindow : Window
         RootGrid.VerticalAlignment = layout.ActualPosition == LayoutSide.Below
             ? VerticalAlignment.Top
             : VerticalAlignment.Bottom;
+
         MaxHeight = layout.MaxHeightDip;
+        Width = Math.Max(120, layout.WorkAreaBoundsDip.Width);
+        Height = Math.Max(48, layout.WorkAreaBoundsDip.Height);
 
         if (hwnd != 0)
         {
@@ -185,24 +294,43 @@ public partial class TranslationOverlayWindow : Window
 
     private void RefreshVisibility()
     {
-        bool shouldShow = userVisible && !suspendedNoSpace && currentCaptureRect.HasValue && (items.Count > 0 || previewMode);
+        bool hasAnchor = GetEffectiveCaptureRect().HasValue;
+        bool shouldShow = (userVisible || previewMode) && !suspendedNoSpace && hasAnchor && (items.Count > 0 || previewMode);
         if (shouldShow)
         {
             if (!IsVisible)
             {
                 Show();
+                if (hwnd == 0) hwnd = new WindowInteropHelper(this).Handle;
                 if (hwnd != 0)
                 {
                     Win32WindowStyles.ApplyClickThroughOverlayStyles(hwnd);
-                    var (layout, _) = ComputeLayout();
-                    if (layout is { SuspendedNoSpace: false })
-                        Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
+                    ApplyPhysicalPlacement();
+                    // Re-apply once after WPF completes first-show layout so WPF never overrides Win32 bounds.
+                    Dispatcher.BeginInvoke(DispatcherPriority.Loaded, ApplyPhysicalPlacement);
                 }
+            }
+            else if (hwnd != 0)
+            {
+                ApplyPhysicalPlacement();
             }
         }
         else if (IsVisible)
         {
             Hide();
+        }
+    }
+
+    private void ApplyPhysicalPlacement()
+    {
+        if (hwnd == 0) return;
+        var (layout, _) = ComputeLayout();
+        if (layout is { SuspendedNoSpace: false })
+        {
+            MaxHeight = layout.MaxHeightDip;
+            Width = Math.Max(120, layout.WorkAreaBoundsDip.Width);
+            Height = Math.Max(48, layout.WorkAreaBoundsDip.Height);
+            Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
         }
     }
 
@@ -213,36 +341,87 @@ public partial class TranslationOverlayWindow : Window
         onSuspendedNoSpaceChanged(value);
     }
 
-    private void RebuildItems(IReadOnlyList<ChatMessage> messages)
+    private void SyncItems(IReadOnlyList<ChatMessage> messages, bool animateNew)
     {
+        int maxLines = Math.Clamp(currentConfig.MaxVisibleLines, 1, 10);
+        var (cardBg, cardBorder, fontSize, lineHeight) = BuildStyleBrushes();
+
+        // Filter translated lines and keep only the latest maxLines entries.
+        var desired = new List<ChatMessage>(Math.Min(messages.Count, maxLines));
+        for (int i = 0; i < messages.Count; i++)
+        {
+            var msg = messages[i];
+            if (msg.Status == MessageStatus.Translated && !string.IsNullOrWhiteSpace(msg.TranslatedText))
+                desired.Add(msg);
+        }
+        if (desired.Count > maxLines)
+            desired.RemoveRange(0, desired.Count - maxLines);
+
+        // Fast path: identical message sequence -> update styles in-place with zero flicker.
+        if (desired.Count == items.Count)
+        {
+            bool same = true;
+            for (int i = 0; i < desired.Count; i++)
+            {
+                string expectedPrefix = string.IsNullOrWhiteSpace(desired[i].SenderName) ? "" : $"[{desired[i].SenderName}] ";
+                if (items[i].Seq != desired[i].Seq ||
+                    items[i].SenderPrefix != expectedPrefix ||
+                    items[i].TranslatedBody != desired[i].TranslatedText)
+                {
+                    same = false;
+                    break;
+                }
+            }
+
+            if (same)
+            {
+                for (int i = 0; i < items.Count; i++)
+                    items[i].ApplyStyle(cardBg, cardBorder, fontSize, lineHeight);
+                return;
+            }
+        }
+
+        var existingSeqs = new HashSet<long>();
+        foreach (var item in items) existingSeqs.Add(item.Seq);
+
         items.Clear();
-        byte alphaLeft = (byte)Math.Clamp((int)Math.Round(currentConfig.OverlayOpacity * 224), 45, 240);
-        byte alphaRight = (byte)Math.Clamp((int)Math.Round(alphaLeft * 0.78), 35, 220);
+        foreach (var msg in desired)
+        {
+            var (channelBrush, senderBrush) = GetChannelBrushes(msg.Channel);
+            string prefix = string.IsNullOrWhiteSpace(msg.SenderName) ? "" : $"[{msg.SenderName}] ";
+            bool shouldAnimate = animateNew && !existingSeqs.Contains(msg.Seq);
+            items.Add(new OverlayLineItem(msg.Seq, prefix, msg.TranslatedText!, channelBrush, senderBrush,
+                cardBg, cardBorder, fontSize, lineHeight, shouldAnimate));
+        }
+    }
+
+    private (Brush CardBg, Brush CardBorder, double FontSize, double LineHeight) BuildStyleBrushes()
+    {
+        double opacity = Math.Clamp(currentConfig.OverlayOpacity, 0.3, 1.0);
+        byte alphaLeft = (byte)Math.Clamp((int)Math.Round(opacity * 242), 55, 245);
+        byte alphaRight = (byte)Math.Clamp((int)Math.Round(opacity * 204), 40, 215);
         var cardBg = new LinearGradientBrush(
-            Color.FromArgb(alphaLeft, 20, 20, 22),
-            Color.FromArgb(alphaRight, 20, 20, 22),
+            Color.FromArgb(alphaLeft, 18, 18, 22),
+            Color.FromArgb(alphaRight, 18, 18, 22),
             new Point(0, 0.5),
             new Point(1, 0.5));
         cardBg.Freeze();
 
+        byte borderAlpha = (byte)Math.Clamp((int)Math.Round(opacity * 54), 16, 60);
+        var cardBorder = new SolidColorBrush(Color.FromArgb(borderAlpha, 255, 255, 255));
+        cardBorder.Freeze();
+
         double fontSize = Math.Clamp(currentConfig.FontSizeDip, 11, 30);
         double lineHeight = Math.Round(fontSize * 1.4, 1);
-
-        foreach (var msg in messages)
-        {
-            if (msg.Status != MessageStatus.Translated || string.IsNullOrWhiteSpace(msg.TranslatedText))
-                continue;
-
-            var (channelBrush, senderBrush) = GetChannelBrushes(msg.Channel);
-            string prefix = string.IsNullOrWhiteSpace(msg.SenderName) ? "" : $"[{msg.SenderName}] ";
-            items.Add(new OverlayLineItem(prefix, msg.TranslatedText, channelBrush, senderBrush, cardBg, fontSize, lineHeight));
-        }
+        return (cardBg, cardBorder, fontSize, lineHeight);
     }
 
     private double EstimateDesiredHeightDip()
     {
-        int count = Math.Max(1, Math.Min(currentConfig.MaxVisibleLines, Math.Max(items.Count, previewMode ? 3 : 1)));
-        double rowHeight = Math.Clamp(currentConfig.FontSizeDip, 11, 30) * 1.65 + 15;
+        int maxLines = Math.Clamp(currentConfig.MaxVisibleLines, 1, 10);
+        int count = Math.Max(1, Math.Min(maxLines, items.Count > 0 ? items.Count : (previewMode ? Math.Min(maxLines, PreviewSamples.Length) : 1)));
+        double fontSize = Math.Clamp(currentConfig.FontSizeDip, 11, 30);
+        double rowHeight = fontSize * 1.55 + 22;
         return Math.Max(48, count * rowHeight + 8);
     }
 

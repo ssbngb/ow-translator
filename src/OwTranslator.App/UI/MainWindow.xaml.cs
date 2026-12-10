@@ -25,6 +25,7 @@ public partial class MainWindow : Window
     private readonly ReplyBarWindow replyBarWindow;
     private readonly TrayIconService tray;
     private readonly DispatcherTimer toastTimer;
+    private readonly DispatcherTimer overlayAutoSaveTimer;
     private readonly ObservableCollection<GlossaryEntry> filteredGlossary = [];
     private GlobalHotkeyManager? hotkeys;
     private HwndSource? hwndSource;
@@ -48,6 +49,13 @@ public partial class MainWindow : Window
         {
             toastTimer.Stop();
             HideToastAnimated();
+        };
+
+        overlayAutoSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+        overlayAutoSaveTimer.Tick += (_, _) =>
+        {
+            overlayAutoSaveTimer.Stop();
+            CommitLiveOverlayAppearance();
         };
 
         overlayWindow = new TranslationOverlayWindow(
@@ -142,6 +150,12 @@ public partial class MainWindow : Window
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
+        if (overlayAutoSaveTimer.IsEnabled)
+        {
+            overlayAutoSaveTimer.Stop();
+            CommitLiveOverlayAppearance();
+        }
+
         if (!isExiting)
         {
             e.Cancel = true;
@@ -155,6 +169,7 @@ public partial class MainWindow : Window
         }
 
         toastTimer.Stop();
+        overlayAutoSaveTimer.Stop();
         hwndSource?.RemoveHook(WndProc);
         hotkeys?.Dispose();
         tray.Dispose();
@@ -787,10 +802,95 @@ public partial class MainWindow : Window
     private void OverlayPreviewCheck_Changed(object sender, RoutedEventArgs e)
     {
         if (loadingControls) return;
-        overlayWindow.SetPreviewMode(OverlayPreviewCheck.IsChecked == true);
+        bool enabled = OverlayPreviewCheck.IsChecked == true;
+        if (enabled)
+        {
+            overlayWindow.UpdateConfig(BuildLiveOverlayAppearanceConfig());
+        }
+        overlayWindow.SetPreviewMode(enabled);
+        if (enabled && !overlayWindow.HasCaptureRect)
+        {
+            ShowFeedback("当前未框选聊天区，已在屏幕默认参考位置显示预览悬浮窗");
+        }
     }
 
-    private void OverlaySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e) => UpdateSliderLabels();
+    private void OverlaySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        UpdateSliderLabels();
+        if (loadingControls || !IsLoaded) return;
+        ApplyLiveOverlayAppearance();
+    }
+
+    private void OverlayAppearance_Changed(object sender, RoutedEventArgs e)
+    {
+        if (loadingControls || !IsLoaded) return;
+        ApplyLiveOverlayAppearance();
+    }
+
+    private void OverlayAppearanceText_Changed(object sender, TextChangedEventArgs e)
+    {
+        if (loadingControls || !IsLoaded) return;
+        ApplyLiveOverlayAppearance();
+    }
+
+    private void ApplyLiveOverlayAppearance()
+    {
+        var live = BuildLiveOverlayAppearanceConfig();
+        overlayWindow.UpdateConfig(live);
+
+        // Keep Dashboard quick-position pills synchronized without triggering recursive saves.
+        bool prevLoading = loadingControls;
+        loadingControls = true;
+        try
+        {
+            DashPosAboveRadio.IsChecked = live.OverlayPosition == OverlayPosition.Above;
+            DashPosBelowRadio.IsChecked = live.OverlayPosition == OverlayPosition.Below;
+        }
+        finally
+        {
+            loadingControls = prevLoading;
+        }
+
+        overlayAutoSaveTimer.Stop();
+        overlayAutoSaveTimer.Start();
+    }
+
+    private AppConfig BuildLiveOverlayAppearanceConfig()
+    {
+        var cfg = host.Config;
+        var pos = SetPosBelowRadio.IsChecked == true ? OverlayPosition.Below : OverlayPosition.Above;
+        int maxLines = int.TryParse(MaxLinesBox.Text.Trim(), out int parsedLines) && parsedLines is >= 1 and <= 10
+            ? parsedLines : cfg.MaxVisibleLines;
+        double gap = double.TryParse(OverlayGapBox.Text.Trim(), CultureInfo.InvariantCulture, out double parsedGap) && parsedGap is >= 0 and <= 64
+            ? parsedGap : cfg.OverlayGapDip;
+        int fade = int.TryParse(IdleFadeBox.Text.Trim(), out int parsedFade) && parsedFade is >= 0 and <= 300
+            ? parsedFade : cfg.IdleFadeSeconds;
+
+        return cfg with
+        {
+            OverlayPosition = pos,
+            MaxVisibleLines = maxLines,
+            OverlayGapDip = gap,
+            FontSizeDip = Math.Round(FontSizeSlider.Value),
+            OverlayOpacity = Math.Round(OpacitySlider.Value, 2),
+            IdleFadeSeconds = fade
+        };
+    }
+
+    private void CommitLiveOverlayAppearance()
+    {
+        var live = BuildLiveOverlayAppearanceConfig();
+        if (live == host.Config) return;
+        try
+        {
+            host.UpdateConfig(live);
+            overlayWindow.UpdateConfig(host.Config);
+        }
+        catch
+        {
+            // Keep live preview responsive; explicit Save button will surface validation errors.
+        }
+    }
 
     private void UpdateSliderLabels()
     {
@@ -801,6 +901,7 @@ public partial class MainWindow : Window
 
     private void SaveOverlayFilterSettings_Click(object sender, RoutedEventArgs e)
     {
+        overlayAutoSaveTimer.Stop();
         if (!int.TryParse(MaxLinesBox.Text.Trim(), out int maxLines) || maxLines is < 1 or > 10)
         { ShowFeedback("最大显示条数需在 1–10 之间", isError: true); return; }
         if (!double.TryParse(OverlayGapBox.Text.Trim(), CultureInfo.InvariantCulture, out double gap) || gap is < 0 or > 64)
@@ -809,16 +910,24 @@ public partial class MainWindow : Window
         { ShowFeedback("淡出秒数需在 0–300 之间（0 为常驻）", isError: true); return; }
 
         var nextHotkeys = new HotkeySettings(HkReplyBox.Text.Trim(), HkCalibrateBox.Text.Trim(), HkPauseBox.Text.Trim(), HkOverlayBox.Text.Trim());
-        if (hotkeys != null && !hotkeys.TryRebind(nextHotkeys, out string? hkError))
-        {
-            HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 69, 58));
-            HotkeyStatusText.Text = $"✗ {hkError}";
-            ShowFeedback($"热键注册失败：{hkError}", isError: true);
-            return;
-        }
+        var effectiveHotkeys = host.Config.Hotkeys;
+        string? hotkeyWarning = null;
 
-        HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(48, 209, 88));
-        HotkeyStatusText.Text = $"✓ 已绑定：{nextHotkeys.Reply} · {nextHotkeys.Calibrate} · {nextHotkeys.Pause} · {nextHotkeys.ToggleOverlay}";
+        if (nextHotkeys != host.Config.Hotkeys)
+        {
+            if (hotkeys != null && !hotkeys.TryRebind(nextHotkeys, out string? hkError))
+            {
+                HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 69, 58));
+                HotkeyStatusText.Text = $"✗ {hkError}";
+                hotkeyWarning = $"热键注册失败（{hkError}），已保留原热键";
+            }
+            else
+            {
+                effectiveHotkeys = nextHotkeys;
+                HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(48, 209, 88));
+                HotkeyStatusText.Text = $"✓ 已绑定：{nextHotkeys.Reply} · {nextHotkeys.Calibrate} · {nextHotkeys.Pause} · {nextHotkeys.ToggleOverlay}";
+            }
+        }
 
         var pos = SetPosBelowRadio.IsChecked == true ? OverlayPosition.Below : OverlayPosition.Above;
         var nextConfig = host.Config with
@@ -829,7 +938,7 @@ public partial class MainWindow : Window
             FontSizeDip = Math.Round(FontSizeSlider.Value),
             OverlayOpacity = Math.Round(OpacitySlider.Value, 2),
             IdleFadeSeconds = fade,
-            Hotkeys = nextHotkeys,
+            Hotkeys = effectiveHotkeys,
             Filters = host.Config.Filters with
             {
                 EnableTeam = FilterTeamCheck.IsChecked == true,
@@ -841,7 +950,16 @@ public partial class MainWindow : Window
                 DisplayName = string.IsNullOrWhiteSpace(DisplayNameBox.Text) ? null : DisplayNameBox.Text.Trim()
             }
         };
-        TryApplyConfig(nextConfig, "悬浮窗、快捷键与过滤设置已保存");
+
+        if (hotkeyWarning != null)
+        {
+            if (TryApplyConfig(nextConfig, null))
+                ShowFeedback($"悬浮窗与过滤设置已保存，但{hotkeyWarning}", isError: true);
+        }
+        else
+        {
+            TryApplyConfig(nextConfig, "悬浮窗、快捷键与过滤设置已保存");
+        }
     }
 
     // ==================== PAGE 4: GLOSSARY & OCR ====================
