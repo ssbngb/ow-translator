@@ -17,7 +17,8 @@ public static class OverlayLayoutCalculator
     public static (OverlayLayoutResult Overlay, ReplyBarLayoutResult ReplyBar) Calculate(
         PhysicalRect captureRect, PhysicalRect workArea, double dpiScaleX, double dpiScaleY,
         OverlayPosition preferredPosition, double desiredContentHeightDip, double replyBarWidthDip,
-        double replyBarHeightDip, double gapDip = 8, double minOverlayHeightDip = 48)
+        double replyBarHeightDip, double gapDip = 8, double minOverlayHeightDip = 48,
+        double? preferredWidthDip = null)
     {
         if (captureRect.Width <= 0 || captureRect.Height <= 0) throw new ArgumentOutOfRangeException(nameof(captureRect));
         if (workArea.Width <= 0 || workArea.Height <= 0) throw new ArgumentOutOfRangeException(nameof(workArea));
@@ -41,7 +42,10 @@ public static class OverlayLayoutCalculator
         {
             var space = slots.Area(side.Value);
             int height = Math.Min(desiredHeight, space.Height);
-            int width = Math.Min(captureRect.Width, space.Width);
+            int targetWidth = preferredWidthDip is double w && double.IsFinite(w) && w > 0
+                ? Pixels(w, dpiScaleX)
+                : captureRect.Width;
+            int width = Math.Min(targetWidth, space.Width);
             var bounds = slots.Place(side.Value, width, height, outerEdge: false);
             overlay = new(bounds, ToDip(bounds, workArea, dpiScaleX, dpiScaleY), side,
                 space.Height / dpiScaleY, false);

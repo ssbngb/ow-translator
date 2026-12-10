@@ -159,4 +159,19 @@ public sealed class OverlayLayoutCalculatorTests
         Assert.Throws<ArgumentOutOfRangeException>(() => OverlayLayoutCalculator.Calculate(Work, Work, dpi, 1,
             OverlayPosition.Above, 60, 100, 48));
     }
+
+    [Theory]
+    [InlineData(240, 240)]
+    [InlineData(520, 520)]
+    [InlineData(1200, 800)]
+    public void PreferredWidthRespectsCustomWidthAndClampsToWorkArea(double preferredWidthDip, int expectedWidthPx)
+    {
+        var capture = new PhysicalRect(100, 200, 320, 100);
+        var (overlay, _) = OverlayLayoutCalculator.Calculate(capture, Work, 1, 1,
+            OverlayPosition.Above, 60, 160, 34, preferredWidthDip: preferredWidthDip);
+        Assert.False(overlay.SuspendedNoSpace);
+        Assert.Equal(expectedWidthPx, overlay.PhysicalBounds.Width);
+        Assert.True(Work.Contains(overlay.PhysicalBounds));
+        Assert.False(capture.Intersects(overlay.PhysicalBounds));
+    }
 }

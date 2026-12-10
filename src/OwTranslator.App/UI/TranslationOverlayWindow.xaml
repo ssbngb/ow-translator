@@ -18,7 +18,9 @@
                 <ItemsControl.ItemTemplate>
                     <DataTemplate>
                         <Border Margin="0,2.5" CornerRadius="8" Padding="0" Background="{Binding CardBackground}"
-                                BorderBrush="{Binding CardBorderBrush}" BorderThickness="0.9">
+                                BorderBrush="{Binding CardBorderBrush}" BorderThickness="0.9"
+                                HorizontalAlignment="{Binding CardHorizontalAlignment}"
+                                MaxWidth="{Binding CardMaxWidth}">
                             <Border.RenderTransform>
                                 <TranslateTransform x:Name="LineSlide" Y="0" />
                             </Border.RenderTransform>

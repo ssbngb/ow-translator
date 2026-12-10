@@ -51,6 +51,8 @@ public sealed record AppConfig
     public double OverlayGapDip { get; init; } = 8;
     public double FontSizeDip { get; init; } = 16;
     public double OverlayOpacity { get; init; } = 0.9;
+    public bool OverlayCompactWidth { get; init; } = true;
+    public double OverlayMaxWidthDip { get; init; } = 420;
     public int IdleFadeSeconds { get; init; } = 12;
     public HotkeySettings Hotkeys { get; init; } = new();
     public CaptureAnchor? CaptureAnchor { get; init; }

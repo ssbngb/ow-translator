@@ -293,6 +293,9 @@ public partial class MainWindow : Window
 
             MaxLinesBox.Text = cfg.MaxVisibleLines.ToString(CultureInfo.InvariantCulture);
             OverlayGapBox.Text = cfg.OverlayGapDip.ToString("0.#", CultureInfo.InvariantCulture);
+            WidthFitRadio.IsChecked = cfg.OverlayCompactWidth;
+            WidthFixedRadio.IsChecked = !cfg.OverlayCompactWidth;
+            OverlayWidthSlider.Value = Math.Clamp(cfg.OverlayMaxWidthDip, 180, 720);
             FontSizeSlider.Value = Math.Clamp(cfg.FontSizeDip, 12, 26);
             OpacitySlider.Value = Math.Clamp(cfg.OverlayOpacity, 0.3, 1.0);
             IdleFadeBox.Text = cfg.IdleFadeSeconds.ToString(CultureInfo.InvariantCulture);
@@ -823,6 +826,7 @@ public partial class MainWindow : Window
 
     private void OverlayAppearance_Changed(object sender, RoutedEventArgs e)
     {
+        UpdateSliderLabels();
         if (loadingControls || !IsLoaded) return;
         ApplyLiveOverlayAppearance();
     }
@@ -871,6 +875,8 @@ public partial class MainWindow : Window
             OverlayPosition = pos,
             MaxVisibleLines = maxLines,
             OverlayGapDip = gap,
+            OverlayCompactWidth = WidthFitRadio.IsChecked != false,
+            OverlayMaxWidthDip = Math.Round(OverlayWidthSlider.Value),
             FontSizeDip = Math.Round(FontSizeSlider.Value),
             OverlayOpacity = Math.Round(OpacitySlider.Value, 2),
             IdleFadeSeconds = fade
@@ -894,7 +900,9 @@ public partial class MainWindow : Window
 
     private void UpdateSliderLabels()
     {
-        if (FontSizeLabel == null || OpacityLabel == null) return;
+        if (FontSizeLabel == null || OpacityLabel == null || OverlayWidthLabel == null) return;
+        string widthTitle = WidthFixedRadio?.IsChecked == true ? "背景条固定宽度" : "背景条最大宽度";
+        OverlayWidthLabel.Text = $"{widthTitle}：{OverlayWidthSlider.Value:0} DIP";
         FontSizeLabel.Text = $"字号：{FontSizeSlider.Value:0} DIP";
         OpacityLabel.Text = $"背景不透明度：{OpacitySlider.Value * 100:0}%";
     }
@@ -935,6 +943,8 @@ public partial class MainWindow : Window
             OverlayPosition = pos,
             MaxVisibleLines = maxLines,
             OverlayGapDip = gap,
+            OverlayCompactWidth = WidthFitRadio.IsChecked != false,
+            OverlayMaxWidthDip = Math.Round(OverlayWidthSlider.Value),
             FontSizeDip = Math.Round(FontSizeSlider.Value),
             OverlayOpacity = Math.Round(OpacitySlider.Value, 2),
             IdleFadeSeconds = fade,

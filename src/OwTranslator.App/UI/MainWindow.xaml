@@ -418,17 +418,37 @@
                                     </Border>
                                 </Grid>
                                 <Border Style="{StaticResource FullDivider}" />
+                                <Grid Height="50" Margin="16,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="消息背景条长度（自适应仅包裹文字，避免遮挡视野）" VerticalAlignment="Center" FontSize="13.5" Foreground="{DynamicResource TextPrimaryBrush}" />
+                                    <Border Grid.Column="1" Background="{DynamicResource BgSegmentTrackBrush}" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" CornerRadius="8" Padding="2" VerticalAlignment="Center">
+                                        <StackPanel Orientation="Horizontal">
+                                            <RadioButton x:Name="WidthFitRadio" GroupName="OverlayWidthMode" Style="{StaticResource PillRadio}" Content="自适应文字" Checked="OverlayAppearance_Changed" />
+                                            <RadioButton x:Name="WidthFixedRadio" GroupName="OverlayWidthMode" Style="{StaticResource PillRadio}" Content="统一等宽" Checked="OverlayAppearance_Changed" />
+                                        </StackPanel>
+                                    </Border>
+                                </Grid>
+                                <Border Style="{StaticResource FullDivider}" />
                                 <Grid Margin="16,12">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="20" />
+                                        <ColumnDefinition Width="18" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="18" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0">
+                                        <TextBlock x:Name="OverlayWidthLabel" Text="背景条最大宽度：420 DIP" Style="{StaticResource FieldLabel}" />
+                                        <Slider x:Name="OverlayWidthSlider" Minimum="180" Maximum="720" TickFrequency="10" IsSnapToTickEnabled="True" ValueChanged="OverlaySlider_ValueChanged" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
                                         <TextBlock x:Name="FontSizeLabel" Text="字号：16 DIP" Style="{StaticResource FieldLabel}" />
                                         <Slider x:Name="FontSizeSlider" Minimum="12" Maximum="26" TickFrequency="1" IsSnapToTickEnabled="True" ValueChanged="OverlaySlider_ValueChanged" />
                                     </StackPanel>
-                                    <StackPanel Grid.Column="2">
+                                    <StackPanel Grid.Column="4">
                                         <TextBlock x:Name="OpacityLabel" Text="背景不透明度：90%" Style="{StaticResource FieldLabel}" />
                                         <Slider x:Name="OpacitySlider" Minimum="0.3" Maximum="1.0" TickFrequency="0.05" IsSnapToTickEnabled="True" ValueChanged="OverlaySlider_ValueChanged" />
                                     </StackPanel>

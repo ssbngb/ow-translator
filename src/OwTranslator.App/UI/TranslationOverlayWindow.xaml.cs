@@ -20,6 +20,8 @@ public partial class TranslationOverlayWindow : Window
         private Brush cardBorderBrush;
         private double fontSize;
         private double lineHeight;
+        private HorizontalAlignment cardHorizontalAlignment;
+        private double cardMaxWidth;
 
         public OverlayLineItem(
             long seq,
@@ -31,6 +33,8 @@ public partial class TranslationOverlayWindow : Window
             Brush cardBorderBrush,
             double fontSize,
             double lineHeight,
+            HorizontalAlignment cardHorizontalAlignment,
+            double cardMaxWidth,
             bool animateEntrance)
         {
             Seq = seq;
@@ -42,6 +46,8 @@ public partial class TranslationOverlayWindow : Window
             this.cardBorderBrush = cardBorderBrush;
             this.fontSize = fontSize;
             this.lineHeight = lineHeight;
+            this.cardHorizontalAlignment = cardHorizontalAlignment;
+            this.cardMaxWidth = cardMaxWidth;
             AnimateEntrance = animateEntrance;
         }
 
@@ -76,12 +82,27 @@ public partial class TranslationOverlayWindow : Window
             private set { if (Math.Abs(lineHeight - value) > 0.01) { lineHeight = value; OnPropertyChanged(); } }
         }
 
-        public void ApplyStyle(Brush bg, Brush border, double newFontSize, double newLineHeight)
+        public HorizontalAlignment CardHorizontalAlignment
+        {
+            get => cardHorizontalAlignment;
+            private set { if (cardHorizontalAlignment != value) { cardHorizontalAlignment = value; OnPropertyChanged(); } }
+        }
+
+        public double CardMaxWidth
+        {
+            get => cardMaxWidth;
+            private set { if (Math.Abs(cardMaxWidth - value) > 0.5) { cardMaxWidth = value; OnPropertyChanged(); } }
+        }
+
+        public void ApplyStyle(Brush bg, Brush border, double newFontSize, double newLineHeight,
+            HorizontalAlignment alignment, double maxWidth)
         {
             CardBackground = bg;
             CardBorderBrush = border;
             FontSize = newFontSize;
             LineHeight = newLineHeight;
+            CardHorizontalAlignment = alignment;
+            CardMaxWidth = maxWidth;
         }
 
         public event PropertyChangedEventHandler? PropertyChanged;
@@ -216,6 +237,7 @@ public partial class TranslationOverlayWindow : Window
         {
             var display = DisplayWorkAreaProvider.GetFor(rect);
             double desiredHeight = EstimateDesiredHeightDip();
+            double preferredWidthDip = Math.Clamp(currentConfig.OverlayMaxWidthDip, 180, 720);
             var result = OverlayLayoutCalculator.Calculate(
                 rect,
                 display.WorkArea,
@@ -225,7 +247,8 @@ public partial class TranslationOverlayWindow : Window
                 desiredHeight,
                 replyWidthDip,
                 replyHeightDip,
-                currentConfig.OverlayGapDip);
+                currentConfig.OverlayGapDip,
+                preferredWidthDip: preferredWidthDip);
             return (result.Overlay, result.ReplyBar);
         }
         catch
@@ -344,7 +367,7 @@ public partial class TranslationOverlayWindow : Window
     private void SyncItems(IReadOnlyList<ChatMessage> messages, bool animateNew)
     {
         int maxLines = Math.Clamp(currentConfig.MaxVisibleLines, 1, 10);
-        var (cardBg, cardBorder, fontSize, lineHeight) = BuildStyleBrushes();
+        var (cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth) = BuildStyleBrushes();
 
         // Filter translated lines and keep only the latest maxLines entries.
         var desired = new List<ChatMessage>(Math.Min(messages.Count, maxLines));
@@ -376,7 +399,7 @@ public partial class TranslationOverlayWindow : Window
             if (same)
             {
                 for (int i = 0; i < items.Count; i++)
-                    items[i].ApplyStyle(cardBg, cardBorder, fontSize, lineHeight);
+                    items[i].ApplyStyle(cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth);
                 return;
             }
         }
@@ -391,11 +414,11 @@ public partial class TranslationOverlayWindow : Window
             string prefix = string.IsNullOrWhiteSpace(msg.SenderName) ? "" : $"[{msg.SenderName}] ";
             bool shouldAnimate = animateNew && !existingSeqs.Contains(msg.Seq);
             items.Add(new OverlayLineItem(msg.Seq, prefix, msg.TranslatedText!, channelBrush, senderBrush,
-                cardBg, cardBorder, fontSize, lineHeight, shouldAnimate));
+                cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth, shouldAnimate));
         }
     }
 
-    private (Brush CardBg, Brush CardBorder, double FontSize, double LineHeight) BuildStyleBrushes()
+    private (Brush CardBg, Brush CardBorder, double FontSize, double LineHeight, HorizontalAlignment Alignment, double MaxWidth) BuildStyleBrushes()
     {
         double opacity = Math.Clamp(currentConfig.OverlayOpacity, 0.3, 1.0);
         byte alphaLeft = (byte)Math.Clamp((int)Math.Round(opacity * 242), 55, 245);
@@ -413,14 +436,33 @@ public partial class TranslationOverlayWindow : Window
 
         double fontSize = Math.Clamp(currentConfig.FontSizeDip, 11, 30);
         double lineHeight = Math.Round(fontSize * 1.4, 1);
-        return (cardBg, cardBorder, fontSize, lineHeight);
+        var alignment = currentConfig.OverlayCompactWidth ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
+        double maxWidth = Math.Clamp(currentConfig.OverlayMaxWidthDip, 180, 720);
+        return (cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth);
     }
 
     private double EstimateDesiredHeightDip()
     {
         int maxLines = Math.Clamp(currentConfig.MaxVisibleLines, 1, 10);
-        int count = Math.Max(1, Math.Min(maxLines, items.Count > 0 ? items.Count : (previewMode ? Math.Min(maxLines, PreviewSamples.Length) : 1)));
         double fontSize = Math.Clamp(currentConfig.FontSizeDip, 11, 30);
+        double lineHeight = Math.Round(fontSize * 1.4, 1);
+        double maxWidth = Math.Clamp(currentConfig.OverlayMaxWidthDip, 180, 720);
+        double charsPerRow = Math.Max(6, (maxWidth - 36) / (fontSize * 0.92));
+
+        if (items.Count > 0)
+        {
+            double total = 8;
+            int shown = Math.Min(maxLines, items.Count);
+            for (int i = 0; i < shown; i++)
+            {
+                int textLen = items[i].SenderPrefix.Length + items[i].TranslatedBody.Length;
+                int wrappedRows = Math.Max(1, (int)Math.Ceiling(textLen / charsPerRow));
+                total += wrappedRows * lineHeight + 19;
+            }
+            return Math.Max(48, total);
+        }
+
+        int count = Math.Max(1, Math.Min(maxLines, previewMode ? Math.Min(maxLines, PreviewSamples.Length) : 1));
         double rowHeight = fontSize * 1.55 + 22;
         return Math.Max(48, count * rowHeight + 8);
     }
