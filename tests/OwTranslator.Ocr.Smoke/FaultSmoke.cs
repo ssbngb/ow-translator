@@ -52,12 +52,20 @@ internal static class FaultSmoke
         lines = await manager.RecognizeAsync(frame, 1.5);
         double fallbackReturned = timer.Elapsed.TotalMilliseconds;
         Program.PrintLines(lines, frame, print: false);
+        await client.WaitForFaultRegistrationAsync();
         if (!locator.IsIncompatible(fingerprint)) throw new InvalidDataException("The isolated incompatible fingerprint was missing.");
         using var freshClient = new OneOcrWorkerClient(exe, locator);
         await freshClient.StartAsync();
         if (freshClient.State != OcrEngineState.OcrUnavailable || freshClient.WorkerProcessId.HasValue)
             throw new InvalidOperationException("New client launched a quarantined runtime.");
         Console.WriteLine($"Mixed consecutive real worker kills {second} (injected native exit 0xC0000005) -> {third} (exit 1), from first kill [ms] t_fallback_ready={fallback:F1} t_fallback_returned={fallbackReturned:F1}, Auto WinRT {language} lines={lines.Count}, isolated quarantine confirmed by fresh client");
+        await using var recheck = new OneOcrWorkerClient(exe, locator, recheck: true);
+        await recheck.StartAsync();
+        if (recheck.State != OcrEngineState.Ready || locator.IsIncompatible(fingerprint))
+            throw new InvalidOperationException("Explicit worker recheck did not clear the selected fingerprint.");
+        var recovered = await recheck.RecognizeAsync(frame, 1.5);
+        Program.PrintLines(recovered, frame, print: false);
+        Console.WriteLine($"Explicit recheck reached Ready and recognized {recovered.Count} lines.");
     }
 
     private static int RequireReplacement(OneOcrWorkerClient client, int previous)

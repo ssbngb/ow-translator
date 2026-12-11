@@ -11,7 +11,7 @@ namespace OwTranslator.Ocr.OneOcr;
 public static class OneOcrPipeProtocol
 {
     public const int MaxResponseBytes = 2 * 1024 * 1024;
-    public sealed record Request(uint Id, CaptureFrame Frame, float Scale);
+    public sealed record Request(uint Id, CaptureFrame Frame, float Scale, bool IncludeGeometry);
 
     internal static float GetWireScale(int width, int height, double scaleOverride)
     {
@@ -25,12 +25,13 @@ public static class OneOcrPipeProtocol
     }
 
     public static async Task WriteRequestAsync(Stream pipe, uint id, CaptureFrame frame,
-        float scale, CancellationToken ct)
+        float scale, CancellationToken ct, bool includeGeometry = false)
     {
         GetWireScale(frame.Width, frame.Height, scale);
         byte[] header = new byte[32];
         "OWOC"u8.CopyTo(header);
         BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(4), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(6), includeGeometry ? (ushort)1 : (ushort)0);
         BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8), id);
         BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(12), frame.Width);
         BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(16), frame.Height);
@@ -45,8 +46,9 @@ public static class OneOcrPipeProtocol
     {
         byte[] header = new byte[32];
         await pipe.ReadExactlyAsync(header, ct).ConfigureAwait(false);
+        ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(6));
         if (!header.AsSpan(0, 4).SequenceEqual("OWOC"u8) ||
-            BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(4)) != 1)
+            BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(4)) != 1 || flags > 1)
             throw new InvalidDataException("Unsupported worker request header.");
         uint id = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(8));
         int width = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(12));
@@ -62,7 +64,7 @@ public static class OneOcrPipeProtocol
         catch (ArgumentOutOfRangeException ex) { throw new InvalidDataException("Unsupported OCR frame scale.", ex); }
         byte[] pixels = GC.AllocateUninitializedArray<byte>(length);
         await pipe.ReadExactlyAsync(pixels, ct).ConfigureAwait(false);
-        return new(id, new CaptureFrame(width, height, stride, pixels, 0, 0, 0), scale);
+        return new(id, new CaptureFrame(width, height, stride, pixels, 0, 0, 0), scale, flags == 1);
     }
 
     public static async Task WriteResponseAsync(Stream pipe, uint id, int status,

@@ -54,7 +54,7 @@
    - **状态 2（3D 动态空闲）**：每 150ms 亮文字带启发式（`< 0.2ms`），命中切状态 3；每 750ms 低频盲检 OCR。
    - **状态 3（活跃突发 4s）**：每 250ms OCR；4s 无变化回落状态 2。
 3. **前后双检抓屏（`IScreenCapturer`）**：
-   - **游戏模式**：选区相对 `Overwatch.exe` 客户区物理像素偏移保存（窗口拖动跟随；最小化/客户区分辨率变化/`WM_DISPLAYCHANGE`/越界即自动暂停提示重校准）。
+   - **游戏模式**：选区相对 `Overwatch.exe` 客户区物理像素偏移保存，随窗口拖动。最小化期间停止抓屏，同尺寸还原后自动续跑。客户区分辨率变化、`WM_DISPLAYCHANGE` 或选区越界时暂停并提示重校准。桌面暂不可用时按原抓屏门禁低频重试。
    - **抓前 + 抓后双检**：`BitBlt` 前后均校验前台合法、未最小化、客户区未变、且 `GetWindow` 向上遍历 `Overwatch.exe` 之上的可见非透明顶层窗（仅排除不重叠的 `TranslationOverlayWindow`；`ReplyBarWindow` 相交视为遮挡）无覆盖 `CaptureRect`。抓前失败跳过，抓后变化丢帧。*(显式边界：桌面 `BitBlt` 无法与 DWM 绝对原子互斥，非内核级采集。)*
    - **尺寸护栏**：校准校验 `Width <= MaxImageDimension && Height <= MaxImageDimension` 且 `Stride * Height <= 16 MB (16,777,216 B)`。
    - **帧不变量**：Top-Down 32-bit `BGRA8888`，`Stride >= Width * 4`，**强制写入 `A = 255`**，记录单调时钟 `long CapturedAt`。
@@ -93,10 +93,10 @@
    - 有界队列 `maxQueue = 16`（队满淘汰最旧未翻项标 `DroppedBackpressure`），并发 `maxConcurrency = 3`；
    - **独立过期截止 `MaxMessageAge = 4.0s`**（自 `FirstObservedAt` 起算）：创建任务即绑定 `FirstObservedAt + 4.0s` 定时 CTS（链接 `ActiveEpochCts`），排队或远端在途到点均转 `Expired`；出队校验 `TimelineEpoch` 且 `remaining > 0.3s` 才派发；
    - **L0**：本地 OW 术语直译（`< 1ms`）；**离线模式严格止步 L0**。
-   - **L1**：会话级 LRU 缓存，键 `(Direction, SourceLang, TargetLang, ActualServingProviderId, ModelOrEndpoint, GlossaryVersionHash, NormalizedText)`；AI 降级至 Bing 的结果仅记在 `EdgeFree` 下；词典热修改立即变更 `GlossaryVersionHash`。
+   - **L1**：会话级 LRU 缓存，键 `(Direction, SourceLang, PrimarySourceLang, TargetLang, ActualServingProviderId, ModelOrEndpoint, EffectiveThinking, GlossaryVersionHash, NormalizedText)`。AI 提供商身份包含实际是否发送禁用 thinking 的参数。AI 降级至 Bing 的结果只记在 `EdgeFree` 下。词典热修改立即变更 `GlossaryVersionHash`。
    - **L2**：总预算 `Min(3.0s, remaining)`，经 `PolicyGate` 读锁派发：
-     - 免费链（`⟪OW0⟫` 只保护句内含义明确的术语；占位符破损时在当前通道剩余预算内用原文重试一次，空译文算失败）：Bing 网页翻译（保留提供方 ID `EdgeFree`，`https://cn.bing.com:443` 同源 GET `/translator` 与表单 POST `/ttranslatev3` 共用 `2.2s`，受整链剩余预算限制）→ MyMemory（`1.2s`，`UTF-8 <= 500B`、显式 `langpair={src}|{dst}`、429 / `MYMEMORY WARNING` 触发熔断）→ Google Web（仅配代理或显式启用，`1.2s`）。统一熔断：网络/超时/429/5xx/配额/空译文连败 3 次冷却 60s（主动取消不计失败）。
-     - Bing 会话按策略代际和页面 TTL 在内存中复用。保持全局 `UseCookies=false`，仅在固定同源 POST 附上适用 Cookie。遇重定向、验证码、字段缺失或空译文即判失败。占位符损坏时只允许上述一次原文重试。401/403 且无挑战信号时最多刷新一次。诊断记录仅含 `Host / Path / StatusCode / LatencyMs`，提供方与传输结果枚举仅供内存健康面板路由。
+     - 免费链（每个请求生成独立占位符前缀，保护句内含义明确的内置术语和显式勾选句内保护的自定义词条；占位符破损时在当前通道剩余预算内用原文重试一次，空译文算失败）：Bing 网页翻译（保留提供方 ID `EdgeFree`，`https://cn.bing.com:443` 同源 GET `/translator` 与表单 POST `/ttranslatev3` 共用 `2.2s`，受整链剩余预算限制）→ MyMemory（`1.2s`，`UTF-8 <= 500B`、显式 `langpair={src}|{dst}`、429 / `MYMEMORY WARNING` 触发熔断）→ Google Web（仅配代理或显式启用，`1.2s`）。统一熔断：网络/超时/429/5xx/配额/空译文连败 3 次冷却 60s。若 429/5xx 给出有效 Retry-After，则立即冷却至少 60s；期满只允许一个半开探测，主动取消不计失败。
+     - Bing 会话按策略代际和页面 TTL 在内存中复用。保持全局 `UseCookies=false`，仅在固定同源 POST 附上适用 Cookie。遇重定向、验证码、字段缺失或空译文即判失败。占位符损坏时只允许上述一次原文重试。401/403 最多刷新一次，200 响应含验证码视为失败。会话锁内已经排队的请求共享最近一次获取失败。诊断记录仅含 `Host / Path / StatusCode / LatencyMs`，提供方与传输结果枚举仅供内存健康面板路由。
      - AI 引擎：DeepSeek 预设 `ApiBaseUrl = "https://api.deepseek.com"`（自动拼 `/v1/chat/completions`，兼容已含完整路径）、模型 `deepseek-flash`、默认发送 `"thinking": { "type": "disabled" }`（非 DeepSeek 服务默认关）；AI 主请求限时 `Min(2.2s, 预算)`，失败且允许降级时免费链仅用扣除已耗时后的余额。
 10. **非阻塞有序回填（`TranslationOverlayWindow`）**：
     - 每次插入/更新后可见列表严格 `visible[i].Seq < visible[i+1].Seq`（`outOfOrder = 0`）；
@@ -117,9 +117,9 @@
 - **管道协议（`PipeOptions.CurrentUserOnly`）**：
   - 请求头（32B 小端）：`Magic("OWOC",4B)` + `Version(1,2B)` + `Flags(2B)` + `RequestId(uint32,4B)` + `OrigW(4B)` + `OrigH(4B)` + `Stride(4B)` + `ScaleOverride(float32,4B;0=Auto)` + `PayloadLen(4B, == Stride*OrigH && <= 16MB)` + 含填充行像素；
   - 响应帧：`RequestId(uint32,4B)` + `StatusCode(4B)` + `JsonLen(4B, <= 2MB)` + `UTF-8 JSON`；
-  - **半帧取消与卡死看门狗**：写/读中途主动取消不计故障，立即关闭销毁当前管道；Worker 见 EOF 丢弃半帧/旧结果回到监听；客户端尝试 **500ms** 内重建新管道，超时仍无法连接说明原生推理卡死 → `Kill(entireProcessTree: true)` 重启 Worker（不计故障）。完好管道上 `RequestId` 不匹配的完整迟到响应直接丢弃。
+  - **半帧取消与卡死看门狗**：写/读中途主动取消不计故障，立即关闭销毁当前管道；Worker 见 EOF 丢弃半帧/旧结果回到监听；客户端尝试 **500ms** 内重建新管道，失败时关闭 Job 回收 Worker。连续两次必须强制回收且其间无成功帧时，会话内降级至 WinOCR。普通取消重连成功免计数；此重启额度耗尽不写入不兼容指纹。完好管道上 `RequestId` 不匹配的完整迟到响应直接丢弃。
 - **运行时来源与版本化缓存**：手动目录 `runtimes/oneocr/` 最优先；否则经 `PackageManager`（失败回退目录扫描）定位 `Microsoft.ScreenSketch`，提取至不可变目录 `%LocalAppData%\OWTranslator\oneocr\versions\<PackageVersion>-<ShortHash>\`（先写临时目录再重命名），原子替换清单 `active-manifest.json`（`File.Move(tmp, active, overwrite: true)`）；组合 SHA-256 指纹覆盖 `oneocr.dll + oneocr.onemodel + onnxruntime.dll`。
-- **故障状态机**：启动握手超时 **5.0s**，单帧超时 **1.5s**。启动 ABI 缺失/原生崩溃写 `incompatible.json`；首次启动超时重试 1 次，连 2 次会话级降级；运行期单次故障丢帧强杀重启（5.0s 截止），重启首帧成功清零计数；任意含崩溃二次故障写 `incompatible.json`，纯两次超时仅会话级降级。强制 OneOCR 或 WinOCR 不可用时进 `OcrUnavailable`。
+- **故障状态机**：每次启动的查找、哈希、复制和握手共用 **5.0s**，单帧超时 **1.5s**。启动 ABI 缺失/原生崩溃写 `incompatible.json`；首次启动超时重试 1 次，连 2 次会话级降级；运行期单次故障丢帧强杀重启（5.0s 截止），重启首帧成功清零计数；任意含崩溃二次故障写 `incompatible.json`，纯两次超时仅会话级降级。强制 OneOCR 或 WinOCR 不可用时进 `OcrUnavailable`。
 
 ### 4.3 `Windows.Media.Ocr` 原生兜底（`WindowsMediaOcrEngine`）
 - 缩放先按 `OcrEngine.MaxImageDimension` 钳制 `effectiveScale`；`OcrLine.BBox` = 同一行所有有效 `OcrWord.BoundingRect` 回映求交后的并集（无有效单词行丢弃）。
@@ -170,7 +170,7 @@ OVERWATCH-TRANSLATOR/
 - **Timeline / 共识 / 代际**：健康回放集 `missing=0, duplicates=0, outOfOrder=0`；晚到旧 `Seq` 不挤掉已满槽位更新消息；`CaptureGeneration`（F8/Alt-Tab/弹窗恢复 `duplicates=0`）；`TimelineEpoch`（清历史时在途确认帧不提交、改选区时排队旧消息取消不外发）；演示模式下回话条相交同样暂停。
 - **自译回声**：非碰撞集 `falseDropTeammate=0`；`1.000s` 采旧帧 → `1.050s` 复制 → `1.100s` 返回不误消耗；旧留屏不消耗；新回声持久抑制；后续新同句正常翻；双次复制 FIFO；剪贴板重试；`SenderName=null` 不触发绑定；同名不同标签（OCR 仅 `Name`）、相似 ID、主播匿名名、NFKC 等价 vs `!/?`、`<4` 字符不抑制及两类已知碰撞行为。
 - **翻译与 PolicyGate**：读锁内 `SendAsync` + 锁外 `Cancel`；回环绕过代理；禁止重定向；独立 `4.0s` 过期；AI 降级缓存按提供方隔离；词典热失效；占位符破损后的原文重试与总预算；MyMemory 500B/配额熔断；日志零明文 URL/Key。
-- **OCR 恢复与隔离**：管道半请求/半响应重连、主动取消后卡死 500ms 看门狗强杀且不计故障、迟到响应丢弃、全部混合故障转换与 `OcrUnavailable`、模拟忽略取消的 WinOCR 零重叠并发并进入 `OcrEngineStalled` + 切 OneOCR 恢复。
+- **OCR 恢复与隔离**：管道半请求/半响应重连、主动取消后卡死 500ms 看门狗关闭 Job，两次实际强制回收触发会话降级、迟到响应丢弃、全部混合故障转换与 `OcrUnavailable`、模拟忽略取消的 WinOCR 零重叠并发并进入 `OcrEngineStalled` + 切 OneOCR 恢复。
 
 ### 实机与发布门槛（待实测签收）
 - **性能与延迟**（固定 Win11 6–8 核基线、60s 增量 CPU 含主进程+Worker）：非游戏/暂停/静态 CPU `< 0.5%`；动态空闲 CPU `<= 2.5%`；OW2 平均 FPS 与 1% Low 波动 `< 2%`；内存 WinOCR ~60–110MB / OneOCR 合计 ~175–250MB；IPC P95 `<= 2ms`；不变量 `FirstObservedAt -> 终态/接纳 <= 4.0s`；L0/L1（空闲基线自 `t0`）启发式 OneOCR `<= 550ms` / WinOCR `<= 700ms`；L2 OneOCR P50 `<= 1.6s` / P95 `<= 2.6s`；恢复里程碑（门禁放行）`t_fault <= 1.5s`, `t_ready <= 6.5s`, `t_next_sent <= 6.75s`, `t_next_returned <= 8.25s`, `t_fallback_ready <= 8.5s`。

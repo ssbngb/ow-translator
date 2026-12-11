@@ -8,6 +8,8 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="OwTranslator.Ocr.Smoke" />
+    <InternalsVisibleTo Include="OwTranslator.App" />
+    <InternalsVisibleTo Include="OwTranslator.Core.Tests" />
     <EmbeddedResource Include="Resources/ow-glossary.json" LogicalName="OwTranslator.Glossary" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
   </ItemGroup>

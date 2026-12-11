@@ -41,7 +41,7 @@ public static class OneOcrWorkerHost
     }
 
     internal static async Task<int> ListenAsync(string name,
-        Func<CaptureFrame, double, IReadOnlyList<OcrLine>> recognize, CancellationToken ct)
+        Func<CaptureFrame, double, bool, IReadOnlyList<OcrLine>> recognize, CancellationToken ct)
     {
         while (true)
         {
@@ -54,7 +54,7 @@ public static class OneOcrWorkerHost
                 {
                     var req = await OneOcrPipeProtocol.ReadRequestAsync(pipe, ct).ConfigureAwait(false);
                     IReadOnlyList<OcrLine> lines;
-                    try { lines = recognize(req.Frame, req.Scale); }
+                    try { lines = recognize(req.Frame, req.Scale, req.IncludeGeometry); }
                     catch (Exception ex) when (IsNativeBindingFailure(ex)) { return NativeFailureExit; }
                     catch (Exception)
                     {

@@ -47,7 +47,7 @@ public sealed class GlossaryTests
         Assert.Equal("join my discord", terms.Protect("join my discord", English, Chinese).Text);
 
         var turret = terms.Protect("avoid the turret", English, Chinese);
-        Assert.Equal("avoid the ⟪OW0⟫", turret.Text);
+        Assert.Matches(@"^avoid the ⟪OWX[A-F0-9]{8}_0⟫$", turret.Text);
         Assert.True(turret.TryRestore(turret.Text, out var turretRestored));
         Assert.Equal("avoid the 炮台", turretRestored);
 
@@ -115,7 +115,8 @@ public sealed class GlossaryTests
     [InlineData("タンク差だ", Japanese, "⟪OW0⟫だ")]
     public void DistinctiveInlineTermsRemainProtected(string text, DetectedLanguage source, string expected)
     {
-        Assert.Equal(expected, new GlossaryStore().Snapshot.Protect(text, source, Chinese).Text);
+        var actual = new GlossaryStore().Snapshot.Protect(text, source, Chinese).Text;
+        Assert.Equal(expected, System.Text.RegularExpressions.Regex.Replace(actual, @"OWX[A-F0-9]{8}_", "OW"));
     }
 
     [Fact]
@@ -123,12 +124,47 @@ public sealed class GlossaryTests
     {
         var terms = new GlossaryStore().Snapshot;
         var phrase = terms.Protect("tank diff and anti, anticipate nano", English, Chinese);
-        Assert.Equal("⟪OW0⟫ and ⟪OW1⟫, anticipate ⟪OW2⟫", phrase.Text);
-        Assert.True(phrase.TryRestore("⟪OW2⟫ / ⟪OW1⟫ / ⟪OW0⟫", out var translation));
+        string prefix = phrase.Text[1..(phrase.Text.IndexOf('_') + 1)];
+        string Markers(string template) => template.Replace("⟪OW", "⟪" + prefix);
+        Assert.Equal(Markers("⟪OW0⟫ and ⟪OW1⟫, anticipate ⟪OW2⟫"), phrase.Text);
+        Assert.True(phrase.TryRestore(Markers("⟪OW2⟫ / ⟪OW1⟫ / ⟪OW0⟫"), out var translation));
         Assert.Contains("坦克差距", translation);
         foreach (var broken in new[] { "", "OW0 and ⟪OW1⟫, ⟪OW2⟫", "⟪OW0⟫ ⟪OW0⟫ ⟪OW1⟫ ⟪OW2⟫",
             "⟪OW0⟫ ⟪OW1⟫ ⟪OW2⟫ ⟪OW3⟫", "⟪OW0⟫ ⟪OW1⟫ ⟪OW02⟫" })
-            Assert.False(phrase.TryRestore(broken, out _));
+            Assert.False(phrase.TryRestore(Markers(broken), out _));
+    }
+
+    [Fact]
+    public void SplitAndCaseFoldedSlotsRestoreOnceAndDetectDuplicateOrMalformedCopies()
+    {
+        var phrase = new GlossaryStore().Snapshot.Protect("nano", English, Chinese);
+        string split = string.Join(" \t", phrase.Text.ToLowerInvariant().ToCharArray());
+        Assert.True(phrase.TryRestore(split, out var restored));
+        Assert.Equal("纳米激素", restored);
+        Assert.True(phrase.HasArtifact(split));
+        Assert.True(phrase.HasArtifact(split.TrimEnd('⟫')));
+        Assert.False(phrase.TryRestore($"{phrase.Text} {split}", out _));
+        Assert.False(phrase.TryRestore($"{phrase.Text} {split.TrimEnd('⟫')}", out _));
+        Assert.False(phrase.HasArtifact("Use OW2"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NormalizedMarkerCopiesAreRejectedWithoutChangingSurroundingText(bool fullWidth)
+    {
+        var phrase = new GlossaryStore().Snapshot.Protect("nano", English, Chinese);
+        string variant = fullWidth ? new string(phrase.Text.Select(c => c switch
+        {
+            '⟪' => '［',
+            '⟫' => '］',
+            _ => (char)(c + 0xfee0)
+        }).ToArray()) : phrase.Text.Insert(2, "\u200b").Insert(6, "\u2060");
+
+        Assert.True(phrase.HasArtifact(variant));
+        Assert.False(phrase.TryRestore($"{phrase.Text} {variant}", out _));
+        Assert.True(phrase.TryRestore($"ＯＷ２ {variant} end\u200b!", out var restored));
+        Assert.Equal("ＯＷ２ 纳米激素 end\u200b!", restored);
     }
 
     [Fact]
@@ -187,7 +223,9 @@ public sealed class GlossaryTests
             var store = new GlossaryStore(path);
             Assert.True(store.Snapshot.TryTranslate("C9", English, Chinese, out _));
             Assert.NotNull(store.RecoveryNotice);
-            Assert.Equal(bad, File.ReadAllText(Assert.Single(Directory.GetFiles(folder, "glossary.json.corrupt-*"))));
+            var backup = File.ReadAllBytes(Assert.Single(Directory.GetFiles(folder, "glossary.json.dpapi-backup-*")));
+            Assert.Equal(bad, System.Text.Encoding.UTF8.GetString(System.Security.Cryptography.ProtectedData.Unprotect(
+                backup, null, System.Security.Cryptography.DataProtectionScope.CurrentUser)));
         }
         finally { Directory.Delete(folder, recursive: true); }
     }

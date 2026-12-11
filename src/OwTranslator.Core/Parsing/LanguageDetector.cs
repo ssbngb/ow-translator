@@ -5,7 +5,8 @@ using OwTranslator.Core.Models;
 
 namespace OwTranslator.Core.Parsing;
 
-public readonly record struct LanguageAnalysis(DetectedLanguage Language, bool HasSubstantiveForeignText);
+public readonly record struct LanguageAnalysis(DetectedLanguage Language, bool HasSubstantiveForeignText,
+    DetectedLanguage PrimaryLanguage = DetectedLanguage.Unknown);
 
 public static partial class LanguageDetector
 {
@@ -13,17 +14,25 @@ public static partial class LanguageDetector
     {
         "tank", "diff", "c9", "hp", "1hp", "dps", "sup", "supp", "ult", "cd", "cc",
         "gg", "ggwp", "wp", "glhf", "ez", "nt", "ns", "mb", "aoe", "op", "ow", "ow2",
-        "afk", "dc", "ot", "tp", "emp", "nano", "suzu", "anti", "grav", "mtd", "otp",
+        "afk", "dc", "ot", "tp", "emp", "nano", "suzu", "anti", "grav", "mtd", "otp", "rez", "swap",
         "potg", "mvp", "dva", "jq", "dj", "kiri", "rein", "bap", "zen", "sig", "hog", "brig"
     };
 
     [GeneratedRegex("[A-Za-z0-9]+", RegexOptions.CultureInvariant)]
     private static partial Regex AlphanumericTokens();
 
+    private const string LatinWordCharacters = @"A-Za-z0-9\p{M}\u00C0-\u024F\u1E00-\u1EFF";
+    private static readonly Regex LatinHeroNames = new(
+        $"(?<![{LatinWordCharacters}])(?:" +
+        string.Join("|", HeroNames.LatinSpellings.Select(NormalizeLanguageEvidence)
+            .OrderByDescending(name => name.Length)
+            .Select(name => string.Join(" +", name.Split(' ').Select(Regex.Escape)))) +
+        $")(?![{LatinWordCharacters}])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     public static LanguageAnalysis Analyze(string body)
     {
         string text = NormalizeLanguageEvidence(body);
-        int hanCount = 0;
+        int hanCount = 0, kanaCount = 0, hangulCount = 0, latinCount = 0;
         bool kana = false, hangul = false, latin = false, extendedLatin = false;
         foreach (Rune rune in text.EnumerateRunes())
         {
@@ -34,12 +43,19 @@ public static partial class LanguageDetector
             if (IsHan(c))
                 hanCount++;
             else if (IsHangul(c))
+            {
                 hangul = true;
+                hangulCount++;
+            }
             else if (IsKana(c))
+            {
                 kana = true;
+                kanaCount++;
+            }
             else if (IsLatin(c))
             {
                 latin = true;
+                latinCount++;
                 extendedLatin |= !rune.IsAscii;
             }
         }
@@ -62,9 +78,21 @@ public static partial class LanguageDetector
 
         bool needsTranslation = latin || japanese || hangul;
         if (chinese && latin && !hangul && !extendedLatin)
-            needsTranslation = !IsChineseWithShortSlang(text, hanCount);
+            needsTranslation = !HasOnlyShortGameTerms(text, hanCount);
 
-        return new(language, needsTranslation);
+        if (language != DetectedLanguage.Mixed) return new(language, needsTranslation, language);
+
+        int nonNameLatinCount = latinCount;
+        if (japanese && !hangul || hangul && !japanese && !chinese)
+            foreach (ValueMatch name in LatinHeroNames.EnumerateMatches(text))
+                foreach (char c in text.AsSpan(name.Index, name.Length))
+                    if (IsLatin(c)) nonNameLatinCount--;
+
+        var primary = hangul && !japanese && !chinese &&
+            (hangulCount >= nonNameLatinCount || HasOnlyShortGameTerms(text, hangulCount)) ? DetectedLanguage.Korean :
+            japanese && !hangul && kanaCount + hanCount >= nonNameLatinCount ? DetectedLanguage.Japanese :
+            chinese && !hangul && !needsTranslation ? DetectedLanguage.Chinese : DetectedLanguage.Unknown;
+        return new(language, needsTranslation, primary);
     }
 
     private static string NormalizeLanguageEvidence(string body)
@@ -89,7 +117,7 @@ public static partial class LanguageDetector
         return words.ToString().Normalize(NormalizationForm.FormKC);
     }
 
-    private static bool IsChineseWithShortSlang(string text, int hanCount)
+    private static bool HasOnlyShortGameTerms(string text, int scriptLetters)
     {
         int tokens = 0;
         foreach (Match match in AlphanumericTokens().Matches(text))
@@ -97,7 +125,7 @@ public static partial class LanguageDetector
             if (match.Value.All(char.IsAsciiDigit))
                 continue;
             tokens++;
-            if (tokens > Math.Min(2, hanCount) || (!ShortSlang.Contains(match.Value) && !HeroNames.Contains(match.Value)))
+            if (tokens > Math.Min(2, scriptLetters) || (!ShortSlang.Contains(match.Value) && !HeroNames.Contains(match.Value)))
                 return false;
         }
         return tokens > 0;

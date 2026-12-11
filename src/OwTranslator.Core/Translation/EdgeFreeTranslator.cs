@@ -13,6 +13,9 @@ internal sealed partial class EdgeFreeTranslator(PolicyGate gate, TimeProvider c
     private static readonly Uri Endpoint = new("https://cn.bing.com/ttranslatev3");
     private readonly SemaphoreSlim sessionLock = new(1);
     private Session? cached;
+    private long failureVersion;
+    private long failedGeneration;
+    private TranslationHttpException? sessionHttpFailure;
 
     private sealed record Session(long Generation, long Started, TimeSpan Lifetime, string Ig,
         string Iid, string Key, string Token, CookieContainer Cookies);
@@ -38,18 +41,27 @@ internal sealed partial class EdgeFreeTranslator(PolicyGate gate, TimeProvider c
 
     private async Task<Session> GetSessionAsync(TranslationRequest request, Session? rejected, TranslationBudget budget)
     {
+        long priorFailure = Volatile.Read(ref failureVersion);
         await sessionLock.WaitAsync(budget.Token).ConfigureAwait(false);
         try
         {
             if (cached is { } current && current.Generation == request.PolicyGeneration &&
                 !ReferenceEquals(current, rejected) && clock.GetElapsedTime(current.Started) < current.Lifetime)
                 return current;
+            if (priorFailure != failureVersion && failedGeneration == request.PolicyGeneration)
+            {
+                if (sessionHttpFailure is { } failure)
+                    throw new TranslationHttpException(failure.StatusCode.GetValueOrDefault(), failure.RetryAfter);
+                throw new InvalidDataException("Translation session unavailable.");
+            }
 
             cached = null;
             long started = clock.GetTimestamp();
             using var get = new HttpRequestMessage(HttpMethod.Get, Page);
             using var response = await Gate.SendAsync(Id, get, request.PolicyGeneration, request.TimelineEpoch,
                 budget.Token, budget).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.TooManyRequests || (int)response.StatusCode is >= 500 and <= 599)
+                throw StatusFailure(response);
             if (response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("Session page unavailable.");
             string html = await response.Content.ReadAsStringAsync(budget.Token).ConfigureAwait(false);
             var ig = PageIg().Match(html);
@@ -74,6 +86,17 @@ internal sealed partial class EdgeFreeTranslator(PolicyGate gate, TimeProvider c
                 throw new TimeoutException("Translation session expired during acquisition.");
             return cached = new(request.PolicyGeneration, started, lifetime, ig.Groups[1].Value,
                 iid.Groups[1].Value, parameters.Groups[1].Value, parameters.Groups[2].Value, cookies);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or TimeoutException or HttpRequestException or IOException ||
+                                   ex is OperationCanceledException && budget.Remaining <= TimeSpan.Zero)
+        {
+            if (priorFailure == failureVersion)
+            {
+                failedGeneration = request.PolicyGeneration;
+                sessionHttpFailure = ex as TranslationHttpException;
+                Interlocked.Increment(ref failureVersion);
+            }
+            throw;
         }
         finally { sessionLock.Release(); }
     }
@@ -107,8 +130,8 @@ internal sealed partial class EdgeFreeTranslator(PolicyGate gate, TimeProvider c
             post.Headers.Add("Origin", Page.GetLeftPart(UriPartial.Authority));
             using var response = await Gate.SendAsync(Id, post, request.PolicyGeneration, request.TimelineEpoch,
                 budget.Token, budget).ConfigureAwait(false);
-            string body = await response.Content.ReadAsStringAsync(budget.Token).ConfigureAwait(false);
-            if (Challenge().IsMatch(body)) return null;
+            if (response.StatusCode == HttpStatusCode.TooManyRequests || (int)response.StatusCode is >= 500 and <= 599)
+                throw StatusFailure(response);
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             {
                 Interlocked.CompareExchange(ref cached, null, session);
@@ -116,6 +139,8 @@ internal sealed partial class EdgeFreeTranslator(PolicyGate gate, TimeProvider c
                 continue;
             }
             if (response.StatusCode != HttpStatusCode.OK) return null;
+            string body = await response.Content.ReadAsStringAsync(budget.Token).ConfigureAwait(false);
+            if (Challenge().IsMatch(body)) return null;
             using var json = JsonDocument.Parse(body);
             return StringProperty(First(Property(First(json.RootElement), "translations")), "text");
         }

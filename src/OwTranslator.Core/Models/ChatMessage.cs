@@ -8,7 +8,14 @@ public enum MessageStatus
 }
 
 public sealed record OcrLine(string Text, RectD BBox,
-    ChatChannel Channel = ChatChannel.Unknown, double ChannelConfidence = 0.0);
+    ChatChannel Channel = ChatChannel.Unknown, double ChannelConfidence = 0.0)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public OcrNativeGeometry? NativeGeometry { get; init; }
+}
+
+public sealed record OcrNativeGeometry(float X1, float Y1, float X2, float Y2,
+    float X3, float Y3, float X4, float Y4, int ImageWidth, int ImageHeight);
 
 public sealed record ParsedMessage(string? SenderName, string Body, ChatChannel Channel,
     DetectedLanguage SourceLang, MessageStatus Status = MessageStatus.Pending);

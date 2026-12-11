@@ -14,8 +14,9 @@ internal sealed class JobObjectGuard : IDisposable
     }
 
     private readonly WaitHandle process;
+    private readonly object registrationSync = new();
     private readonly RegisteredWaitHandle exitRegistration;
-    private readonly TaskCompletionSource exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<int> exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal int ProcessId { get; }
 
     private JobObjectGuard(SafeFileHandle job, ProcessInfo info)
@@ -25,19 +26,29 @@ internal sealed class JobObjectGuard : IDisposable
         process = new ProcessWaitHandle(info.Process);
         try
         {
-            exitRegistration = ThreadPool.RegisterWaitForSingleObject(process,
-                (_, _) => exited.TrySetResult(), null, Timeout.Infinite, executeOnlyOnce: true);
+            lock (registrationSync)
+                exitRegistration = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => PublishExit(),
+                    null, Timeout.Infinite, executeOnlyOnce: true);
         }
         catch { process.Dispose(); throw; }
     }
 
-    internal async Task<int> WaitForExitAsync(CancellationToken ct)
+    private void PublishExit()
     {
-        await exited.Task.WaitAsync(ct).ConfigureAwait(false);
-        if (!GetExitCodeProcess(process.SafeWaitHandle, out int code))
-            throw new Win32Exception(Marshal.GetLastPInvokeError());
-        return code;
+        int exitCode = -1;
+        try
+        {
+            if (GetExitCodeProcess(process.SafeWaitHandle, out int code)) exitCode = code;
+        }
+        finally
+        {
+            lock (registrationSync) exitRegistration.Unregister(null);
+            process.Dispose();
+            exited.TrySetResult(exitCode);
+        }
     }
+
+    internal Task<int> WaitForExitAsync(CancellationToken ct) => exited.Task.WaitAsync(ct);
 
     internal static JobObjectGuard Start(string appExe, string arguments)
     {
@@ -94,9 +105,6 @@ internal sealed class JobObjectGuard : IDisposable
     public void Dispose()
     {
         job.Dispose();
-        exitRegistration.Unregister(null);
-        exited.TrySetCanceled();
-        process.Dispose();
     }
 
     [StructLayout(LayoutKind.Sequential)]

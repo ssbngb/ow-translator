@@ -19,8 +19,9 @@ public static partial class ProxyHttpClientFactory
 
     internal static Uri ValidateApiBase(string value)
     {
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || !IsSafeDestination(uri) || uri.Query.Length > 0)
-            throw new ArgumentException("The API base must be an HTTPS endpoint or an explicit HTTP loopback endpoint.");
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || !IsSafeDestination(uri) || uri.Query.Length > 0 ||
+            uri.GetComponents(UriComponents.StrongAuthority, UriFormat.UriEscaped).Contains('@'))
+            throw new ArgumentException("Use an HTTPS or explicit HTTP loopback API endpoint without userinfo, query or fragment.");
         return uri;
     }
 

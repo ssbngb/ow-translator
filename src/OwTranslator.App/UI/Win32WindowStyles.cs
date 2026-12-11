@@ -57,8 +57,10 @@ internal static class Win32WindowStyles
     public static nint GetCurrentForegroundWindow() => GetForegroundWindow();
 
     public static bool HasPhysicalBounds(nint hwnd, PhysicalRect bounds) =>
-        GetWindowRect(hwnd, out var rect) && rect.Left == bounds.X && rect.Top == bounds.Y &&
-        rect.Right - rect.Left == bounds.Width && rect.Bottom - rect.Top == bounds.Height;
+        GetPhysicalBounds(hwnd) == bounds;
+
+    public static PhysicalRect? GetPhysicalBounds(nint hwnd) => GetWindowRect(hwnd, out var rect)
+        ? new(rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top) : null;
 
     public static bool TryActivateWindow(nint hwnd) => hwnd != 0 && SetForegroundWindow(hwnd);
 

@@ -8,6 +8,17 @@ namespace OwTranslator.Core.Tests;
 
 public sealed class WorkerProtocolTests
 {
+    [Fact]
+    public async Task GeometryIsRequestedOnlyInDiagnosticFrames()
+    {
+        using var pipe = new MemoryStream();
+        var pixel = new CaptureFrame(1, 1, 4, [0, 0, 0, 255], 0, 0, 0);
+        await OneOcrPipeProtocol.WriteRequestAsync(pipe, 1, pixel, 1, default);
+        await OneOcrPipeProtocol.WriteRequestAsync(pipe, 2, pixel, 2, default, includeGeometry: true);
+        pipe.Position = 0;
+        Assert.False((await OneOcrPipeProtocol.ReadRequestAsync(pipe, default)).IncludeGeometry);
+        Assert.True((await OneOcrPipeProtocol.ReadRequestAsync(pipe, default)).IncludeGeometry);
+    }
     private static readonly CaptureFrame Frame = new(1, 2, 8, new byte[16], 0, 0, 0);
 
     [Fact]
@@ -64,7 +75,7 @@ public sealed class WorkerProtocolTests
         string name = Guid.NewGuid().ToString("N");
         using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         int calls = 0;
-        var host = OneOcrWorkerHost.ListenAsync(name, (_, _) =>
+        var host = OneOcrWorkerHost.ListenAsync(name, (_, _, _) =>
         {
             if (++calls == 1) throw new OneOcrNativeStatusException(5);
             return [new("valid", new(0, 0, 1, 1))];
@@ -94,7 +105,7 @@ public sealed class WorkerProtocolTests
         using var finishFirst = new ManualResetEventSlim();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int inferences = 0;
-        var host = OneOcrWorkerHost.ListenAsync(name, (_, _) =>
+        var host = OneOcrWorkerHost.ListenAsync(name, (_, _, _) =>
         {
             if (Interlocked.Increment(ref inferences) == 1)
             {

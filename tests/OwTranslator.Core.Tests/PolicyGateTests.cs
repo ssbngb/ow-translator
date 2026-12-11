@@ -29,6 +29,98 @@ public sealed class PolicyGateTests
         public void Record(ProviderId provider, TransportErrorKind outcome, TranslatorDiagnostic diagnostic) => throw new IOException("Log sink unavailable.");
     }
 
+    private sealed class ReadBarrierHandler(HttpMessageHandler inner, TaskCompletionSource buffering,
+        TaskCompletionSource bodyCancelled) : DelegatingHandler(inner)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var response = await base.SendAsync(request, ct);
+            response.Content = new ReadBarrierContent(response.Content, buffering, bodyCancelled);
+            return response;
+        }
+    }
+
+    private sealed class ReadBarrierContent(HttpContent inner, TaskCompletionSource buffering,
+        TaskCompletionSource bodyCancelled) : HttpContent
+    {
+        protected override bool TryComputeLength(out long length)
+        {
+            length = inner.Headers.ContentLength ?? 0;
+            return inner.Headers.ContentLength.HasValue;
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, default);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken ct)
+        {
+            try
+            {
+                using var wire = await inner.ReadAsStreamAsync(ct);
+                var first = new byte[1];
+                Assert.Equal(1, await wire.ReadAsync(first, ct));
+                await stream.WriteAsync(first, ct);
+                buffering.TrySetResult();
+                await wire.CopyToAsync(stream, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                bodyCancelled.TrySetResult();
+                throw;
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    [Fact]
+    public async Task LoopbackReturns429BeforeSlowBodyAndCancelsSlowSuccessfulBody()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        string origin = $"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}";
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var log = new Recorder();
+        var buffering = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bodyCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var gate = new PolicyGate(new() { TranslationMode = TranslationMode.Ai, ApiBaseUrl = origin + "/private-fixture" },
+            (uri, proxy) => new ReadBarrierHandler(ProxyHttpClientFactory.CreateHandler(uri, proxy), buffering, bodyCancelled),
+            diagnostics: log);
+        foreach (int status in new[] { 429, 200 })
+        {
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+            using var req = new HttpRequestMessage(HttpMethod.Get, origin + "/private-fixture/v1/chat/completions");
+            var pending = gate.SendAsync(ProviderId.OpenAiCompatible, req, 0, null, cancellation.Token);
+            using var peer = await listener.AcceptTcpClientAsync(deadline.Token);
+            using var wire = peer.GetStream();
+            using var reader = new StreamReader(wire, Encoding.ASCII, leaveOpen: true);
+            while (await reader.ReadLineAsync(deadline.Token) is { Length: > 0 }) { }
+            await wire.WriteAsync(Encoding.ASCII.GetBytes(
+                $"HTTP/1.1 {status} Fixture\r\nRetry-After: 61\r\nContent-Length: 9000\r\nConnection: close\r\n\r\n"), deadline.Token);
+            if (status == 429)
+            {
+                using var response = await pending.WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.Equal(HttpStatusCode.TooManyRequests, response.StatusCode);
+                Assert.Equal(TimeSpan.FromSeconds(61), response.Headers.RetryAfter?.Delta);
+            }
+            else
+            {
+                await wire.WriteAsync("{"u8.ToArray(), deadline.Token);
+                await buffering.Task.WaitAsync(deadline.Token);
+                Assert.False(pending.IsCompleted);
+                cancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+                await bodyCancelled.Task.WaitAsync(deadline.Token);
+            }
+        }
+        Assert.Equal(new int?[] { 429, null }, log.Entries.Select(entry => entry.StatusCode));
+        Assert.All(log.Entries, entry => Assert.DoesNotContain("private-fixture", entry.ToString()));
+    }
+
     [Fact]
     public async Task DiagnosticIoFailureCannotTriggerAnotherProvider()
     {
@@ -241,7 +333,7 @@ public sealed class PolicyGateTests
         var entries = log.Entries.ToArray();
         Assert.Equal(2, entries.Length);
         Assert.Equal("/get", entries[0].Path);
-        Assert.Equal("gateway.example", entries[1].Host);
+        Assert.Equal("[redacted]", entries[1].Host);
         Assert.Equal(429, entries[1].StatusCode);
         string data = string.Join("\n", entries.Select(e => e.ToString()));
         Assert.DoesNotContain("private-token", data);

@@ -10,14 +10,16 @@ internal sealed class MyMemoryTranslator(PolicyGate gate)
 {
     private const string Endpoint = "https://api.mymemory.translated.net/get";
     public override string CacheIdentity(AppConfig config) => Endpoint;
+    private static string? SourceCode(TranslationRequest request) =>
+        LanguageCode(request.SourceLang == DetectedLanguage.Mixed ? request.PrimarySourceLang : request.SourceLang);
     public static bool CanSend(TranslationRequest request) =>
         Encoding.UTF8.GetByteCount(request.Text) <= 500 &&
-        LanguageCode(request.SourceLang) is not null && LanguageCode(request.TargetLang) is not null;
+        SourceCode(request) is not null && LanguageCode(request.TargetLang) is not null;
 
     public override async Task<string?> TranslateAsync(TranslationRequest request, AppConfig config, TranslationBudget budget)
     {
         if (!CanSend(request)) return null;
-        string pair = LanguageCode(request.SourceLang) + "|" + LanguageCode(request.TargetLang);
+        string pair = SourceCode(request) + "|" + LanguageCode(request.TargetLang);
         string url = Endpoint + "?langpair=" + Uri.EscapeDataString(pair) + "&q=" + Uri.EscapeDataString(request.Text);
         string body = await SendAsync(new(HttpMethod.Get, url), request, budget).ConfigureAwait(false);
         if (body.Contains("MYMEMORY WARNING", StringComparison.OrdinalIgnoreCase))

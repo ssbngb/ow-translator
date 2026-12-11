@@ -24,7 +24,7 @@ public sealed class ParserTests
     [Theory]
     [InlineData("[Kim]: I switched to Ana")]
     [InlineData("[Kim]：I switched to Ana")]
-    [InlineData("[Kim: I switched to Ana")]
+    [InlineData("［Kim］：I switched to Ana")]
     [InlineData("(Kim]: I switched to Ana")]
     [InlineData("[Kim): I switched to Ana")]
     [InlineData("(Kim): I switched to Ana")]
@@ -64,7 +64,7 @@ public sealed class ParserTests
     [Fact]
     public void UnrecognizedParentheticalIsNotAWheel()
     {
-        Assert.Equal(ChatLinePrefixKind.None,
+        Assert.Equal(ChatLinePrefixKind.Ambiguous,
             ChatLinePrefixRecognizer.Recognize("[Kim] (InventedHero): I need healing").Kind);
         Assert.Equal("Kim", Parse("[Kim]: I need healing")!.SenderName);
     }
@@ -74,6 +74,45 @@ public sealed class ParserTests
     [InlineData("［Kim］（安娜）：需要治疗")]
     public void FullwidthVoiceWheelRequiresKnownHero(string text) =>
         Assert.Equal(ChatLinePrefixKind.VoiceWheel, ChatLinePrefixRecognizer.Recognize(text).Kind);
+
+    [Theory]
+    [InlineData("BlueFox 01］集合")]
+    [InlineData("BlueFox 01：集合")]
+    [InlineData("BlueFox 01]hold this point")]
+    [InlineData("BlueFox 01）hold this point")]
+    [InlineData("BlueFox］ joined the game.")]
+    [InlineData("BlueFox 01：")]
+    [InlineData("Brigitte_01:hold this point")]
+    [InlineData("[BlueFox 01 hold this point")]
+    [InlineData("BlueFox (Ana)：集合")]
+    [InlineData("［蓝狐（安娜）:集合")]
+    [InlineData("푸른여우］(아나)：集合")]
+    [InlineData("青狐（アナ）：集合")]
+    public void MissingPrefixDelimitersAreStrongLocalBoundaries(string text)
+    {
+        var prefix = ChatLinePrefixRecognizer.Recognize(text);
+        Assert.Equal(ChatLinePrefixKind.Ambiguous, prefix.Kind);
+        Assert.True(prefix.IsStrongBoundary);
+        Assert.Equal(MessageStatus.SkippedLocal, Parse(text)!.Status);
+    }
+
+    [Theory]
+    [InlineData("10:30 push")]
+    [InlineData("2:1 hold")]
+    [InlineData("２：１ hold")]
+    public void TimeAndScoreBodiesCanStartOrContinueChat(string text)
+    {
+        var parsed = Assert.IsType<ParsedMessage>(Parse(text));
+        Assert.Equal(MessageStatus.Pending, parsed.Status);
+        Assert.Null(parsed.SenderName);
+        Assert.Equal(text, parsed.Body);
+
+        var merged = Assert.Single(LineMerger.Merge([
+            new("[RedWolf]: wait", new(0, 0, 100, 20), ChatChannel.Team, 1),
+            new(text, new(0, 22, 100, 42), ChatChannel.Team, 1)
+        ]));
+        Assert.Equal("wait " + text, OwChatParser.Parse(merged, new FilterSettings())!.Body);
+    }
 
     [Theory]
     [InlineData("[System]:")]

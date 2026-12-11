@@ -3,6 +3,8 @@ obj/
 .vs/
 *.user
 config.json
+config.json.*
+*.dpapi-backup-*
 *secret*
 *.key
 

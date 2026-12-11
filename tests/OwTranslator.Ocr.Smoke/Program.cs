@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Pipes;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -21,6 +22,12 @@ internal static class Program
     private static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (args is ["--oneocr-worker", var pipe, var observed])
+        {
+            if (observed.StartsWith("race:", StringComparison.Ordinal))
+                return ExitOnSignal(pipe, observed[5..]).GetAwaiter().GetResult();
+            return HangAfterOneRequest(pipe, observed).GetAwaiter().GetResult();
+        }
         if (args is ["--labeled-replay", var published] && File.Exists(published))
         {
             try { return RunPublishedReplay(Path.GetFullPath(published)); }
@@ -32,6 +39,30 @@ internal static class Program
             catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
         }
         return RunSmoke(args);
+    }
+
+    private static async Task<int> ExitOnSignal(string name, string barrier)
+    {
+        using var connected = EventWaitHandle.OpenExisting(barrier + ".connected");
+        using var exit = EventWaitHandle.OpenExisting(barrier + ".exit");
+        using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await pipe.WaitForConnectionAsync();
+        connected.Set();
+        return exit.WaitOne(TimeSpan.FromSeconds(15)) ? 37 : 38;
+    }
+
+    private static async Task<int> HangAfterOneRequest(string name, string observed)
+    {
+        using var handled = EventWaitHandle.OpenExisting(observed);
+        using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await pipe.WaitForConnectionAsync();
+        await OneOcrPipeProtocol.WriteResponseAsync(pipe, 0, 0, [], default);
+        await OneOcrPipeProtocol.ReadRequestAsync(pipe, default);
+        handled.Set();
+        await Task.Delay(Timeout.Infinite);
+        return 0;
     }
 
     // A regular project build and a RID-specific publish can contain different assemblies.
@@ -149,7 +180,15 @@ internal static class Program
             Console.Error.WriteLine("OneOCR smoke failed: " + ex);
             passed = false;
         }
-        finally { Directory.Delete(cache, recursive: true); }
+        finally
+        {
+            try { await DeleteWorkerCacheAsync(cache); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"Could not release the smoke runtime cache ({ex.GetType().Name}).");
+                passed = false;
+            }
+        }
 
         try
         {
@@ -179,6 +218,17 @@ internal static class Program
 
     internal static OneOcrRuntimeLocator CreateLocator(string exe, string cache) =>
         NewLocator(Path.Combine(Path.GetDirectoryName(exe)!, "runtimes", "oneocr"), cache);
+
+    internal static async Task DeleteWorkerCacheAsync(string directory)
+    {
+        // A Job close and Windows unloading the native image are separate events.
+        for (int attempt = 0; ; attempt++)
+        {
+            try { Directory.Delete(directory, recursive: true); return; }
+            catch (Exception ex) when (attempt < 6 && ex is IOException or UnauthorizedAccessException)
+            { await Task.Delay(100 << attempt); }
+        }
+    }
 
     private static async Task MeasureRecognition(OneOcrWorkerClient client, CaptureFrame[] frames)
     {

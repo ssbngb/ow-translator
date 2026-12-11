@@ -1,4 +1,5 @@
 using OwTranslator.Core.Models;
+using OwTranslator.Core.Parsing;
 
 namespace OwTranslator.Core.Translation;
 
@@ -38,6 +39,8 @@ public sealed class HybridTranslator : ITranslator
         if (remaining <= TimeSpan.Zero || string.IsNullOrWhiteSpace(request.Text) ||
             request.TargetLang is DetectedLanguage.Unknown or DetectedLanguage.Mixed) return null;
 
+        if (request.SourceLang == DetectedLanguage.Mixed && request.PrimarySourceLang == DetectedLanguage.Unknown)
+            request = request with { PrimarySourceLang = LanguageDetector.Analyze(request.Text).PrimaryLanguage };
         var terms = glossary.Snapshot;
         if (terms.TryTranslate(request.Text, request.SourceLang, request.TargetLang, out var direct))
         {
@@ -47,13 +50,14 @@ public sealed class HybridTranslator : ITranslator
         var config = snapshot.Config;
         if (config.TranslationMode == TranslationMode.LocalOnly) return null;
         using var budget = new TranslationBudget(clock, started, remaining < MaxRemoteBudget ? remaining : MaxRemoteBudget, ct);
-        if (config.TranslationMode == TranslationMode.Ai)
+        if (config.TranslationMode == TranslationMode.Ai && !config.HasUnreadableApiBaseUrl)
         {
             var cached = session.FindCached(ai, request, config, terms, budget, ct);
             if (cached != null) return cached;
             var result = await session.AttemptAsync(ai, request, config, terms, null, budget, ct).ConfigureAwait(false);
-            if (result != null || !config.AllowAiFallback) return result;
+            if (result != null) return result;
         }
+        if (config.TranslationMode == TranslationMode.Ai && !config.AllowAiFallback) return null;
         var freeCached = free.FindCached(request, config, terms, budget, ct);
         if (freeCached != null) return freeCached;
         return await free.TranslateAsync(request, config, terms, budget, ct).ConfigureAwait(false);
@@ -66,6 +70,7 @@ public sealed class HybridTranslator : ITranslator
         var config = snapshot.Config;
         if (config.TranslationMode == TranslationMode.LocalOnly)
             throw new InvalidOperationException("Connectivity testing is disabled in local-only mode.");
+        if (config.TranslationMode == TranslationMode.Ai && config.HasUnreadableApiBaseUrl) return false;
         RemoteTranslator primary = config.TranslationMode == TranslationMode.Ai ? ai : free.Primary;
         var probe = new TranslationRequest("Hello", DetectedLanguage.English, DetectedLanguage.Chinese,
             TranslationDirection.Incoming, snapshot.Generation);

@@ -1,8 +1,12 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using OwTranslator.App.Runtime;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Pipeline;
+using OwTranslator.Core.Storage;
+using OwTranslator.Core.Translation;
 using OwTranslator.Ocr;
+using OwTranslator.Ocr.Capture;
 using OwTranslator.Ocr.OneOcr;
 using Xunit;
 
@@ -27,6 +31,7 @@ public sealed class WorkerClientTests
     {
         using var rig = new Rig(first, second);
         await rig.Client.StartAsync();
+        await rig.Client.WaitForFaultRegistrationAsync();
         Assert.Equal(OcrEngineState.OcrUnavailable, rig.Client.State);
         Assert.Equal(count, rig.Starts);
         Assert.Equal(marked, rig.Marked);
@@ -51,13 +56,48 @@ public sealed class WorkerClientTests
         await rig.Client.StartAsync();
         await Assert.ThrowsAsync<OcrFrameDroppedException>(() => rig.Client.RecognizeAsync(Pixel));
         await rig.Client.StartAsync();
+        await rig.Client.WaitForFaultRegistrationAsync();
         Assert.Equal(OcrEngineState.OcrUnavailable, rig.Client.State);
         Assert.Equal(2, rig.Starts);
         Assert.Equal(marked, rig.Marked);
     }
 
     [Fact]
-    public async Task AsyncShutdownWaitsForAnInProgressLaunchWithoutBlockingCaller()
+    public async Task RealHungWorkerExitsAfterEachCancellationAndAutoFallsBack()
+    {
+        string exe = Path.Combine(AppContext.BaseDirectory, "OwTranslator.Ocr.Smoke.exe");
+        string signalName = @"Local\OWTranslator.Test." + Guid.NewGuid().ToString("N");
+        using var readRequest = new EventWaitHandle(false, EventResetMode.AutoReset, signalName);
+        int starts = 0, marked = 0;
+        await using var client = new OneOcrWorkerClient(() =>
+        {
+            starts++;
+            return new WorkerProcess(exe, signalName);
+        }, () => marked++, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+        using var fallback = new Rig(Behavior.Success);
+        await fallback.Client.StartAsync();
+        var manager = new OcrRuntimeManager(client, fallback.Client);
+        await client.StartAsync();
+        for (int i = 0; i < 2; i++)
+        {
+            Assert.Equal(OcrEngineState.Ready, client.State);
+            using var process = System.Diagnostics.Process.GetProcessById(client.WorkerProcessId!.Value);
+            using var cancellation = new CancellationTokenSource();
+            var reading = client.RecognizeAsync(Pixel, cancellationToken: cancellation.Token);
+            Assert.True(await Task.Run(() => readRequest.WaitOne(TimeSpan.FromSeconds(3))));
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reading);
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
+            await client.StartAsync().WaitAsync(TimeSpan.FromSeconds(6));
+        }
+        Assert.Equal((2, 0), (starts, marked));
+        Assert.Same(fallback.Client, manager.ActiveEngine);
+        Assert.Single(await manager.RecognizeAsync(Pixel));
+        await client.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task AsyncShutdownSettlesAndDisposesAProcessReturnedAfterCancellation()
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
@@ -71,12 +111,122 @@ public sealed class WorkerClientTests
         var start = client.StartAsync();
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var stop = client.DisposeAsync();
-        try { Assert.False(stop.IsCompleted); }
+        try
+        {
+            await stop.AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start);
+        }
         finally { release.Set(); }
-        await stop;
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start);
+        await worker.WaitForExitAsync(default).WaitAsync(TimeSpan.FromSeconds(3));
         Assert.True(worker.Disposed);
         Assert.Equal(OcrEngineState.OcrUnavailable, client.State);
+    }
+
+    [Fact]
+    public async Task ClosingHostDuringRecheckSettlesCandidateAndPublishesLateRealJobExit()
+    {
+        string exe = Path.Combine(AppContext.BaseDirectory, "OwTranslator.Ocr.Smoke.exe");
+        string barrier = @"Local\OWTranslator.Recheck." + Guid.NewGuid().ToString("N");
+        using var connected = new EventWaitHandle(false, EventResetMode.ManualReset, barrier + ".connected");
+        using var allowExit = new EventWaitHandle(false, EventResetMode.ManualReset, barrier + ".exit");
+        using var finishDisposing = new ManualResetEventSlim();
+        var enteringDispose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource<WorkerProcess>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int registrations = 0, unobservedWorkerFaults = 0;
+        void OnUnobserved(object? sender, UnobservedTaskExceptionEventArgs args)
+        {
+            if (!args.Exception.Flatten().InnerExceptions.Any(error =>
+                error.StackTrace?.Contains("OwTranslator.Ocr.OneOcr.", StringComparison.Ordinal) == true)) return;
+            Interlocked.Increment(ref unobservedWorkerFaults);
+            args.SetObserved();
+        }
+        var folder = Directory.CreateTempSubdirectory("ow-recheck-");
+        TaskScheduler.UnobservedTaskException += OnUnobserved;
+        try
+        {
+            using var host = new AppRuntimeHost(new ConfigStore(Path.Combine(folder.FullName, "config.json")),
+                new GlossaryStore(Path.Combine(folder.FullName, "glossary.json")), TimeProvider.System,
+                new GameWindowLocator(), null, null, null, () => new(0, 0, 100, 100),
+                createWorker: recheck => new OneOcrWorkerClient(() =>
+                {
+                    Assert.True(recheck);
+                    var process = new WorkerProcess(exe, "race:" + barrier);
+                    started.SetResult(process);
+                    return new DeferredJobClose(process, enteringDispose, finishDisposing);
+                }, () => Interlocked.Increment(ref registrations),
+                    TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(1)));
+            var detection = host.RedetectOneOcrAsync();
+            var child = await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var exit = child.WaitForExitAsync(default);
+            try
+            {
+                Assert.True(await Task.Run(() => connected.WaitOne(TimeSpan.FromSeconds(5))));
+                await Task.Run(host.Dispose).WaitAsync(TimeSpan.FromSeconds(3));
+                await enteringDispose.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(exit.IsCompleted);
+                Assert.False(detection.IsCompleted);
+                Assert.False(host.OcrShutdown.IsCompleted);
+                allowExit.Set();
+                Assert.Equal(37, await exit.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                allowExit.Set();
+                finishDisposing.Set();
+            }
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => detection.WaitAsync(TimeSpan.FromSeconds(5)));
+            await host.OcrShutdown.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(37, await child.WaitForExitAsync(default));
+            Assert.Equal(0, Volatile.Read(ref registrations));
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            Assert.Equal(0, Volatile.Read(ref unobservedWorkerFaults));
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= OnUnobserved;
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task BlockedFingerprintPersistenceDoesNotHoldWorkerSlotOrShutdown()
+    {
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        await using var client = new OneOcrWorkerClient(() => new TestWorker(Behavior.StartupCrash), () =>
+        {
+            writing.SetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(6))) throw new TimeoutException();
+        }, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+        var start = client.StartAsync();
+        try
+        {
+            await writing.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            await start.WaitAsync(TimeSpan.FromSeconds(2));
+            await client.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(OcrEngineState.OcrUnavailable, client.State);
+            Assert.False(client.WaitForFaultRegistrationAsync().IsCompleted);
+        }
+        finally { release.Set(); }
+        await client.WaitForFaultRegistrationAsync();
+    }
+
+    private sealed class DeferredJobClose(WorkerProcess process, TaskCompletionSource enteringDispose,
+        ManualResetEventSlim finishDisposing) : IWorkerProcess
+    {
+        public int? Id => process.Id;
+        public Task<Stream> ConnectAsync(CancellationToken ct) => process.ConnectAsync(ct);
+        public Task<int> WaitForExitAsync(CancellationToken ct) => process.WaitForExitAsync(ct);
+        public void Dispose()
+        {
+            enteringDispose.TrySetResult();
+            try
+            {
+                if (!finishDisposing.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            }
+            finally { process.Dispose(); }
+        }
     }
 
     [Fact]
@@ -130,6 +280,7 @@ public sealed class WorkerClientTests
     {
         using var rig = new Rig(Behavior.StartupTimeout, retry);
         await Assert.ThrowsAsync<OcrFrameDroppedException>(() => rig.Client.RecognizeAsync(Pixel));
+        await rig.Client.WaitForFaultRegistrationAsync();
         Assert.Equal(2, rig.Starts);
         Assert.Equal(OcrEngineState.OcrUnavailable, rig.Client.State);
         Assert.Equal(marked, rig.Marked);
@@ -199,15 +350,23 @@ public sealed class WorkerClientTests
     }
 
     [Fact]
-    public void ClosingJobTerminatesResidentChild()
+    public async Task ClosingJobTerminatesResidentChildAndPublishesExitCodeToAllWaiters()
     {
         string exe = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
-        var guard = JobObjectGuard.Start(exe, "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 30\"");
+        using var guard = JobObjectGuard.Start(exe, "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 30\"");
         using var observer = Process.GetProcessById(guard.ProcessId);
+        var processHandle = observer.SafeHandle;
         Assert.False(observer.HasExited);
+        var waiting = guard.WaitForExitAsync(default);
         guard.Dispose();
-        Assert.True(observer.WaitForExit(3000));
+        await observer.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.True(GetExitCodeProcess(processHandle, out int expected));
+        Assert.Equal(expected, await waiting.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Equal(expected, await guard.WaitForExitAsync(default));
     }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern bool GetExitCodeProcess(Microsoft.Win32.SafeHandles.SafeProcessHandle process, out int code);
 
     private sealed class Rig : IDisposable
     {
@@ -323,6 +482,7 @@ public sealed class WorkerClientTests
             Disposed = true;
             stop.Cancel();
             stop.Dispose();
+            exit.TrySetResult(0);
         }
     }
 }

@@ -12,7 +12,7 @@ $dist = [System.IO.Directory]::CreateDirectory((Join-Path $repo 'dist'))
 if ($dist.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
     throw "Cannot replace release artifacts through a linked dist directory: $($dist.FullName)"
 }
-$name = "OWTranslator-$Runtime"
+$name = if ($SelfContained) { "OWTranslator-$Runtime-self-contained" } else { "OWTranslator-$Runtime" }
 $release = Join-Path $dist.FullName $name
 $zip = "$release.zip"
 $stage = Join-Path $dist.FullName ('.stage-' + [Guid]::NewGuid().ToString('N'))
@@ -36,9 +36,27 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish exited $LASTEXITCODE." }
     Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $stagedRelease
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'portable-readme.md') -Destination (Join-Path $stagedRelease 'README.md')
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($stagedRelease, $stagedZip)
-    & (Join-Path $PSScriptRoot 'audit-release.ps1') -SourceRoot $repo -ReleaseDir $stagedRelease -ZipPath $stagedZip
+    $manifest = [ordered]@{ Format = 1; SelfContained = $SelfContained.IsPresent; Files = @(
+        Get-ChildItem -LiteralPath $stagedRelease -File -Force -Recurse | Sort-Object FullName | ForEach-Object {
+            [ordered]@{
+                Path = $_.FullName.Substring($stagedRelease.Length + 1).Replace('\', '/')
+                SHA256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+            }
+        }
+    ) }
+    $manifestPath = Join-Path $stagedRelease 'release-manifest.json'
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::Open($stagedZip, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        # .NET Framework's CreateFromDirectory can use Windows separators in nested ZIP paths.
+        foreach ($path in @($manifest.Files.Path) + 'release-manifest.json') {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $stagedRelease $path),
+                $path, [IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally { $archive.Dispose() }
+    & (Join-Path $PSScriptRoot 'audit-release.ps1') -SourceRoot $repo -ReleaseDir $stagedRelease -ZipPath $stagedZip `
+        -ExpectedManifestPath $manifestPath
 
     # Promote only audited outputs, and restore the existing pair on a failed move.
     $installedDirectory = $false

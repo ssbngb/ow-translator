@@ -188,7 +188,8 @@ public sealed class MultiFrameConsensus
         for (int i = start; i < pending.Count; i++)
         {
             ParsedMessage earlier = pending[i].Evidence;
-            if (earlier.Channel != row.Channel || earlier.SenderName != row.SenderName) continue;
+            if (earlier.Channel != row.Channel || earlier.SenderName != row.SenderName ||
+                earlier.Status != row.Status) continue;
             if (earlier.Body == row.Body || pending[i].Confirmed?.Body == row.Body) return i;
             if (pending[i].Confirmed == null && nearMatch < 0 && IsOcrVariant(earlier.Body, row.Body)) nearMatch = i;
         }

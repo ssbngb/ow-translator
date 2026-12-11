@@ -29,8 +29,8 @@ public sealed class AppRuntimeHost : IDisposable
     private readonly IScreenCapturer capturer;
     private readonly IGameWindowLocator games;
     private readonly WindowsMediaOcrEngine windows;
-    private readonly OneOcrRuntimeLocator runtimeLocator = new();
-    private readonly string appExe;
+    private readonly Win32ReplyClipboard? ownedClipboard;
+    private readonly Func<bool, OneOcrWorkerClient> createWorker;
     private OneOcrWorkerClient worker;
     private readonly TimeProvider clock;
     private readonly Func<PhysicalRect> desktopBounds;
@@ -44,15 +44,20 @@ public sealed class AppRuntimeHost : IDisposable
     private ProviderHealth health = new();
     private RuntimeStatusSnapshot? publishedStatus;
     private IReadOnlyList<ChatMessage> visible = [];
-    private bool disposed, paused, calibrating, replyVisible, replyOverlap, redetecting;
+    private bool disposed, manuallyPaused, calibrating, replyVisible, replyOverlap, redetecting;
     private nint overlayHwnd, replyHwnd;
     private uint? lastGamePid;
-    private CaptureStatus? pauseReason, transientBlock, captureBlock;
+    private CaptureStatus? recalibrationReason, transientBlock, captureBlock;
     private MonitoringState observationState = MonitoringState.Monitoring;
     private ForegroundState foreground = ForegroundState.ExternalForeground;
     private string? suggestedName;
     private DetectedLanguage lastLanguage = DetectedLanguage.English;
     private PhysicalRect? observedRect;
+    private long? desktopFailureAt;
+    private long? observedReplySession;
+    private static readonly TimeSpan DesktopRetryInterval = TimeSpan.FromMilliseconds(500);
+    internal Task OcrShutdown { get; private set; } = Task.CompletedTask;
+    internal Task ClipboardShutdown => ownedClipboard?.ShutdownCompletion ?? Task.CompletedTask;
 
     public AppRuntimeHost(string? configPath = null, string? glossaryPath = null)
         : this(new ConfigStore(configPath), new GlossaryStore(glossaryPath ?? Path.Combine(
@@ -61,7 +66,8 @@ public sealed class AppRuntimeHost : IDisposable
 
     internal AppRuntimeHost(ConfigStore store, GlossaryStore glossary, TimeProvider clock, IGameWindowLocator games,
         IScreenCapturer? capturer, WindowsMediaOcrEngine? windows, IOcrEngine? oneOcr, Func<PhysicalRect> desktopBounds,
-        IReplyClipboard? clipboard = null, IForegroundWindowService? foregroundService = null)
+        IReplyClipboard? clipboard = null, IForegroundWindowService? foregroundService = null,
+        ITranslator? replyTranslator = null, Func<bool, OneOcrWorkerClient>? createWorker = null)
     {
         this.store = store;
         this.glossary = glossary;
@@ -79,11 +85,14 @@ public sealed class AppRuntimeHost : IDisposable
         });
         this.capturer = capturer ?? new BitBltScreenCapturer(new Win32WindowMonitor(), clock);
         this.windows = windows ?? new WindowsMediaOcrEngine(config.OcrLanguagePriority);
-        appExe = Path.Combine(AppContext.BaseDirectory, "OwTranslator.App.exe");
-        worker = new(appExe, runtimeLocator);
+        string appExe = Path.Combine(AppContext.BaseDirectory, "OwTranslator.App.exe");
+        var runtimeLocator = new OneOcrRuntimeLocator();
+        this.createWorker = createWorker ?? (recheck => new(appExe, runtimeLocator, recheck));
+        worker = this.createWorker(false);
         engines = new(oneOcr ?? worker, this.windows, config.OcrEngineMode);
         patrol = new(pipeline, this.capturer, engines);
-        ReplyBar = new(translator, clipboard ?? new Win32ReplyClipboard(), foregroundService ?? new Win32ForegroundWindowService(),
+        if (clipboard == null) ownedClipboard = new();
+        ReplyBar = new(replyTranslator ?? translator, clipboard ?? ownedClipboard!, foregroundService ?? new Win32ForegroundWindowService(),
             () => policy.Snapshot.Generation, pipeline.RecordCopiedReply, () => pipeline.NowMs, clock,
             notify => notifications.Writer.TryWrite(notify));
         _ = DeliverNotificationsAsync();
@@ -156,6 +165,8 @@ public sealed class AppRuntimeHost : IDisposable
         {
             EnsureOpen();
             if (monitoring != null) return;
+            desktopFailureAt = null;
+            if (captureBlock == CaptureStatus.DesktopUnavailable) captureBlock = null;
             monitoring = new();
             var run = monitoring;
             _ = Task.Run(() => MonitorAsync(run));
@@ -210,10 +221,15 @@ public sealed class AppRuntimeHost : IDisposable
         {
             var game = games.Find();
             var currentForeground = games.GetForegroundState(game?.Handle ?? 0, replyVisible ? replyHwnd : 0);
+            if (currentForeground == ForegroundState.ReplyBarForeground)
+                observedReplySession = ReplyBar.Snapshot.SessionId;
+            else
+            {
+                if (currentForeground == ForegroundState.ExternalForeground) lostReplySession = observedReplySession;
+                observedReplySession = null;
+            }
             if (currentForeground != foreground)
             {
-                if (foreground == ForegroundState.ReplyBarForeground && currentForeground == ForegroundState.ExternalForeground)
-                    lostReplySession = ReplyBar.Snapshot.SessionId;
                 foreground = currentForeground;
                 ReplyBar.SetForegroundState(foreground);
             }
@@ -234,7 +250,9 @@ public sealed class AppRuntimeHost : IDisposable
                 !config.DemoMode && foreground == ForegroundState.ExternalForeground ? CaptureStatus.ExternalForeground : null;
             if (block != transientBlock && block.HasValue) pipeline.InvalidateCaptureGeneration();
             transientBlock = block;
-            if (paused || calibrating || redetecting || observationState != MonitoringState.Monitoring || block.HasValue)
+            if (manuallyPaused || recalibrationReason.HasValue || calibrating || redetecting ||
+                observationState != MonitoringState.Monitoring || block.HasValue ||
+                desktopFailureAt is long failedAt && clock.GetElapsedTime(failedAt) < DesktopRetryInterval)
             {
                 PublishStatus();
                 return;
@@ -255,7 +273,7 @@ public sealed class AppRuntimeHost : IDisposable
         }
         catch (Exception e) when (e is Win32Exception or InvalidOperationException or OverflowException or IOException)
         {
-            PauseFor(CaptureStatus.DesktopUnavailable);
+            DeferDesktopCapture();
             PublishStatus();
         }
     }
@@ -288,13 +306,17 @@ public sealed class AppRuntimeHost : IDisposable
                 var status = result.CaptureStatus;
                 if (permit != null && status.HasValue && pipeline.CaptureGeneration !=
                     permit.CaptureGeneration + (status == CaptureStatus.Captured ? 0 : 1)) status = null;
-                if (status is CaptureStatus.InvalidSelection or CaptureStatus.ClientSizeChanged or
-                    CaptureStatus.DisplayChanged or CaptureStatus.DesktopUnavailable)
+                if (status is CaptureStatus.InvalidSelection or CaptureStatus.ClientSizeChanged or CaptureStatus.DisplayChanged)
                     PauseFor(status.Value);
+                else if (status == CaptureStatus.DesktopUnavailable) DeferDesktopCapture();
                 else if (status is CaptureStatus.Occluded or CaptureStatus.ReplyBarIntersects or
                     CaptureStatus.ChangedDuringCapture or CaptureStatus.GameHidden or CaptureStatus.GameMinimized or CaptureStatus.ExternalForeground)
                     captureBlock = status;
-                else if (status == CaptureStatus.Captured) captureBlock = null;
+                else if (status == CaptureStatus.Captured)
+                {
+                    captureBlock = null;
+                    desktopFailureAt = null;
+                }
                 foreach (var commit in result.Commits) AcceptCommit(commit);
             }
         }
@@ -303,7 +325,7 @@ public sealed class AppRuntimeHost : IDisposable
         {
             lock (sync)
                 if (!disposed && epoch == pipeline.TimelineEpoch && permit?.CaptureGeneration == pipeline.CaptureGeneration)
-                    PauseFor(CaptureStatus.DesktopUnavailable);
+                    DeferDesktopCapture();
         }
         finally
         {
@@ -352,8 +374,8 @@ public sealed class AppRuntimeHost : IDisposable
         lock (sync)
         {
             EnsureOpen();
-            paused = !paused;
-            pauseReason = null;
+            if (calibrating || recalibrationReason.HasValue) return;
+            manuallyPaused = !manuallyPaused;
             pipeline.InvalidateCaptureGeneration();
             PublishStatus();
         }
@@ -361,9 +383,15 @@ public sealed class AppRuntimeHost : IDisposable
 
     private void PauseFor(CaptureStatus reason)
     {
-        if (!paused) pipeline.InvalidateCaptureGeneration();
-        paused = true;
-        pauseReason = reason;
+        if (!recalibrationReason.HasValue) pipeline.InvalidateCaptureGeneration();
+        recalibrationReason = reason;
+    }
+
+    private void DeferDesktopCapture()
+    {
+        if (captureBlock != CaptureStatus.DesktopUnavailable) pipeline.InvalidateCaptureGeneration();
+        captureBlock = CaptureStatus.DesktopUnavailable;
+        desktopFailureAt = clock.GetTimestamp();
     }
 
     public void SetCalibrating(bool value)
@@ -473,8 +501,7 @@ public sealed class AppRuntimeHost : IDisposable
                     pipeline.SetMaxVisibleLines(next.MaxVisibleLines);
                     config = next;
                     if (!string.IsNullOrWhiteSpace(next.Filters.DisplayName)) suggestedName = null;
-                    if (calibratedDemoMode == next.DemoMode && pauseReason != null)
-                    { paused = false; pauseReason = null; }
+                    if (calibratedDemoMode == next.DemoMode) recalibrationReason = null;
                     PublishVisible();
                     PublishStatus();
                 }
@@ -546,22 +573,16 @@ public sealed class AppRuntimeHost : IDisposable
         OneOcrWorkerClient? candidate = null;
         try
         {
+            Task pendingFingerprint;
             lock (sync)
             {
                 EnsureOpen();
                 redetecting = true;
                 pipeline.InvalidateCaptureGeneration();
+                pendingFingerprint = worker.WaitForFaultRegistrationAsync(linked.Token);
             }
-            candidate = new(appExe, runtimeLocator);
-            // Source may have changed since the previous attempt. Only clear the selected fingerprint.
-            try
-            {
-                await Task.Run(() => runtimeLocator.ClearIncompatible(runtimeLocator.Locate().Fingerprint), linked.Token)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or
-                TimeoutException or System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException)
-            { /* StartAsync reports whether the runtime can actually be used. */ }
+            await pendingFingerprint.ConfigureAwait(false);
+            candidate = createWorker(true);
             await candidate.StartAsync(linked.Token).ConfigureAwait(false);
             OneOcrWorkerClient previous;
             OcrEngineState state;
@@ -605,11 +626,12 @@ public sealed class AppRuntimeHost : IDisposable
     {
         var active = engines.ActiveEngine;
         var block = transientBlock ?? captureBlock;
+        bool paused = manuallyPaused || recalibrationReason.HasValue;
         var state = monitoring == null ? MonitoringState.Stopped : calibrating ? MonitoringState.Calibrating :
             paused ? MonitoringState.Paused : block.HasValue && observationState == MonitoringState.Monitoring ?
                 MonitoringState.Blocked : observationState;
         OcrEngineMode? mode = active == null ? null : ReferenceEquals(active, windows) ? OcrEngineMode.WindowsOcr : OcrEngineMode.OneOcr;
-        return new(state, paused ? pauseReason : block, foreground, mode, engines.State, config.TranslationMode,
+        return new(state, paused ? recalibrationReason : block, foreground, mode, engines.State, config.TranslationMode,
             health, pipeline.CaptureGeneration, pipeline.TimelineEpoch, worker.LastFailure, observedRect);
     }
 
@@ -644,14 +666,27 @@ public sealed class AppRuntimeHost : IDisposable
             monitoring = null;
             notifications.Writer.TryComplete();
         }
-        lifetime.Cancel();
+        Task cancellation = lifetime.CancelAsync();
         translator.ProviderObserved -= OnProviderObserved;
         ReplyBar.Dispose();
+        ownedClipboard?.Dispose();
         pipeline.Dispose();
-        ownedWorker.Dispose();
-        redetection.Wait();
-        redetection.Release();
+        OcrShutdown = FinishOcrShutdownAsync(ownedWorker, cancellation);
         policy.Dispose();
-        lifetime.Dispose();
+    }
+
+    private async Task FinishOcrShutdownAsync(OneOcrWorkerClient ownedWorker, Task cancellation)
+    {
+        try
+        {
+            await Task.WhenAll(cancellation, ownedWorker.DisposeAsync().AsTask()).ConfigureAwait(false);
+            await redetection.WaitAsync().ConfigureAwait(false);
+            redetection.Release();
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Trace.TraceInformation("OCR shutdown settled ({0}).", error.GetType().Name);
+        }
+        finally { lifetime.Dispose(); }
     }
 }

@@ -694,6 +694,8 @@
                                     <Button x:Name="DeleteGlossaryEntryButton" Grid.Column="10" Style="{StaticResource DangerButton}" Content="删除" Padding="10,7" FontSize="12.5" Click="DeleteGlossaryEntry_Click" />
                                 </Grid>
 
+                                <CheckBox x:Name="GlossaryProtectInlineCheck" Content="在句内保护此术语" Margin="0,0,0,10"
+                                          ToolTip="新增自定义词条默认只匹配整句。勾选后也在句内按词边界匹配。" />
                                 <DataGrid x:Name="GlossaryGrid" Height="230" SelectionChanged="GlossaryGrid_SelectionChanged">
                                     <DataGrid.Columns>
                                         <DataGridTextColumn Header="原文术语" Binding="{Binding Source}" Width="*" />

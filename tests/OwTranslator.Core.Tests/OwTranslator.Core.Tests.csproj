@@ -6,6 +6,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <OutputType>Exe</OutputType>
+    <StartupObject>OwTranslator.Core.Tests.WindowInteractionTests</StartupObject>
   </PropertyGroup>
 
   <ItemGroup>
@@ -18,5 +20,6 @@
     <ProjectReference Include="../../src/OwTranslator.Core/OwTranslator.Core.csproj" />
     <ProjectReference Include="../../src/OwTranslator.Ocr/OwTranslator.Ocr.csproj" />
     <ProjectReference Include="../../src/OwTranslator.App/OwTranslator.App.csproj" />
+    <ProjectReference Include="../OwTranslator.Ocr.Smoke/OwTranslator.Ocr.Smoke.csproj" />
   </ItemGroup>
 </Project>

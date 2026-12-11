@@ -107,6 +107,27 @@ public sealed class GlobalHotkeyParserTests
     }
 
     [Fact]
+    public void PersistedRebindReportsInactiveRegistrationAndRetriesItOnNextSave()
+    {
+        var api = new Registrar();
+        using var manager = new GlobalHotkeyManager((nint)9, api);
+        Assert.True(manager.TryRebind(new(), out _));
+        int oldReply = api.Find("F6");
+        api.FailRelease = oldReply;
+        var next = new HotkeySettings(Reply: "Alt+A");
+        Assert.True(manager.TryRebind(next, () => true, out var error));
+        Assert.Contains("1 个无动作注册", error);
+        Assert.Contains("Alt+A", error);
+        Assert.Contains(oldReply, api.Keys.Keys);
+        Assert.False(manager.TryGetAction(oldReply, out _));
+        Assert.False(manager.IsFullyBound(next));
+        Assert.True(manager.TryRebind(next, () => true, out error));
+        Assert.Null(error);
+        Assert.True(manager.IsFullyBound(next));
+        Assert.DoesNotContain(oldReply, api.Keys.Keys);
+    }
+
+    [Fact]
     public void SecondGuardIsRejectedUntilTheOwnerReleasesTheName()
     {
         string name = @"Local\OWTranslator.Test." + Guid.NewGuid().ToString("N");

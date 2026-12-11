@@ -20,6 +20,7 @@ public partial class ReplyBarWindow : Window
     private bool suppressingTextEvent;
     private bool isShowingIntersects;
     private volatile bool closed;
+    private int layoutQueued;
 
     public ReplyBarWindow(AppRuntimeHost host, Func<ReplyBarLayoutResult?> layoutProvider)
     {
@@ -31,6 +32,7 @@ public partial class ReplyBarWindow : Window
         {
             hwnd = new WindowInteropHelper(this).Handle;
             Win32WindowStyles.ApplyTopmostToolWindowStyles(hwnd);
+            HwndSource.FromHwnd(hwnd)?.AddHook(WindowMessage);
         };
 
         Deactivated += (_, _) =>
@@ -38,12 +40,18 @@ public partial class ReplyBarWindow : Window
             if (!closed && IsVisible && host.ReplyBar.Snapshot.IsVisible)
                 host.ReplyBar.OnExternalDeactivate();
         };
+        DpiChanged += (_, _) => QueueLayout();
+        LocationChanged += (_, _) => QueueLayout();
+        SizeChanged += (_, _) => QueueLayout();
+        SystemParameters.StaticPropertyChanged += OnSystemParameterChanged;
 
         host.ReplyBar.StateChanged += OnStateChanged;
         Closing += (_, _) =>
         {
             closed = true;
             host.ReplyBar.StateChanged -= OnStateChanged;
+            SystemParameters.StaticPropertyChanged -= OnSystemParameterChanged;
+            if (hwnd != 0) HwndSource.FromHwnd(hwnd)?.RemoveHook(WindowMessage);
         };
         Closed += (_, _) => host.SetReplyBarState(0, false, false);
     }
@@ -60,18 +68,54 @@ public partial class ReplyBarWindow : Window
     public void OpenBar()
     {
         nint previousHwnd = Win32WindowStyles.GetCurrentForegroundWindow();
-        var layout = layoutProvider();
-        bool previousOverlap = IsVisible && isShowingIntersects;
-        isShowingIntersects = layout?.IntersectsCaptureRect ?? host.CurrentCaptureRect.HasValue;
         hwnd = new WindowInteropHelper(this).EnsureHandle();
-        host.SetReplyBarState(hwnd, true, previousOverlap || isShowingIntersects);
+        host.SetReplyBarState(hwnd, true, host.CurrentCaptureRect.HasValue);
         host.ReplyBar.Open(previousHwnd);
 
+        if (!IsVisible) Show();
+        RefreshLayout();
+        Activate();
+        Win32WindowStyles.TryActivateWindow(hwnd);
+        if (Win32WindowStyles.GetCurrentForegroundWindow() == hwnd)
+            host.ReplyBar.SetForegroundState(ForegroundState.ReplyBarForeground);
+        PlayOpenAnimation();
+
+        InputBox.Focus();
+        InputBox.CaretIndex = InputBox.Text.Length;
+    }
+
+    private void OnSystemParameterChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(SystemParameters.WorkArea)) QueueLayout();
+    }
+
+    private nint WindowMessage(nint handle, int message, nint wParam, nint lParam, ref bool handled)
+    {
+        const int wmSettingChange = 0x001a, wmDisplayChange = 0x007e;
+        if (message is wmSettingChange or wmDisplayChange) QueueLayout();
+        return 0;
+    }
+
+    internal void QueueLayout()
+    {
+        if (closed || Dispatcher.HasShutdownStarted || Interlocked.Exchange(ref layoutQueued, 1) != 0) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            Interlocked.Exchange(ref layoutQueued, 0);
+            RefreshLayout();
+        }, System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    internal void RefreshLayout()
+    {
+        if (closed || !IsVisible || !host.ReplyBar.Snapshot.IsVisible) return;
+        var layout = layoutProvider();
         if (layout != null)
         {
-            Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
             Width = layout.WorkAreaBoundsDip.Width;
             Height = layout.WorkAreaBoundsDip.Height;
+            if (!Win32WindowStyles.HasPhysicalBounds(hwnd, layout.PhysicalBounds))
+                Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
         }
         else
         {
@@ -82,17 +126,12 @@ public partial class ReplyBarWindow : Window
             Top = work.Bottom - Height - 84;
         }
 
-        if (!IsVisible) Show();
-        if (layout != null) Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
-        if (previousOverlap && !isShowingIntersects) host.SetReplyBarState(hwnd, true, false);
-        Activate();
-        Win32WindowStyles.TryActivateWindow(hwnd);
-        if (Win32WindowStyles.GetCurrentForegroundWindow() == hwnd)
-            host.ReplyBar.SetForegroundState(ForegroundState.ReplyBarForeground);
-        PlayOpenAnimation();
-
-        InputBox.Focus();
-        InputBox.CaretIndex = InputBox.Text.Length;
+        bool intersects = host.CurrentCaptureRect is { } capture &&
+            (Win32WindowStyles.GetPhysicalBounds(hwnd)?.Intersects(capture) ?? true);
+        host.SetReplyBarState(hwnd, true, intersects);
+        if (isShowingIntersects == intersects) return;
+        isShowingIntersects = intersects;
+        ApplySnapshot(host.ReplyBar.Snapshot);
     }
 
     private void PlayOpenAnimation()
@@ -125,6 +164,8 @@ public partial class ReplyBarWindow : Window
 
         RetryCopyButton.Visibility = snapshot.State == ReplyBarState.ClipboardFailed ? Visibility.Visible : Visibility.Collapsed;
         bool busy = snapshot.State is ReplyBarState.Translating or ReplyBarState.Copying;
+        if (busy && (InputBox.IsKeyboardFocusWithin || SendButton.IsKeyboardFocusWithin))
+            LangAutoRadio.Focus();
         SendButton.IsEnabled = !busy;
         InputBox.IsEnabled = !busy;
 
@@ -142,7 +183,7 @@ public partial class ReplyBarWindow : Window
                 break;
             case ReplyBarState.Copying:
                 StatusText.Foreground = (Brush)FindResource("AccentCyanTextBrush");
-                StatusText.Text = "正在写入剪贴板…";
+                StatusText.Text = "正在写入剪贴板…（Esc 取消待写入操作）";
                 break;
             case ReplyBarState.CopiedToast:
                 StatusText.Foreground = (Brush)FindResource("AccentGreenTextBrush");
@@ -155,7 +196,7 @@ public partial class ReplyBarWindow : Window
                 break;
             case ReplyBarState.ClipboardFailed:
                 StatusText.Foreground = (Brush)FindResource("BannerDemoTextBrush");
-                StatusText.Text = $"剪贴板占用：{snapshot.RetryText}";
+                StatusText.Text = "剪贴板写入失败，可重试复制";
                 break;
         }
     }
@@ -166,14 +207,18 @@ public partial class ReplyBarWindow : Window
         host.ReplyBar.SetDraft(InputBox.Text);
     }
 
-    private void InputBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Escape)
         {
             e.Handled = true;
             host.ReplyBar.CancelByEsc();
         }
-        else if (e.Key == Key.Enter)
+    }
+
+    private void InputBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
         {
             e.Handled = true;
             SubmitCurrentText();

@@ -54,7 +54,9 @@ public sealed class PolicyGate : IDisposable
             var previous = old.Snapshot.Config;
             if (previous.TranslationMode == config.TranslationMode && previous.AllowAiFallback == config.AllowAiFallback &&
                 previous.EnableGoogleFallback == config.EnableGoogleFallback && previous.ApiBaseUrl == config.ApiBaseUrl &&
-                previous.Model == config.Model && previous.ApiKey == config.ApiKey && previous.Proxy == config.Proxy)
+                previous.HasUnreadableApiBaseUrl == config.HasUnreadableApiBaseUrl &&
+                previous.Model == config.Model && previous.ApiKey == config.ApiKey && previous.Proxy == config.Proxy &&
+                OpenAiCompatibleTranslator.DisablesThinking(previous) == OpenAiCompatibleTranslator.DisablesThinking(config))
             {
                 old.RefreshSnapshot(config);
                 return null;
@@ -204,7 +206,8 @@ public sealed class PolicyGate : IDisposable
             token.ThrowIfCancellationRequested();
             // SocketsHttpHandler has already removed transfer/content encoding here.
             // This bounds actual bytes even when Content-Length is absent or misleading.
-            await response.Content.LoadIntoBufferAsync(limit, token).ConfigureAwait(false);
+            if (response.IsSuccessStatusCode)
+                await response.Content.LoadIntoBufferAsync(limit, token).ConfigureAwait(false);
             return response;
         }
         catch { response.Dispose(); throw; }
@@ -222,10 +225,19 @@ public sealed class PolicyGate : IDisposable
         }
     }
 
+    internal TimeSpan? GetRetryAfter(HttpResponseMessage response)
+    {
+        var retry = response.Headers.RetryAfter;
+        var delay = retry?.Delta ?? (retry?.Date is { } date ? date - time.GetUtcNow() : (TimeSpan?)null);
+        return delay > TimeSpan.Zero ? delay : null;
+    }
+
     private void RecordDiagnostic(ProviderId provider, Uri destination, string? apiKey,
         long start, int? status, TransportErrorKind error)
     {
-        string host = destination.IdnHost;
+        string host = provider == ProviderId.OpenAiCompatible &&
+            destination.IdnHost is not ("api.deepseek.com" or "localhost" or "127.0.0.1" or "::1")
+            ? "[redacted]" : destination.IdnHost;
         string path = (provider, destination.AbsolutePath) switch
         {
             (ProviderId.EdgeFree, "/translator" or "/ttranslatev3") or
@@ -288,7 +300,8 @@ public sealed class PolicyGate : IDisposable
             if (!ProxyHttpClientFactory.IsSafeDestination(uri)) return false;
             var config = Snapshot.Config;
             if (provider == ProviderId.OpenAiCompatible)
-                return config.TranslationMode == TranslationMode.Ai && aiBase.Scheme == uri.Scheme &&
+                return config.TranslationMode == TranslationMode.Ai && !config.HasUnreadableApiBaseUrl &&
+                    aiBase.Scheme == uri.Scheme &&
                     aiBase.IdnHost.Equals(uri.IdnHost, StringComparison.OrdinalIgnoreCase) && aiBase.Port == uri.Port;
             bool allowFree = config.TranslationMode == TranslationMode.Free ||
                 config.TranslationMode == TranslationMode.Ai && config.AllowAiFallback;

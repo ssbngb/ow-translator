@@ -90,7 +90,7 @@ public sealed class OneOcrNativeEngine : IDisposable
         if (status != 0) throw new OneOcrNativeStatusException(status);
     }
 
-    public IReadOnlyList<OcrLine> Recognize(CaptureFrame frame, double scaleOverride)
+    public IReadOnlyList<OcrLine> Recognize(CaptureFrame frame, double scaleOverride, bool includeGeometry)
     {
         ObjectDisposedException.ThrowIf(library == 0, this);
         var input = OcrImagePreprocessor.Resize(frame, scaleOverride == 0 ? 1.5 : scaleOverride);
@@ -114,7 +114,11 @@ public sealed class OneOcrNativeEngine : IDisposable
                 var scaled = BBoxNormalizer.FromPolygon((box.X1, box.Y1), (box.X2, box.Y2),
                     (box.X3, box.Y3), (box.X4, box.Y4));
                 var original = BBoxNormalizer.ToOriginal(scaled, frame.Width, frame.Height, input.Width, input.Height);
-                if (!original.IsEmpty) lines.Add(new(text, original));
+                if (!original.IsEmpty) lines.Add(new OcrLine(text, original)
+                {
+                    NativeGeometry = includeGeometry ? new(box.X1, box.Y1, box.X2, box.Y2, box.X3, box.Y3,
+                        box.X4, box.Y4, input.Width, input.Height) : null
+                });
             }
             return lines.OrderBy(l => l.BBox.Top).ThenBy(l => l.BBox.Left).ToArray();
         }

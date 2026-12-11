@@ -19,10 +19,13 @@ internal abstract class RemoteTranslator(PolicyGate gate, ProviderId id, TimeSpa
             budget.Token, budget).ConfigureAwait(false))
         {
             if (!response.IsSuccessStatusCode)
-                throw new HttpRequestException("Translation service returned an unsuccessful response.", null, response.StatusCode);
+                throw StatusFailure(response);
             return await response.Content.ReadAsStringAsync(budget.Token).ConfigureAwait(false);
         }
     }
+
+    protected TranslationHttpException StatusFailure(HttpResponseMessage response) =>
+        new(response.StatusCode, gate.GetRetryAfter(response));
 
     protected static string? LanguageCode(DetectedLanguage language) => language switch
     {
@@ -42,6 +45,12 @@ internal abstract class RemoteTranslator(PolicyGate gate, ProviderId id, TimeSpa
 
     protected static JsonElement Property(JsonElement element, string name) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) ? value : default;
+}
+
+internal sealed class TranslationHttpException(HttpStatusCode status, TimeSpan? retryAfter)
+    : HttpRequestException("Translation service returned an unsuccessful response.", null, status)
+{
+    public TimeSpan? RetryAfter { get; } = retryAfter;
 }
 
 internal sealed class TranslationBudget : IDisposable

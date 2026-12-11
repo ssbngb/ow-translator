@@ -1,11 +1,45 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Storage;
+using OwTranslator.Core.Translation;
 using Xunit;
 
 namespace OwTranslator.Core.Tests;
 
 public sealed class ConfigStoreTests
 {
+    [Fact]
+    public void LegacyGatewayIsMigratedAndOnlyWhitelistedFieldsSurvive()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        const string endpoint = "https://gateway.example/compatible-mode/private-fixture/v1";
+        File.WriteAllText(path, $$$"""{"ApiBaseUrl":"{{{endpoint}}}","ApiKey":"old-clear-key","Unknown":"discard-me","Proxy":{"Mode":0,"Extra":"discard-nested"},"MaxVisibleLines":5}""");
+        string legacyBackup = path + ".corrupt-old";
+        File.WriteAllText(legacyBackup, "fixture that should be encrypted");
+        var store = new ConfigStore(path);
+        Assert.Equal(endpoint, store.Load().ApiBaseUrl);
+        string saved = File.ReadAllText(path);
+        Assert.Contains("ProtectedApiBaseUrl", saved);
+        Assert.DoesNotContain("private-fixture", saved);
+        Assert.DoesNotContain("old-clear-key", saved);
+        Assert.DoesNotContain("discard-me", saved);
+        Assert.DoesNotContain("discard-nested", saved);
+        Assert.False(File.Exists(legacyBackup));
+        Assert.Equal(2, Directory.GetFiles(folder.Path, "config.json.dpapi-backup-*").Length);
+        Assert.Equal(endpoint, new ConfigStore(path).Load().ApiBaseUrl);
+    }
+
+    private sealed class TempConfigDirectory : IDisposable
+    {
+        private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory();
+        public string Path => directory.FullName;
+        public void Dispose() => directory.Delete(recursive: true);
+    }
+
     [Theory]
     [InlineData(ProxyMode.Direct)]
     [InlineData(ProxyMode.System)]
@@ -35,6 +69,7 @@ public sealed class ConfigStoreTests
 
     [Theory]
     [InlineData("{")]
+    [InlineData("""{"Proxy":{"Address":"http://sample:private-password@localhost/"},"broken":""")]
     [InlineData("null")]
     [InlineData("""{"Hotkeys":null}""")]
     [InlineData("""{"Filters":null}""")]
@@ -49,31 +84,250 @@ public sealed class ConfigStoreTests
             var store = new ConfigStore(path);
             Assert.Equal(TranslationMode.Free, store.Load().TranslationMode);
             Assert.NotNull(store.RecoveryNotice);
-            Assert.Equal(bad, File.ReadAllText(Assert.Single(Directory.GetFiles(folder, "config.json.corrupt-*"))));
+            Assert.False(File.Exists(path));
+            byte[] backup = File.ReadAllBytes(Assert.Single(Directory.GetFiles(folder, "config.json.dpapi-backup-*")));
+            var clear = System.Security.Cryptography.ProtectedData.Unprotect(backup, null,
+                System.Security.Cryptography.DataProtectionScope.CurrentUser);
+            Assert.Equal(bad, System.Text.Encoding.UTF8.GetString(clear));
         }
         finally { Directory.Delete(folder, recursive: true); }
     }
 
-    [Theory]
-    [InlineData("%%%")]
-    [InlineData("bm90IGEgd2luZG93cyBjcmVkZW50aWFs")]
-    public void LostDpapiKeyRetainsSettingsAndAllowsReplacement(string encrypted)
+    [Fact]
+    public void UnreadableDpapiFieldsSurviveOrdinarySaveAndCanBeExplicitlyCleared()
     {
-        string folder = Directory.CreateTempSubdirectory().FullName;
-        string path = Path.Combine(folder, "config.json");
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        string encryptedKey = MakeUnreadableDpapi("synthetic-key");
+        string encryptedBase = MakeUnreadableDpapi("https://gateway.example/v1");
+        File.WriteAllText(path, $$"""{"MaxVisibleLines":4,"Model":"custom-model","ProtectedApiKey":"{{encryptedKey}}","ProtectedApiBaseUrl":"{{encryptedBase}}"}""");
+        var store = new ConfigStore(path);
+        var config = store.Load();
+        Assert.Equal((4, "custom-model", ""), (config.MaxVisibleLines, config.Model, config.ApiKey));
+        Assert.True(config.HasUnreadableApiKey);
+        Assert.True(config.HasUnreadableApiBaseUrl);
+        Assert.Contains("API Key", store.RecoveryNotice);
+        Assert.Contains("API 端点", store.RecoveryNotice);
+
+        store.Save(config with
+        {
+            MaxVisibleLines = 5,
+            Filters = config.Filters with { EnableTeam = false }
+        });
+        var persisted = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        Assert.Equal(encryptedKey, persisted["ProtectedApiKey"]!.GetValue<string>());
+        Assert.Equal(encryptedBase, persisted["ProtectedApiBaseUrl"]!.GetValue<string>());
+        config = store.Load();
+        Assert.False(config.Filters.EnableTeam);
+        store.Save(config.WithApiKey("").WithApiBaseUrl(AppConfig.DefaultApiBaseUrl));
+        Assert.Null(store.RecoveryNotice);
+        Assert.DoesNotContain("ProtectedApi", File.ReadAllText(path));
+        store.Save(config.WithApiKey("replacement").WithApiBaseUrl("https://replacement.example/v1"));
+        var replaced = store.Load();
+        Assert.Equal("replacement", replaced.ApiKey);
+        Assert.Equal("https://replacement.example/v1", replaced.ApiBaseUrl);
+        Assert.Null(store.RecoveryNotice);
+    }
+
+    [Theory]
+    [InlineData("ProtectedApiKey", "%%%")]
+    [InlineData("ProtectedApiKey", "bm90IGEgd2luZG93cyBjcmVkZW50aWFs")]
+    [InlineData("ProtectedApiBaseUrl", "https://gateway.example/private-fixture/v1")]
+    [InlineData("ProtectedApiBaseUrl", "AQAAANCMnd8BFdERjHoAwE/Cl+s=")]
+    public void InvalidCredentialIsIsolatedWithTheOriginalInDpapi(string field, string value)
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        string original = new JsonObject { [field] = value, ["TranslationMode"] = (int)TranslationMode.Ai }.ToJsonString();
+        File.WriteAllText(path, original);
+        var store = new ConfigStore(path);
+        var config = store.Load();
+        Assert.Equal(TranslationMode.Free, config.TranslationMode);
+        Assert.False(config.HasUnreadableApiKey);
+        Assert.False(config.HasUnreadableApiBaseUrl);
+        Assert.False(File.Exists(path));
+        string encrypted = Assert.Single(Directory.GetFiles(folder.Path, "config.json.dpapi-backup-*"));
+        byte[] blob = File.ReadAllBytes(encrypted);
+        Assert.False(blob.AsSpan().SequenceEqual(Encoding.UTF8.GetBytes(original)));
+        Assert.Equal(original, Encoding.UTF8.GetString(ProtectedData.Unprotect(blob, null, DataProtectionScope.CurrentUser)));
+        store.Save(config with { MaxVisibleLines = 4 });
+        Assert.DoesNotContain(field, File.ReadAllText(path));
+    }
+
+    [Fact]
+    public async Task UnreadableEndpointBlocksDefaultAiDispatchAndProbeUntilExplicitUpdate()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        var store = new ConfigStore(path);
+        store.Save(new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = false }.WithApiKey("synthetic-old-key"));
+        var persisted = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        persisted["ProtectedApiBaseUrl"] = MakeUnreadableDpapi("https://former-gateway.example/compatible-mode/v1");
+        File.WriteAllText(path, persisted.ToJsonString());
+        var config = store.Load();
+        Assert.True(config.HasUnreadableApiBaseUrl);
+        Assert.Equal("synthetic-old-key", config.ApiKey);
+        int clients = 0;
+        var handler = new ProbeHandler();
+        using var gate = new PolicyGate(config, (_, _) => { clients++; return handler; });
+        var translator = new HybridTranslator(gate, new GlossaryStore());
+        long generation = gate.Snapshot.Generation;
+        var request = new TranslationRequest("private synthetic chat", DetectedLanguage.English,
+            DetectedLanguage.Chinese, TranslationDirection.Incoming, generation);
+        Assert.Null(await translator.TranslateAsync(request, TimeSpan.FromSeconds(3), default));
+        Assert.False(await translator.TestConnectivityAsync());
+        using var bypass = new HttpRequestMessage(HttpMethod.Post, AppConfig.DefaultApiBaseUrl + "/v1/chat/completions");
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            gate.SendAsync(ProviderId.OpenAiCompatible, bypass, generation, null, default));
+        Assert.Equal(0, clients);
+
+        gate.UpdatePolicy(config.WithApiBaseUrl(AppConfig.DefaultApiBaseUrl).WithApiKey(""));
+        Assert.True(gate.Snapshot.Generation > generation);
+        Assert.True(await translator.TestConnectivityAsync());
+        Assert.Equal(1, clients);
+        Assert.Equal("api.deepseek.com", handler.Host);
+        Assert.False(handler.HadAuthorization);
+    }
+
+    private sealed class ProbeHandler : HttpMessageHandler
+    {
+        public string? Host { get; private set; }
+        public bool HadAuthorization { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Host = request.RequestUri?.Host;
+            HadAuthorization = request.Headers.Authorization != null;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"choices":[{"finish_reason":"stop","message":{"content":"你好"}}]}""")
+            });
+        }
+    }
+
+    private static string MakeUnreadableDpapi(string value) => Convert.ToBase64String(
+        ProtectedData.Protect(Encoding.UTF8.GetBytes(value), "test context"u8.ToArray(), DataProtectionScope.CurrentUser));
+
+    [Fact]
+    public void BusyLegacyRecoveryDoesNotBlockOtherBackupsOrCurrentSettings()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        string busy = path + ".corrupt-busy";
+        string available = path + ".corrupt-available";
+        File.WriteAllText(busy, "synthetic busy backup");
+        File.WriteAllText(available, "synthetic available backup");
+        var store = new ConfigStore(path);
+        store.Save(new AppConfig { MaxVisibleLines = 4 });
+        using (File.Open(busy, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.Equal(4, store.Load().MaxVisibleLines);
+            Assert.Contains("暂无法安全迁移", store.RecoveryNotice);
+            Assert.True(File.Exists(busy));
+            Assert.False(File.Exists(available));
+            Assert.Single(Directory.GetFiles(folder.Path, "config.json.dpapi-backup-*"));
+        }
+        Assert.Equal(4, store.Load().MaxVisibleLines);
+        Assert.False(File.Exists(busy));
+        Assert.Equal(2, Directory.GetFiles(folder.Path, "config.json.dpapi-backup-*").Length);
+    }
+
+    [Fact]
+    public void LegacyDeleteFailureReusesEncryptedBackupUntilRetrySucceeds()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        string retained = path + ".corrupt-readonly";
+        File.WriteAllText(retained, "synthetic recovery fixture");
+        File.SetAttributes(retained, FileAttributes.ReadOnly);
+        var store = new ConfigStore(path);
         try
         {
-            File.WriteAllText(path, $$"""{"MaxVisibleLines":4,"Model":"custom-model","ProtectedApiKey":"{{encrypted}}"}""");
-            var store = new ConfigStore(path);
-            var config = store.Load();
-            Assert.Equal((4, "custom-model", ""), (config.MaxVisibleLines, config.Model, config.ApiKey));
-            Assert.Contains("API Key", store.RecoveryNotice);
-            Assert.Contains(encrypted, File.ReadAllText(path));
-            store.Save(config with { ApiKey = "replacement" });
-            Assert.Equal("replacement", store.Load().ApiKey);
+            store.Load();
+            Assert.Contains("暂无法安全迁移", store.RecoveryNotice);
+            string backup = Assert.Single(Directory.GetFiles(folder.Path, "config.json.dpapi-backup-*"));
+            store.Load();
+            Assert.Equal(backup, Assert.Single(Directory.GetFiles(folder.Path, "config.json.dpapi-backup-*")));
+        }
+        finally { File.SetAttributes(retained, FileAttributes.Normal); }
+        store.Load();
+        Assert.False(File.Exists(retained));
+        Assert.Single(Directory.GetFiles(folder.Path, "config.json.dpapi-backup-*"));
+    }
+
+    [Fact]
+    public void MigratingSnapshotCannotRemoveAConcurrentReplacement()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        File.WriteAllText(path, """{"UnknownLegacy":true}""");
+        byte[] parsedSnapshot = File.ReadAllBytes(path);
+        const string concurrent = """{"MaxVisibleLines":4}""";
+        string incoming = Path.Combine(folder.Path, "incoming.json");
+        File.WriteAllText(incoming, concurrent);
+        File.Move(incoming, path, overwrite: true);
+        Assert.Throws<IOException>(() => AtomicJsonFile.Migrate(path, parsedSnapshot, new AppConfig()));
+        Assert.Equal(concurrent, File.ReadAllText(path));
+        Assert.Empty(Directory.GetFiles(folder.Path, "config.json.dpapi-backup-*"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InterruptedMigrationRestoresDpapiConfigUnlessANewPrimaryExists(bool concurrent)
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        string staged = AtomicJsonFile.MigrationPath(path);
+        var intended = new AppConfig { Model = "retained-model", MaxVisibleLines = 9,
+            TranslationMode = TranslationMode.LocalOnly, Filters = new() { EnableTeam = false } }
+            .WithApiKey("synthetic-migration-key").WithApiBaseUrl("https://gateway.example/compatible-mode/v1");
+        new ConfigStore(staged).Save(intended);
+        Assert.DoesNotContain(intended.ApiKey, File.ReadAllText(staged));
+        Assert.DoesNotContain(intended.ApiBaseUrl, File.ReadAllText(staged));
+        byte[] original = Encoding.UTF8.GetBytes("""{"Model":"retained-model","UnknownLegacy":true}""");
+        File.WriteAllBytes(path, original);
+        string backup = AtomicJsonFile.Quarantine(path, original);
+        Assert.False(File.Exists(path));
+
+        if (concurrent) new ConfigStore(path).Save(new AppConfig { Model = "new-primary", MaxVisibleLines = 3 });
+        var store = new ConfigStore(path);
+        var loaded = store.Load();
+        Assert.False(File.Exists(staged));
+        Assert.True(File.Exists(path));
+        Assert.Equal(original, ProtectedData.Unprotect(File.ReadAllBytes(Path.Combine(folder.Path, backup)), null,
+            DataProtectionScope.CurrentUser));
+        if (concurrent)
+        {
+            Assert.Equal(("new-primary", 3, ""), (loaded.Model, loaded.MaxVisibleLines, loaded.ApiKey));
             Assert.Null(store.RecoveryNotice);
         }
-        finally { Directory.Delete(folder, recursive: true); }
+        else
+        {
+            Assert.Equal((intended.Model, intended.MaxVisibleLines, intended.ApiKey, intended.ApiBaseUrl,
+                intended.TranslationMode, intended.Filters), (loaded.Model, loaded.MaxVisibleLines, loaded.ApiKey,
+                loaded.ApiBaseUrl, loaded.TranslationMode, loaded.Filters));
+            Assert.Contains("已恢复上次中断的配置迁移", store.RecoveryNotice);
+            Assert.Equal(intended.ApiKey, store.Load().ApiKey);
+        }
+    }
+
+    [Fact]
+    public void InvalidMigrationStageIsEncryptedRatherThanPublished()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        string staged = AtomicJsonFile.MigrationPath(path);
+        byte[] invalid = """{"Model":"legacy","ApiBaseUrl":"https://example.test/private-fixture/v1"}"""u8.ToArray();
+        File.WriteAllBytes(staged, invalid);
+
+        var store = new ConfigStore(path);
+        Assert.Equal(new AppConfig().Model, store.Load().Model);
+        Assert.Contains("未完成的配置迁移文件无效", store.RecoveryNotice);
+        Assert.False(File.Exists(staged));
+        Assert.False(File.Exists(path));
+        byte[] backup = File.ReadAllBytes(Assert.Single(Directory.GetFiles(folder.Path, "config.json.dpapi-backup-*")));
+        Assert.Equal(invalid, ProtectedData.Unprotect(backup, null, DataProtectionScope.CurrentUser));
     }
 
     [Fact]

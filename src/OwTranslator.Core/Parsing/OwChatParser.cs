@@ -20,6 +20,7 @@ public static class OwChatParser
             ChatLinePrefixKind.VoiceWheel => !settings.EnableSystemFilter && enabled,
             ChatLinePrefixKind.System => !settings.EnableSystemFilter,
             ChatLinePrefixKind.Player => enabled,
+            ChatLinePrefixKind.Ambiguous => playerChannel && enabled,
             ChatLinePrefixKind.StrongResidual => enabled && language.HasSubstantiveForeignText
                 && (row.Channel != ChatChannel.SystemAlert || !settings.EnableSystemFilter),
             ChatLinePrefixKind.BareColon => !line.HadSameColorAdjacentPrev && enabled
@@ -30,7 +31,8 @@ public static class OwChatParser
         };
 
         if (!keep) return null;
-        var status = language.HasSubstantiveForeignText ? MessageStatus.Pending : MessageStatus.SkippedLocal;
+        var status = prefix.Kind != ChatLinePrefixKind.Ambiguous && language.HasSubstantiveForeignText
+            ? MessageStatus.Pending : MessageStatus.SkippedLocal;
         return new(prefix.SenderName, prefix.Body, row.Channel, language.Language, status);
     }
 }

@@ -7,11 +7,12 @@ namespace OwTranslator.Ocr.OneOcr;
 
 public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposable
 {
-    private readonly Func<IWorkerProcess?> launch;
-    private readonly Action markIncompatible;
+    private readonly Func<CancellationToken, IWorkerProcess?> launch;
+    private readonly Action<CancellationToken> markIncompatible;
     private readonly TimeSpan startupTimeout, frameTimeout;
     private readonly TimeProvider clock = TimeProvider.System;
     private static readonly TimeSpan ReconnectTimeout = TimeSpan.FromMilliseconds(500);
+    private const int ForcedReplacementLimit = 2;
     private readonly SemaphoreSlim slot = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
     private volatile IWorkerProcess? worker;
@@ -19,23 +20,33 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
     private volatile OcrEngineState state = OcrEngineState.Recovering;
     private volatile bool needsStartup = true;
     private volatile string? lastFailure;
+    private volatile Task faultRegistration = Task.CompletedTask;
     private uint requestId;
     private bool previousFault, crashInSequence;
+    private int forcedReplacements;
     private int disposed;
     private readonly object disposeSync = new();
     private Task? disposal;
 
-    public OneOcrWorkerClient(string appExe, OneOcrRuntimeLocator? locator = null)
+    public OneOcrWorkerClient(string appExe, OneOcrRuntimeLocator? locator = null, bool recheck = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(appExe);
         locator ??= new();
         OneOcrRuntime? runtime = null;
-        launch = () =>
+        launch = ct =>
         {
-            runtime ??= locator.Locate();
-            return locator.IsIncompatible(runtime.Fingerprint) ? null : new WorkerProcess(appExe, runtime);
+            if (runtime == null)
+            {
+                var located = locator.Locate(ct);
+                if (recheck) locator.ClearIncompatible(located.Fingerprint, ct);
+                ct.ThrowIfCancellationRequested();
+                runtime = located;
+            }
+            bool incompatible = locator.IsIncompatible(runtime.Fingerprint, ct);
+            ct.ThrowIfCancellationRequested();
+            return incompatible ? null : new WorkerProcess(appExe, runtime);
         };
-        markIncompatible = () => locator.MarkIncompatible(runtime!.Fingerprint);
+        markIncompatible = ct => locator.MarkIncompatible(runtime!.Fingerprint, ct);
         startupTimeout = TimeSpan.FromSeconds(5);
         frameTimeout = TimeSpan.FromSeconds(1.5);
     }
@@ -43,8 +54,8 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
     internal OneOcrWorkerClient(Func<IWorkerProcess?> launch, Action markIncompatible,
         TimeSpan startupTimeout, TimeSpan frameTimeout, TimeProvider? clock = null)
     {
-        this.launch = launch;
-        this.markIncompatible = markIncompatible;
+        this.launch = _ => launch();
+        this.markIncompatible = _ => markIncompatible();
         this.startupTimeout = startupTimeout;
         this.frameTimeout = frameTimeout;
         this.clock = clock ?? TimeProvider.System;
@@ -54,6 +65,8 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
     public bool NeedsStartup => needsStartup && disposed == 0;
     public int? WorkerProcessId => worker?.Id;
     public string? LastFailure => lastFailure;
+    public Task WaitForFaultRegistrationAsync(CancellationToken ct = default) =>
+        faultRegistration.WaitAsync(TimeSpan.FromSeconds(5), ct);
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
@@ -67,8 +80,14 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
         finally { slot.Release(); }
     }
 
-    public async Task<IReadOnlyList<OcrLine>> RecognizeAsync(CaptureFrame frame, double scaleOverride = 0,
-        CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<OcrLine>> RecognizeAsync(CaptureFrame frame, double scaleOverride = 0,
+        CancellationToken cancellationToken = default) => RecognizeFrameAsync(frame, scaleOverride, false, cancellationToken);
+
+    public Task<IReadOnlyList<OcrLine>> RecognizeWithGeometryAsync(CaptureFrame frame, double scaleOverride,
+        CancellationToken cancellationToken = default) => RecognizeFrameAsync(frame, scaleOverride, true, cancellationToken);
+
+    private async Task<IReadOnlyList<OcrLine>> RecognizeFrameAsync(CaptureFrame frame, double scaleOverride,
+        bool includeGeometry, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(frame);
         float scale = OneOcrPipeProtocol.GetWireScale(frame.Width, frame.Height, scaleOverride);
@@ -88,10 +107,12 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
             try
             {
                 using var abort = deadline.Token.Register(connection.Dispose);
-                await OneOcrPipeProtocol.WriteRequestAsync(connection, requestId, frame, scale, deadline.Token).ConfigureAwait(false);
+                await OneOcrPipeProtocol.WriteRequestAsync(connection, requestId, frame, scale, deadline.Token, includeGeometry)
+                    .ConfigureAwait(false);
                 var lines = await OneOcrPipeProtocol.ReadMatchingAsync(connection, requestId, deadline.Token).ConfigureAwait(false);
                 deadline.Token.ThrowIfCancellationRequested();
                 previousFault = crashInSequence = false;
+                forcedReplacements = 0;
                 return lines;
             }
             catch (Exception ex) when (IsConnectionFailure(ex))
@@ -152,10 +173,14 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
         {
             needsStartup = false;
             state = OcrEngineState.Recovering;
+            using var timer = new CancellationTokenSource(startupTimeout, clock);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
+            CancellationToken startupToken = deadline.Token;
+            var pendingLaunch = Task.Run(() => launch(startupToken), startupToken);
             try
             {
-                worker = await Task.Run(launch, ct).ConfigureAwait(false);
-                ct.ThrowIfCancellationRequested();
+                worker = await pendingLaunch.WaitAsync(deadline.Token).ConfigureAwait(false);
+                deadline.Token.ThrowIfCancellationRequested();
                 if (worker is null)
                 {
                     lastFailure = "The selected runtime fingerprint is marked incompatible.";
@@ -165,21 +190,29 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
+                ObserveAbortedLaunch(pendingLaunch);
                 StopWorker();
                 needsStartup = true;
                 throw;
             }
+            catch (OperationCanceledException) when (timer.IsCancellationRequested)
+            {
+                bool launchStillRunning = !pendingLaunch.IsCompleted;
+                ObserveAbortedLaunch(pendingLaunch);
+                StopWorker();
+                lastFailure = "OCR worker setup timed out.";
+                if (!RecordFault(crash: false, terminal: launchStillRunning)) return;
+                continue;
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception
                 or JsonException or InvalidDataException or TimeoutException or System.Security.Cryptography.CryptographicException)
             {
-                lastFailure = $"Worker setup failed ({ex.GetType().Name}): {ex.Message}";
+                lastFailure = $"Worker setup failed ({ex.GetType().Name}).";
                 StopWorker();
                 state = OcrEngineState.OcrUnavailable;
                 return;
             }
 
-            using var timer = new CancellationTokenSource(startupTimeout, clock);
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
             try
             {
                 pipe = await ConnectReadyAsync(deadline.Token).ConfigureAwait(false);
@@ -199,6 +232,20 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
                 // Only the very first startup timeout receives a fresh five-second attempt.
                 if (!RecordFault(IsNativeFailure(exit), terminal: !timeout)) return;
             }
+        }
+    }
+
+    private void ObserveAbortedLaunch(Task<IWorkerProcess?> pending)
+    {
+        if (worker is null) _ = DisposeAbortedLaunchAsync(pending);
+    }
+
+    private static async Task DisposeAbortedLaunchAsync(Task<IWorkerProcess?> pending)
+    {
+        try { (await pending.ConfigureAwait(false))?.Dispose(); }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceInformation("Aborted OCR launch settled ({0}).", ex.GetType().Name);
         }
     }
 
@@ -253,8 +300,16 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
         }
         catch (Exception ex) when (IsConnectionFailure(ex) || ex is UnauthorizedAccessException)
         {
+            bool hadWorker = worker != null;
             StopWorker();
-            if (!lifetime.IsCancellationRequested) await EnsureStartedAsync(lifetime.Token).ConfigureAwait(false);
+            if (lifetime.IsCancellationRequested) return;
+            if (hadWorker && ++forcedReplacements >= ForcedReplacementLimit)
+            {
+                lastFailure = "OCR worker repeatedly required forced recovery after cancellation.";
+                state = OcrEngineState.OcrUnavailable;
+                return;
+            }
+            await EnsureStartedAsync(lifetime.Token).ConfigureAwait(false);
         }
     }
 
@@ -264,18 +319,24 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
         crashInSequence |= crash;
         if (previousFault || terminal)
         {
-            state = OcrEngineState.OcrUnavailable;
             if (crashInSequence)
-            {
-                try { markIncompatible(); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TimeoutException or JsonException)
-                { lastFailure += $" Fingerprint persistence failed ({ex.GetType().Name})."; }
-            }
+                faultRegistration = Task.Run(PersistFingerprint);
+            state = OcrEngineState.OcrUnavailable;
             return false;
         }
         previousFault = true;
         state = OcrEngineState.Recovering;
         return true;
+    }
+
+    private void PersistFingerprint()
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try { markIncompatible(budget.Token); }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceInformation("OCR fingerprint persistence failed ({0}).", ex.GetType().Name);
+        }
     }
 
     private static bool IsConnectionFailure(Exception ex) =>

@@ -92,10 +92,13 @@ public sealed class GlobalHotkeyManager : IDisposable
     public bool IsFullyBound(HotkeySettings settings)
     {
         CheckThread();
-        return !disposed && boundSettings == settings;
+        return !disposed && boundSettings == settings && registered.Count == actions.Count;
     }
 
     public bool TryRebind(HotkeySettings settings, out string? error)
+        => TryRebind(settings, null, out error);
+
+    internal bool TryRebind(HotkeySettings settings, Func<bool>? persist, out string? error)
     {
         CheckThread();
         ObjectDisposedException.ThrowIf(disposed, this);
@@ -122,19 +125,33 @@ public sealed class GlobalHotkeyManager : IDisposable
             {
                 foreach (var staged in added) Release(staged);
                 error = $"Cannot register '{binding.Text}' for {binding.Action} ({code}): {new Win32Exception(code).Message}";
+                error += DescribeBindings();
                 return false;
             }
             registered.Add(chord);
             added.Add(chord);
         }
 
+        if (persist != null && !persist())
+        {
+            foreach (var staged in added) Release(staged);
+            error = "配置写入失败。" + DescribeBindings();
+            return false;
+        }
+
         var released = new List<HotkeyChord>();
+        bool retirementFailed = false;
         foreach (var retired in registered.Except(requested.Keys).ToArray())
         {
             int code = Release(retired);
             if (code == 0)
             {
                 released.Add(retired);
+                continue;
+            }
+            if (persist != null)
+            {
+                retirementFailed = true;
                 continue;
             }
             error = $"Could not release the previous hotkey ({code}): {new Win32Exception(code).Message}";
@@ -151,12 +168,23 @@ public sealed class GlobalHotkeyManager : IDisposable
                     error += $" Restoring hotkey 0x{id:X} failed ({restore}).";
                 }
             }
+            error += DescribeBindings();
             return false;
         }
         actions = requested.ToDictionary(pair => Id(pair.Key), pair => pair.Value.Action);
         boundSettings = settings;
-        error = null;
+        error = retirementFailed ? DescribeBindings() : null;
         return true;
+    }
+
+    private string DescribeBindings()
+    {
+        int pendingRelease = registered.Count(chord => !actions.ContainsKey(Id(chord)));
+        string active = boundSettings is { } settings
+            ? $"当前生效：{settings.Reply} · {settings.Calibrate} · {settings.Pause} · {settings.ToggleOverlay}。"
+            : actions.Count == 0 ? "当前没有生效的热键。" : $"当前有 {actions.Count} 个热键生效。";
+        return pendingRelease == 0 ? active :
+            $"{active}Windows 尚未释放 {pendingRelease} 个无动作注册，下次保存时重试。";
     }
 
     public bool TryGetAction(nint wParam, out HotkeyAction action)

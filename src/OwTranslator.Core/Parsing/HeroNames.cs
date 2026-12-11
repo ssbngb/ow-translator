@@ -68,4 +68,5 @@ internal static class HeroNames
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     internal static bool Contains(string name) => Names.Contains(name);
+    internal static IEnumerable<string> LatinSpellings => Names.Where(name => char.IsAsciiLetter(name[0]));
 }

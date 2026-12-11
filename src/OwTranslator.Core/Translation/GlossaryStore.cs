@@ -19,10 +19,11 @@ public sealed class GlossaryStore
         this.path = path is null ? null : Path.GetFullPath(path);
         snapshot = BuiltIn.Value;
         if (this.path is null) return;
+        byte[]? original = null;
         try
         {
-            using var stream = File.OpenRead(this.path);
-            var saved = JsonSerializer.Deserialize<GlossaryEntry[]>(stream) ?? throw new JsonException("Invalid glossary.");
+            original = File.ReadAllBytes(this.path);
+            var saved = JsonSerializer.Deserialize<GlossaryEntry[]>(original) ?? throw new JsonException("Invalid glossary.");
             HashSet<GlossaryEngine.Key> keys = [];
             foreach (var entry in saved)
             {
@@ -36,8 +37,12 @@ public sealed class GlossaryStore
         catch (DirectoryNotFoundException) { }
         catch (Exception ex) when (ex is JsonException or ArgumentException)
         {
-            string backup = AtomicJsonFile.Quarantine(this.path);
+            string backup = AtomicJsonFile.Quarantine(this.path, original!);
             RecoveryNotice = $"自定义词典损坏，已备份为 {backup}，并恢复内置词典。";
+        }
+        finally
+        {
+            if (original != null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(original);
         }
     }
 

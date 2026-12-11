@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Windows;
 using System.Windows.Media;
@@ -12,13 +13,15 @@ using OwTranslator.Ocr.Imaging;
 using OwTranslator.Ocr.OneOcr;
 using OwTranslator.Ocr.WinOcr;
 
+[assembly: InternalsVisibleTo("OwTranslator.Core.Tests")]
+
 namespace OwTranslator.Ocr.Smoke;
 
 internal static class LabeledReplay
 {
     private sealed record Script(string Name, string Locale, string Font, string[] Bodies);
-    private sealed record Label(string Script, string Sender, string Body, ChatChannel Channel, RectD Ink);
-    private sealed record Scene(CaptureFrame Frame, Label[] Labels);
+    internal sealed record Label(string Script, string Sender, string Body, ChatChannel Channel, RectD Ink);
+    internal sealed record Scene(CaptureFrame Frame, Label[] Labels);
     private sealed record Score(Label Label, int Hits, bool Merged, double? BoxError, bool Channel, bool Parsed,
         string Actual);
 
@@ -48,6 +51,7 @@ internal static class LabeledReplay
     ];
     private static readonly Color Background = Color.FromRgb(20, 24, 30);
     private static readonly FilterSettings Filters = new();
+    internal static IReadOnlyList<double> Scales { get; } = Array.AsReadOnly(new[] { 1d, 1.5d, 2d });
 
     internal static int Run(string exe)
     {
@@ -137,7 +141,8 @@ internal static class LabeledReplay
             await worker.StartAsync();
             if (worker.WorkerProcessId is int pid) observedWorker = Process.GetProcessById(pid);
             Console.WriteLine($"OneOCR state={worker.State}; {worker.LastFailure}");
-            onePassed = await EvaluateAsync("OneOCR", worker, scenes, 1.5, .02, .98, .95);
+            if (worker.State != OcrEngineState.Ready) throw new InvalidOperationException(worker.LastFailure);
+            onePassed = await EvaluateScalesAsync("OneOCR", worker, scenes, Console.Out, 1.5, .02, .98, .95) == 0;
         }
         catch (Exception ex) { Console.Error.WriteLine($"OneOCR measurement failed: {ex}"); }
         finally
@@ -146,7 +151,7 @@ internal static class LabeledReplay
             {
                 using (observedWorker)
                     if (observedWorker != null) await observedWorker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
-                await DeleteCacheAsync(cache);
+                await Program.DeleteWorkerCacheAsync(cache);
             }
             catch (Exception ex)
             {
@@ -157,19 +162,20 @@ internal static class LabeledReplay
 
         var windows = new WindowsMediaOcrEngine(new AppConfig().OcrLanguagePriority);
         Console.WriteLine($"WinRT installed=[{string.Join(", ", windows.AvailableLanguages)}], selected=[{string.Join(", ", windows.Languages)}]");
-        bool winPassed = await EvaluateAsync("WinOCR", windows, scenes, 2, .05, .96, .90);
-        return onePassed && winPassed ? 0 : 1;
+        int winResult = await EvaluateScalesAsync("WinOCR", windows, scenes, Console.Out, 2, .05, .96, .90);
+        return onePassed ? winResult : 1;
     }
 
-    private static async Task DeleteCacheAsync(string directory)
+    internal static async Task<int> EvaluateScalesAsync(string name, IOcrEngine engine, IReadOnlyList<Scene> scenes,
+        TextWriter output, double boxLimit, double rowLimit, double channelLimit, double parseLimit)
     {
-        // Windows can briefly retain image sections after signaling the worker's process handle.
-        for (int attempt = 0; ; attempt++)
+        bool gatePassed = false;
+        foreach (double scale in Scales)
         {
-            try { Directory.Delete(directory, recursive: true); return; }
-            catch (Exception ex) when (attempt < 6 && ex is (UnauthorizedAccessException or IOException))
-            { await Task.Delay(100 << attempt); }
+            bool passed = await EvaluateAsync(name, engine, scenes, output, scale, boxLimit, rowLimit, channelLimit, parseLimit);
+            if (scale == 1.5) gatePassed = passed;
         }
+        return gatePassed ? 0 : 1;
     }
 
     private static bool Matches(RectD detected, RectD ink)
@@ -178,23 +184,47 @@ internal static class LabeledReplay
         return overlap.Width > 0 && overlap.Height >= ink.Height / 2;
     }
 
-    private static double EdgeError(RectD actual, RectD ink) => new[] { Math.Abs(actual.Left - ink.Left),
-        Math.Abs(actual.Top - ink.Top), Math.Abs(actual.Right - ink.Right), Math.Abs(actual.Bottom - ink.Bottom) }.Max();
-
-    private static async Task<bool> EvaluateAsync(string name, IOcrEngine engine, Scene[] scenes, double boxLimit,
-        double rowLimit, double channelLimit, double parseLimit)
+    internal readonly record struct Edges(double Left, double Top, double Right, double Bottom)
     {
+        internal double MaxAbsolute => new[] { Left, Top, Right, Bottom }.Max(Math.Abs);
+        public override string ToString() => FormattableString.Invariant(
+            $"L={Left:+0.000;-0.000;0.000} T={Top:+0.000;-0.000;0.000} R={Right:+0.000;-0.000;0.000} B={Bottom:+0.000;-0.000;0.000}");
+    }
+
+    internal static Edges Residual(RectD actual, RectD ink) =>
+        new(actual.Left - ink.Left, actual.Top - ink.Top, actual.Right - ink.Right, actual.Bottom - ink.Bottom);
+
+    internal static bool Passes(double p95, int rowErrors, int extras, int total, int correctChannel, int correctParse,
+        double boxLimit, double rowLimit, double channelLimit, double parseLimit) =>
+        p95 <= boxLimit && extras == 0 && rowErrors + extras <= rowLimit * total && correctChannel >= channelLimit * total &&
+        correctParse >= parseLimit * total;
+
+    private static async Task<bool> EvaluateAsync(string name, IOcrEngine engine, IReadOnlyList<Scene> scenes,
+        TextWriter output, double scale, double boxLimit, double rowLimit, double channelLimit, double parseLimit)
+    {
+        var residuals = new List<(string Script, Edges Edges)>();
         var scores = new List<Score>();
         int extras = 0, dropped = 0;
         foreach (var scene in scenes)
         {
             IReadOnlyList<OcrLine> raw = [];
-            try { raw = await engine.RecognizeAsync(scene.Frame, 1.5); }
-            catch (OcrFrameDroppedException ex) { dropped++; Console.WriteLine($"{name} dropped frame: {ex.Message}"); }
+            try
+            {
+                raw = engine is OneOcrWorkerClient worker ? await worker.RecognizeWithGeometryAsync(scene.Frame, scale)
+                    : await engine.RecognizeAsync(scene.Frame, scale);
+            }
+            catch (OcrFrameDroppedException ex) { dropped++; output.WriteLine($"{name} dropped frame: {ex.Message}"); }
             var lines = raw.Select(line => ChannelColorSampler.Apply(scene.Frame, line)).ToArray();
             var parsed = LineMerger.Merge(lines).Select(row => (row.Line.BBox, Message: OwChatParser.Parse(row, Filters)))
                 .Where(row => row.Message != null).ToArray();
             extras += lines.Count(line => !scene.Labels.Any(label => Matches(line.BBox, label.Ink)));
+            foreach (var line in lines)
+            {
+                if (engine is not OneOcrWorkerClient) continue;
+                var native = line.NativeGeometry ?? throw new InvalidDataException("Worker did not return the native quadrilateral.");
+                output.WriteLine(FormattableString.Invariant(
+                    $"  {name} {scale}x frame={scene.Frame.CapturedAtMs} native {native.ImageWidth}x{native.ImageHeight} [({native.X1:F3},{native.Y1:F3}),({native.X2:F3},{native.Y2:F3}),({native.X3:F3},{native.Y3:F3}),({native.X4:F3},{native.Y4:F3})] original [{line.BBox.Left:F3},{line.BBox.Top:F3},{line.BBox.Right:F3},{line.BBox.Bottom:F3}]"));
+            }
             foreach (var label in scene.Labels)
             {
                 var hits = lines.Where(line => Matches(line.BBox, label.Ink)).ToArray();
@@ -204,7 +234,14 @@ internal static class LabeledReplay
                 bool exact = messages.Length == 1 && scene.Labels.Count(other => Matches(messages[0].BBox, other.Ink)) == 1
                     && messages[0].Message is { } msg && msg.Channel == label.Channel &&
                     msg.SenderName == label.Sender && msg.Body == label.Body;
-                scores.Add(new(label, hits.Length, merged, unique ? EdgeError(hits[0].BBox, label.Ink) : null,
+                Edges? residual = unique ? Residual(hits[0].BBox, label.Ink) : null;
+                if (residual is { } edge)
+                {
+                    residuals.Add((label.Script, edge));
+                    output.WriteLine(FormattableString.Invariant(
+                        $"  {name} {scale}x frame={scene.Frame.CapturedAtMs} {label.Script} {edge}"));
+                }
+                scores.Add(new(label, hits.Length, merged, residual?.MaxAbsolute,
                     unique && hits[0].Channel == label.Channel, exact, string.Join(" | ", hits.Select(line => line.Text))));
             }
         }
@@ -212,15 +249,32 @@ internal static class LabeledReplay
         double p95 = boxes.Length == 0 ? double.PositiveInfinity : boxes[(int)Math.Ceiling(.95 * boxes.Length) - 1];
         int total = scores.Count, rowErrors = total - boxes.Length;
         int correctChannel = scores.Count(row => row.Channel), correctParse = scores.Count(row => row.Parsed);
-        bool passed = p95 <= boxLimit && rowErrors <= rowLimit * total && correctChannel >= channelLimit * total &&
-            correctParse >= parseLimit * total;
-        Console.WriteLine(FormattableString.Invariant(
-            $"{name}: bbox P95={p95:F3}px (n={boxes.Length}, max={boxLimit}px), row errors={rowErrors}/{total} (max {rowLimit:P0}), channel={correctChannel}/{total} (min {channelLimit:P0}), exact parse={correctParse}/{total} (min {parseLimit:P0}): {(passed ? "PASS" : "FAIL")}"));
-        Console.WriteLine($"  Missing={scores.Count(row => row.Hits == 0)}, split={scores.Count(row => row.Hits > 1)}, merged={scores.Count(row => row.Merged)}, extra OCR lines={extras}, dropped frames={dropped}/{scenes.Length}");
+        bool passed = Passes(p95, rowErrors, extras, total, correctChannel, correctParse, boxLimit, rowLimit, channelLimit, parseLimit);
+        output.WriteLine(FormattableString.Invariant(
+            $"{name} {scale}x: bbox P95={p95:F3}px (n={boxes.Length}, max={boxLimit}px), row errors={rowErrors + extras}/{total} (max {rowLimit:P0}), channel={correctChannel}/{total} (min {channelLimit:P0}), exact parse={correctParse}/{total} (min {parseLimit:P0}): {(passed ? "PASS" : "FAIL")}"));
+        if (residuals.Count > 0)
+        {
+            output.WriteLine(FormattableString.Invariant($"  {name} {scale}x signed edge P05/P50/P95 (actual minus ink, pixels)"));
+            PrintResiduals(output, "ALL", residuals.Select(row => row.Edges).ToArray());
+            foreach (var group in residuals.GroupBy(row => row.Script))
+                PrintResiduals(output, group.Key, group.Select(row => row.Edges).ToArray());
+        }
+        output.WriteLine($"  Missing={scores.Count(row => row.Hits == 0)}, split={scores.Count(row => row.Hits > 1)}, merged={scores.Count(row => row.Merged)}, extra OCR lines={extras}, dropped frames={dropped}/{scenes.Count}");
         foreach (var group in scores.GroupBy(row => row.Label.Script))
-            Console.WriteLine($"  {group.Key}: channel={group.Count(row => row.Channel)}/{group.Count()}, exact={group.Count(row => row.Parsed)}/{group.Count()}");
+            output.WriteLine($"  {group.Key}: channel={group.Count(row => row.Channel)}/{group.Count()}, exact={group.Count(row => row.Parsed)}/{group.Count()}");
         foreach (var row in scores.Where(row => !row.Parsed).Take(4))
-            Console.WriteLine($"  expected [{row.Label.Sender}]: {row.Label.Body}; OCR={row.Actual}");
+            output.WriteLine($"  expected [{row.Label.Sender}]: {row.Label.Body}; OCR={row.Actual}");
         return passed;
+    }
+
+    private static void PrintResiduals(TextWriter output, string script, Edges[] rows)
+    {
+        static double Rank(double[] sorted, double p) => sorted[(int)Math.Ceiling(p * sorted.Length) - 1];
+        var l = rows.Select(r => r.Left).Order().ToArray();
+        var t = rows.Select(r => r.Top).Order().ToArray();
+        var r = rows.Select(r => r.Right).Order().ToArray();
+        var b = rows.Select(r => r.Bottom).Order().ToArray();
+        Edges At(double p) => new(Rank(l, p), Rank(t, p), Rank(r, p), Rank(b, p));
+        output.WriteLine($"    {script} n={rows.Length} P05 [{At(.05)}] P50 [{At(.50)}] P95 [{At(.95)}]");
     }
 }

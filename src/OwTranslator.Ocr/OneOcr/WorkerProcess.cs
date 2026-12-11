@@ -22,8 +22,10 @@ internal sealed class WorkerProcess : IWorkerProcess
     public int? Id { get; }
 
     internal WorkerProcess(string exe, OneOcrRuntime runtime)
+        : this(exe, Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(runtime))) { }
+
+    internal WorkerProcess(string exe, string descriptor)
     {
-        var descriptor = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(runtime));
         guard = JobObjectGuard.Start(exe, $"--oneocr-worker {pipeName} {descriptor}");
         Id = guard.ProcessId;
     }
@@ -32,10 +34,10 @@ internal sealed class WorkerProcess : IWorkerProcess
     {
         var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, OneOcrWorkerHost.Options);
         using var race = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<int> exit = guard.WaitForExitAsync(race.Token);
+        Task connect = pipe.ConnectAsync(race.Token);
         try
         {
-            Task<int> exit = guard.WaitForExitAsync(race.Token);
-            Task connect = pipe.ConnectAsync(race.Token);
             if (await Task.WhenAny(exit, connect).ConfigureAwait(false) == exit)
             {
                 ct.ThrowIfCancellationRequested();
@@ -49,7 +51,12 @@ internal sealed class WorkerProcess : IWorkerProcess
             pipe.Dispose();
             throw;
         }
-        finally { race.Cancel(); }
+        finally
+        {
+            race.Cancel();
+            try { await Task.WhenAll(exit, connect).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
+        }
     }
 
     public Task<int> WaitForExitAsync(CancellationToken ct) => guard.WaitForExitAsync(ct);

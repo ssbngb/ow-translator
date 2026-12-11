@@ -87,7 +87,8 @@ public sealed partial class GlossaryEngine
         var matcher = matchers.GetOrAdd((source, target), pair => BuildMatcher(pair.Item1, pair.Item2));
         List<string> replacements = [];
         var body = new StringBuilder(text.Length);
-        var literal = InputMarker().Match(text);
+        string markerPrefix = $"OWX{Convert.ToHexString(RandomNumberGenerator.GetBytes(4))}";
+        var literal = ProtectedPhrase.InputMarker().Match(text);
         for (int i = 0; i < text.Length;)
         {
             string? translation = null;
@@ -108,15 +109,13 @@ public sealed partial class GlossaryEngine
                 }
             }
             if (translation is null) { body.Append(text[i++]); continue; }
-            body.Append("⟪OW").Append(replacements.Count).Append('⟫');
+            body.Append('⟪').Append(markerPrefix).Append('_')
+                .Append(replacements.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append('⟫');
             replacements.Add(translation);
             i = end;
         }
-        return new ProtectedPhrase(body.ToString(), replacements);
+        return new ProtectedPhrase(body.ToString(), markerPrefix, replacements);
     }
-
-    [GeneratedRegex(ProtectedPhrase.MarkerPattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex InputMarker();
 
     private sealed class TermNode
     {
@@ -132,7 +131,7 @@ public sealed partial class GlossaryEngine
             string term = entry.Source;
             if (entry.TargetLang != target || (entry.SourceLang != source &&
                 source is not (DetectedLanguage.Mixed or DetectedLanguage.Unknown))) continue;
-            if (!InlineCallouts.Contains(term) && (!HeroNames.Contains(term) || term.Length < 2 ||
+            if (!entry.ProtectInline && !InlineCallouts.Contains(term) && (!HeroNames.Contains(term) || term.Length < 2 ||
                 AmbiguousHeroNames.Contains(term))) continue;
             if (!TryTranslate(term, source, target, out var translation)) continue;
             var node = root;
@@ -160,39 +159,77 @@ public sealed partial class GlossaryEngine
 
 public sealed partial class ProtectedPhrase
 {
-    internal const string MarkerPattern = @"⟪OW(0|[1-9][0-9]*)⟫";
+    private const string Gap = @"[\s\p{Cf}]{0,8}";
+    private const string Digit = "[0-9０-９]";
+    private const string Hex = "[A-F0-9Ａ-Ｆ０-９]";
+    private const string Slot = Digit + "(?:" + Gap + Digit + "){0,9}";
+    private const string Open = "[⟪＜［（]";
+    private const string Close = "[⟫＞］）]";
+    private const string Separator = "[_＿]";
+    private const RegexOptions MarkerOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    private readonly Regex? markers;
     private readonly IReadOnlyList<string> replacements;
-    internal ProtectedPhrase(string text, IReadOnlyList<string> replacements)
+
+    [GeneratedRegex(Open + Gap + "[OＯ]" + Gap + "[WＷ]" + Gap + "(?:[XＸ]" + Gap + "(?:" + Hex + Gap +
+        "){8}(?:(?:" + Hex + Gap + "){24})?" + Separator + Gap + ")?" + Slot + Gap + Close, MarkerOptions)]
+    internal static partial Regex InputMarker();
+
+    internal ProtectedPhrase(string text, string markerPrefix, IReadOnlyList<string> replacements)
     {
         Text = text;
         this.replacements = replacements;
+        if (replacements.Count > 0)
+        {
+            string prefix = string.Join(Gap, markerPrefix.Select(c => $"[{c}{(char)(c + 0xfee0)}]"));
+            // A full slot and a malformed copy of its prefix share the same
+            // matcher, so validation and retry filtering accept the same variants.
+            markers = new Regex($"{Open}{Gap}{prefix}{Gap}{Separator}{Gap}(?<slot>{Slot}){Gap}{Close}|{prefix}", MarkerOptions);
+        }
     }
     public string Text { get; }
 
-    [GeneratedRegex(MarkerPattern, RegexOptions.CultureInvariant)]
-    private static partial Regex Marker();
+    internal bool HasArtifact(ReadOnlySpan<char> response) => markers?.IsMatch(response) ?? false;
 
     public bool TryRestore(string? response, out string translation)
     {
         translation = "";
         if (string.IsNullOrWhiteSpace(response)) return false;
+        if (markers == null)
+        {
+            translation = response.Trim();
+            return true;
+        }
         var seen = new bool[replacements.Count];
         var output = new StringBuilder(response.Length);
         int start = 0;
-        foreach (Match m in Marker().Matches(response))
+        foreach (Match match in markers.Matches(response))
         {
-            var plain = response.AsSpan(start, m.Index - start);
-            if (plain.Contains("⟪OW", StringComparison.OrdinalIgnoreCase) ||
-                !int.TryParse(m.Groups[1].ValueSpan, out int i) || i >= seen.Length || seen[i])
+            var digits = match.Groups["slot"].ValueSpan;
+            if (!TryReadSlot(digits, out int slot) || slot >= seen.Length || seen[slot])
                 return false;
-            seen[i] = true;
-            output.Append(plain).Append(replacements[i]);
-            start = m.Index + m.Length;
+            seen[slot] = true;
+            output.Append(response.AsSpan(start, match.Index - start)).Append(replacements[slot]);
+            start = match.Index + match.Length;
         }
-        var tail = response.AsSpan(start);
-        if (tail.Contains("⟪OW", StringComparison.OrdinalIgnoreCase) || seen.Contains(false)) return false;
-        translation = output.Append(tail).ToString().Trim();
+        if (seen.Contains(false)) return false;
+        translation = output.Append(response.AsSpan(start)).ToString().Trim();
         return translation.Length != 0;
+    }
+
+    private static bool TryReadSlot(ReadOnlySpan<char> spacedDigits, out int slot)
+    {
+        Span<char> digits = stackalloc char[10];
+        int count = 0;
+        foreach (char c in spacedDigits)
+        {
+            if (char.IsAsciiDigit(c)) digits[count++] = c;
+            else if (c is >= '０' and <= '９') digits[count++] = (char)(c - 0xfee0);
+        }
+
+        slot = 0;
+        return count > 0 && (count == 1 || digits[0] != '0') &&
+            int.TryParse(digits[..count], System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out slot);
     }
 }
 

@@ -23,10 +23,12 @@ public sealed class OneOcrRuntimeLocator
         this.cache = cache;
     }
 
-    public OneOcrRuntime Locate()
+    public OneOcrRuntime Locate() => Locate(CancellationToken.None);
+
+    public OneOcrRuntime Locate(CancellationToken ct)
     {
-        var (source, version) = FindSource();
-        string fingerprint = FingerprintOf(source);
+        var (source, version) = FindSource(ct);
+        string fingerprint = FingerprintOf(source, ct);
         return SerializeAccess(() =>
         {
             string versions = Directory.CreateDirectory(Path.Combine(cache, "versions")).FullName;
@@ -37,8 +39,14 @@ public sealed class OneOcrRuntimeLocator
                 try
                 {
                     foreach (string name in RuntimeFiles)
-                        File.Copy(Path.Combine(source, name), Path.Combine(staging, name));
-                    if (FingerprintOf(staging) != fingerprint)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        using var input = OpenRead(Path.Combine(source, name));
+                        using var output = new FileStream(Path.Combine(staging, name), FileMode.CreateNew,
+                            FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous);
+                        input.CopyToAsync(output, ct).GetAwaiter().GetResult();
+                    }
+                    if (FingerprintOf(staging, ct) != fingerprint)
                         throw new IOException("The OCR runtime changed during extraction.");
                     Directory.Move(staging, destination);
                 }
@@ -47,73 +55,78 @@ public sealed class OneOcrRuntimeLocator
                     if (Directory.Exists(staging)) Directory.Delete(staging, true);
                 }
             }
-            else if (FingerprintOf(destination) != fingerprint)
+            else if (FingerprintOf(destination, ct) != fingerprint)
             {
                 throw new InvalidDataException("The cached OCR runtime no longer matches its fingerprint.");
             }
 
+            ct.ThrowIfCancellationRequested();
             var runtime = new OneOcrRuntime(destination, fingerprint, version);
-            WriteAtomic("active-manifest.json", runtime);
+            WriteAtomic("active-manifest.json", runtime, ct);
             return runtime;
-        });
+        }, ct);
     }
 
-    public bool IsIncompatible(string fingerprint) =>
-        SerializeAccess(() => IncompatibleFingerprints().Contains(fingerprint));
+    public bool IsIncompatible(string fingerprint, CancellationToken ct = default) =>
+        SerializeAccess(() => IncompatibleFingerprints(ct).Contains(fingerprint), ct);
 
-    public void MarkIncompatible(string fingerprint) => SerializeAccess(() =>
+    public void MarkIncompatible(string fingerprint, CancellationToken ct = default) => SerializeAccess(() =>
     {
-        var fingerprints = IncompatibleFingerprints();
+        var fingerprints = IncompatibleFingerprints(ct);
         if (fingerprints.Add(fingerprint))
-            WriteAtomic("incompatible.json", fingerprints.Order(StringComparer.Ordinal));
+            WriteAtomic("incompatible.json", fingerprints.Order(StringComparer.Ordinal), ct);
         return true;
-    });
+    }, ct);
 
-    public bool ClearIncompatible(string fingerprint) => SerializeAccess(() =>
+    public bool ClearIncompatible(string fingerprint, CancellationToken ct = default) => SerializeAccess(() =>
     {
-        var fingerprints = IncompatibleFingerprints();
+        var fingerprints = IncompatibleFingerprints(ct);
         if (!fingerprints.Remove(fingerprint)) return false;
-        WriteAtomic("incompatible.json", fingerprints.Order(StringComparer.Ordinal));
+        WriteAtomic("incompatible.json", fingerprints.Order(StringComparer.Ordinal), ct);
         return true;
-    });
+    }, ct);
 
-    private HashSet<string> IncompatibleFingerprints()
+    private HashSet<string> IncompatibleFingerprints(CancellationToken ct)
     {
         string file = Path.Combine(cache, "incompatible.json");
         return File.Exists(file)
-            ? JsonSerializer.Deserialize<HashSet<string>>(File.ReadAllBytes(file))
+            ? JsonSerializer.Deserialize<HashSet<string>>(File.ReadAllBytesAsync(file, ct).GetAwaiter().GetResult())
                 ?? throw new InvalidDataException("Invalid OCR incompatibility registry.")
             : new(StringComparer.Ordinal);
     }
 
-    private void WriteAtomic<T>(string name, T value)
+    private void WriteAtomic<T>(string name, T value, CancellationToken ct)
     {
         Directory.CreateDirectory(cache);
         string temp = Path.Combine(cache, name + "." + Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
-            File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(value));
+            File.WriteAllBytesAsync(temp, JsonSerializer.SerializeToUtf8Bytes(value), ct).GetAwaiter().GetResult();
+            ct.ThrowIfCancellationRequested();
             File.Move(temp, Path.Combine(cache, name), overwrite: true);
         }
         finally { File.Delete(temp); }
     }
 
-    private static T SerializeAccess<T>(Func<T> operation)
+    private static T SerializeAccess<T>(Func<T> operation, CancellationToken ct)
     {
         using var identity = WindowsIdentity.GetCurrent();
         using var mutex = new Mutex(false, @"Local\OWTranslator.OcrRuntime." + identity.User!.Value);
         try
         {
-            if (!mutex.WaitOne(TimeSpan.FromSeconds(4)))
+            int index = WaitHandle.WaitAny([mutex, ct.WaitHandle], TimeSpan.FromSeconds(4));
+            if (index == 1) ct.ThrowIfCancellationRequested();
+            if (index == WaitHandle.WaitTimeout)
                 throw new TimeoutException("OCR runtime cache is busy.");
         }
         catch (AbandonedMutexException) { /* Ownership transfers to this thread. */ }
-        try { return operation(); }
+        try { ct.ThrowIfCancellationRequested(); return operation(); }
         finally { mutex.ReleaseMutex(); }
     }
 
-    private (string Source, string Version) FindSource()
+    private (string Source, string Version) FindSource(CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (Complete(manualDirectory)) return (manualDirectory, "manual");
         const string family = "Microsoft.ScreenSketch_8wekyb3d8bbwe";
         try
@@ -122,10 +135,11 @@ public sealed class OneOcrRuntimeLocator
             foreach (var package in packages.OrderByDescending(p => new Version(p.Id.Version.Major,
                          p.Id.Version.Minor, p.Id.Version.Build, p.Id.Version.Revision)))
             {
+                ct.ThrowIfCancellationRequested();
                 try
                 {
                     var v = package.Id.Version;
-                    if (FindRuntimeDirectory(package.InstalledLocation.Path) is { } installed)
+                    if (FindRuntimeDirectory(package.InstalledLocation.Path, ct) is { } installed)
                         return (installed, $"{v.Major}.{v.Minor}.{v.Build}.{v.Revision}");
                 }
                 catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException
@@ -138,32 +152,34 @@ public sealed class OneOcrRuntimeLocator
             // Some unpackaged hosts cannot enumerate the package catalog.
         }
         string apps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
-        return FindWindowsAppsRuntime(apps) ??
+        return FindWindowsAppsRuntime(apps, ct) ??
             throw new FileNotFoundException("No complete OneOCR runtime was found in Snipping Tool or runtimes/oneocr.");
     }
 
-    internal static (string Source, string Version)? FindWindowsAppsRuntime(string apps)
+    internal static (string Source, string Version)? FindWindowsAppsRuntime(string apps, CancellationToken ct = default)
     {
         string[] directories;
         try
         {
-            directories = Directory.GetDirectories(apps, "Microsoft.ScreenSketch_*_x64__8wekyb3d8bbwe",
-                new EnumerationOptions { IgnoreInaccessible = true });
+            directories = Directory.EnumerateDirectories(apps, "Microsoft.ScreenSketch_*_x64__8wekyb3d8bbwe",
+                new EnumerationOptions { IgnoreInaccessible = true })
+                .Select(path => { ct.ThrowIfCancellationRequested(); return path; }).ToArray();
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException) { return null; }
         var candidates = directories
             .Select(path => (Path: path, Version: Version.TryParse(Path.GetFileName(path).Split('_')[1], out var v) ? v : null))
             .Where(x => x.Version != null).OrderByDescending(x => x.Version);
         foreach (var candidate in candidates)
-            if (FindRuntimeDirectory(candidate.Path) is { } dir)
+            if (FindRuntimeDirectory(candidate.Path, ct) is { } dir)
                 return (dir, candidate.Version!.ToString());
         return null;
     }
 
     private static bool Complete(string dir) => RuntimeFiles.All(name => File.Exists(Path.Combine(dir, name)));
 
-    private static string? FindRuntimeDirectory(string package)
+    private static string? FindRuntimeDirectory(string package, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         string preferred = Path.Combine(package, "SnippingTool");
         if (Complete(preferred)) return preferred;
         try
@@ -173,24 +189,31 @@ public sealed class OneOcrRuntimeLocator
                 RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint
             };
             return Directory.EnumerateFiles(package, RuntimeFiles[0], options)
+                .Select(path => { ct.ThrowIfCancellationRequested(); return path; })
                 .Order(StringComparer.OrdinalIgnoreCase).Select(Path.GetDirectoryName)
                 .FirstOrDefault(dir => dir != null && Complete(dir));
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException) { return null; }
     }
 
-    private static string FingerprintOf(string dir)
+    private static FileStream OpenRead(string path) =>
+        new(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+    private static string FingerprintOf(string dir, CancellationToken ct)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Span<byte> length = stackalloc byte[8];
         byte[] buffer = new byte[128 * 1024];
         foreach (string name in RuntimeFiles)
         {
-            using var stream = File.OpenRead(Path.Combine(dir, name));
+            ct.ThrowIfCancellationRequested();
+            using var stream = OpenRead(Path.Combine(dir, name));
             BinaryPrimitives.WriteInt64LittleEndian(length, stream.Length);
             hash.AppendData(length);
             int count;
-            while ((count = stream.Read(buffer)) > 0) hash.AppendData(buffer, 0, count);
+            while ((count = stream.ReadAsync(buffer, ct).AsTask().GetAwaiter().GetResult()) > 0)
+                hash.AppendData(buffer, 0, count);
         }
         return Convert.ToHexStringLower(hash.GetHashAndReset());
     }

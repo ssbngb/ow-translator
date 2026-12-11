@@ -40,6 +40,206 @@ public sealed class TranslatorTests
         new(text, DetectedLanguage.English, DetectedLanguage.Chinese, TranslationDirection.Incoming, gate.Snapshot.Generation);
 
     [Fact]
+    public async Task QueuedBingColdSessionRequestsReuseTheSameFailure()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failed = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int sessionPages = 0;
+        using var gate = new PolicyGate(new(), (_, _) => new Handler((request, _) =>
+        {
+            if (request.RequestUri!.Host == "api.mymemory.translated.net")
+                return Task.FromResult(Reply("", HttpStatusCode.TooManyRequests));
+            if (Interlocked.Increment(ref sessionPages) == 1) started.SetResult();
+            return failed.Task;
+        }));
+        var hybrid = new HybridTranslator(gate, new GlossaryStore());
+        Task<TranslationResult?> Run(string text) => hybrid.TranslateAsync(Request(gate, text), TimeSpan.FromSeconds(3), default);
+        var first = Run("first bridge call");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var second = Run("second bridge call");
+        var third = Run("third bridge call");
+        failed.SetResult(Reply("", HttpStatusCode.ServiceUnavailable));
+        Assert.All(await Task.WhenAll(first, second, third), Assert.Null);
+        Assert.Equal(1, sessionPages);
+    }
+
+    [Fact]
+    public async Task OriginalTextRetryAcceptsOrdinaryOw2AndExplicitInlineProtection()
+    {
+        var store = new GlossaryStore();
+        store.Upsert(new("集火协议", "focus call", DetectedLanguage.Chinese, DetectedLanguage.English, ProtectInline: true));
+        store.Upsert(new("sample", "样本", DetectedLanguage.English, DetectedLanguage.Chinese, ProtectInline: true));
+        var terms = store.Snapshot;
+        Assert.Equal("xsample", terms.Protect("xsample", DetectedLanguage.English, DetectedLanguage.Chinese).Text);
+        Assert.Matches(@"^try ⟪OWX[A-F0-9]{8}_0⟫$", terms.Protect("try sample", DetectedLanguage.English, DetectedLanguage.Chinese).Text);
+        int posts = 0;
+        using var gate = new PolicyGate(new(), (_, _) => new Handler(async (req, ct) =>
+        {
+            if (req.Method == HttpMethod.Get) return Reply(Page());
+            var fields = System.Web.HttpUtility.ParseQueryString(await req.Content!.ReadAsStringAsync(ct));
+            if (++posts == 1)
+            {
+                string text = fields["text"]!;
+                Assert.Matches(@"^守望先锋 2 用⟪OWX[A-F0-9]{8}_0⟫$", text);
+                string marker = text[text.IndexOf('⟪')..];
+                string splitCopy = string.Join(" ", marker.ToLowerInvariant().ToCharArray());
+                return Reply($$"""[{"translations":[{"text":"{{marker}} {{splitCopy}}"}]}]""");
+            }
+            Assert.Equal("守望先锋 2 用集火协议", fields["text"]);
+            return Reply("""[{"translations":[{"text":"Use the focus call in OW2"}]}]""");
+        }));
+        var hybrid = new HybridTranslator(gate, store);
+        var request = new TranslationRequest("守望先锋 2 用集火协议", DetectedLanguage.Chinese, DetectedLanguage.English,
+            TranslationDirection.Outgoing, 0);
+        Assert.Equal("Use the focus call in OW2", (await hybrid.TranslateAsync(request, TimeSpan.FromSeconds(3), default))?.Text);
+        Assert.Equal(2, posts);
+    }
+
+    [Theory]
+    [InlineData("length")]
+    [InlineData("content_filter")]
+    [InlineData("tool_calls")]
+    public async Task AiRejectsIncompleteResultAndDoesNotCache(string reason)
+    {
+        int calls = 0;
+        using var gate = new PolicyGate(new() { TranslationMode = TranslationMode.Ai, AllowAiFallback = false },
+            (_, _) => new Handler((_, _) => Task.FromResult(Reply(++calls == 1
+                ? $$$"""{"choices":[{"finish_reason":"{{{reason}}}","message":{"content":"partial"}}]}"""
+                : """{"choices":[{"finish_reason":"stop","message":{"content":"complete"}}]}"""))));
+        var translator = new HybridTranslator(gate, new GlossaryStore());
+        var request = Request(gate);
+        Assert.Null(await translator.TranslateAsync(request, TimeSpan.FromSeconds(3), default));
+        Assert.Equal("complete", (await translator.TranslateAsync(request, TimeSpan.FromSeconds(3), default))?.Text);
+        Assert.Equal(2, calls);
+    }
+
+    [Theory]
+    [InlineData("""{"choices":[{"finish_reason":null,"message":{"content":"complete"}}]}""", "complete")]
+    [InlineData("""{"choices":[{"message":{"content":"complete"}}]}""", "complete")]
+    [InlineData("""{"choices":[{"finish_reason":"stop","message":{"content":"complete"}}]}""", "complete")]
+    [InlineData("""{"choices":[{"finish_reason":null,"delta":{"content":"in progress"}}]}""", null)]
+    [InlineData("""{"choices":[{"finish_reason":42,"message":{"content":"in progress"}}]}""", null)]
+    public async Task AiAcceptsCompleteNonStreamingCompatibleResponses(string json, string? expected)
+    {
+        using var gate = new PolicyGate(new() { TranslationMode = TranslationMode.Ai, AllowAiFallback = false },
+            (_, _) => new Handler(async (request, ct) =>
+            {
+                using var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+                Assert.False(payload.RootElement.GetProperty("stream").GetBoolean());
+                return Reply(json);
+            }));
+        var translated = await new HybridTranslator(gate, new GlossaryStore())
+            .TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default);
+        Assert.Equal(expected, translated?.Text);
+    }
+
+    [Fact]
+    public async Task RetryAfterOpensCircuitAndOnlyOneHalfOpenRequestCanReachProvider()
+    {
+        var clock = new ManualTimeProvider();
+        int sends = 0;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var gate = new PolicyGate(new() { TranslationMode = TranslationMode.Ai, AllowAiFallback = false },
+            (_, _) => new Handler((_, _) =>
+            {
+                if (Interlocked.Increment(ref sends) == 1)
+                {
+                    var status = Reply("", HttpStatusCode.TooManyRequests);
+                    status.Headers.RetryAfter = new(TimeSpan.FromSeconds(61));
+                    return Task.FromResult(status);
+                }
+                entered.SetResult();
+                return release.Task;
+            }), timeProvider: clock);
+        var hybrid = new HybridTranslator(gate, new GlossaryStore(), clock);
+        Task<TranslationResult?> Run(string text) => hybrid.TranslateAsync(Request(gate, text), TimeSpan.FromSeconds(3), default);
+        Assert.Null(await Run("request 1"));
+        clock.Advance(TimeSpan.FromSeconds(60));
+        Assert.Null(await Run("request 2"));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var probe = Run("request 3");
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Null(await Run("request 4"));
+        Assert.Null(await Run("request 5"));
+        release.SetResult(Reply("""{"choices":[{"finish_reason":"stop","message":{"content":"complete"}}]}"""));
+        Assert.Equal("complete", (await probe)?.Text);
+        Assert.Equal(2, sends);
+    }
+
+    [Theory]
+    [InlineData("""[[["桥","meet me by"]]]""", null)]
+    [InlineData("""[[["桥","meet me by the bridge!"],["继续"," let's go."]]]""", "桥继续")]
+    [InlineData("""[[["桥"],["继续",null]]]""", null)]
+    [InlineData("""[[["桥",""],["继续"," "]]]""", null)]
+    public async Task GoogleRequiresSourceCoverageAndAcceptsPunctuationVariants(string json, string? expected)
+    {
+        using var gate = new PolicyGate(new() { EnableGoogleFallback = true }, (_, _) => new Handler((req, _) =>
+            Task.FromResult(req.RequestUri!.Host == "translate.googleapis.com"
+                ? Reply(json) : Reply("", HttpStatusCode.BadGateway))));
+        var hybrid = new HybridTranslator(gate, new GlossaryStore());
+        Assert.Equal(expected, (await hybrid.TranslateAsync(Request(gate, "meet me by the bridge！ let’s go。"),
+            TimeSpan.FromSeconds(3), default))?.Text);
+    }
+
+    [Theory]
+    [InlineData(true, HttpStatusCode.BadGateway)]
+    [InlineData(false, HttpStatusCode.InternalServerError)]
+    public async Task BingHonorsRetryAfterOnSessionPageAndTranslationFailures(bool failPage, HttpStatusCode status)
+    {
+        var clock = new ManualTimeProvider();
+        int pages = 0, posts = 0;
+        using var gate = new PolicyGate(new(), (_, _) => new Handler((req, _) =>
+        {
+            if (req.RequestUri!.Host == "api.mymemory.translated.net")
+                return Task.FromResult(Reply("", HttpStatusCode.TooManyRequests));
+
+            if (req.Method == HttpMethod.Get)
+            {
+                pages++;
+                if (!failPage) return Task.FromResult(Reply(Page(ttl: 120_000)));
+            }
+            else posts++;
+
+            var response = Reply("", status);
+            response.Headers.RetryAfter = new(TimeSpan.FromSeconds(75));
+            return Task.FromResult(response);
+        }), timeProvider: clock);
+        var hybrid = new HybridTranslator(gate, new GlossaryStore(), clock);
+        Task<TranslationResult?> Run(string text) =>
+            hybrid.TranslateAsync(Request(gate, text), TimeSpan.FromSeconds(3), default);
+        Assert.Null(await Run("first bridge call"));
+        Assert.Equal(1, pages);
+        Assert.Equal(failPage ? 0 : 1, posts);
+        clock.Advance(TimeSpan.FromSeconds(74));
+        Assert.Null(await Run("second bridge call"));
+        Assert.Equal(1, pages);
+        Assert.Equal(failPage ? 0 : 1, posts);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(await Run("third bridge call"));
+        Assert.Equal(failPage ? 2 : 1, pages);
+        Assert.Equal(failPage ? 0 : 2, posts);
+    }
+
+    [Fact]
+    public async Task ThinkingChangeInvalidatesInFlightAndCachedDeepSeekResponse()
+    {
+        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = false };
+        var response = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        using var gate = new PolicyGate(config, (_, _) => new Handler((_, _) => ++calls == 2 ? response.Task :
+            Task.FromResult(Reply($$$"""{"choices":[{"message":{"content":"request {{{calls}}}"}}]}"""))));
+        var hybrid = new HybridTranslator(gate, new GlossaryStore());
+        Task<TranslationResult?> Run(string text) => hybrid.TranslateAsync(Request(gate, text), TimeSpan.FromSeconds(3), default);
+        Assert.Equal("request 1", (await Run(Chat))?.Text);
+        var pending = Run("another request");
+        gate.UpdatePolicy(config with { DisableDeepSeekThinking = false });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        response.SetResult(Reply("""{"choices":[{"message":{"content":"stale"}}]}"""));
+        Assert.Equal("request 3", (await Run(Chat))?.Text);
+    }
+
+    [Fact]
     public async Task AiFallbackOnlyCachesUnderTheServingProviderAndOfflineStopsAtL0()
     {
         var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = true };
@@ -123,6 +323,7 @@ public sealed class TranslatorTests
     public async Task HotGlossaryChangeInvalidatesL1AndDamagedPlaceholdersUseNextLane()
     {
         int edgePosts = 0, memoryGets = 0, originalRetries = 0;
+        string marker = "";
         var store = new GlossaryStore();
         using var gate = new PolicyGate(new AppConfig(), (_, _) => new Handler(async (req, ct) =>
         {
@@ -131,14 +332,18 @@ public sealed class TranslatorTests
             {
                 memoryGets++;
                 var q = Uri.UnescapeDataString(req.RequestUri.Query);
-                Assert.Contains("⟪OW0⟫", q);
-                return Reply("""{"responseData":{"translatedText":"请用⟪OW0⟫"},"responseStatus":200}""");
+                Assert.Contains(marker, q);
+                return Reply($$"""{"responseData":{"translatedText":"请用{{marker}}"},"responseStatus":200}""");
             }
             edgePosts++;
             var fields = System.Web.HttpUtility.ParseQueryString(await req.Content!.ReadAsStringAsync(ct));
             if (fields["text"] == "please use shatter") originalRetries++;
-            else Assert.Equal("please use ⟪OW0⟫", fields["text"]);
-            return Reply("""[{"translations":[{"text":"请用OW0"}]}]""");
+            else
+            {
+                marker = fields["text"]!["please use ".Length..];
+                Assert.Matches(@"^⟪OWX[A-F0-9]{8}_0⟫$", marker);
+            }
+            return Reply($$"""[{"translations":[{"text":"请用{{marker[1..^1]}}"}]}]""");
         }));
         var hybrid = new HybridTranslator(gate, store);
         var request = Request(gate, "please use shatter");
@@ -178,7 +383,9 @@ public sealed class TranslatorTests
             Assert.Equal(result, await hybrid.TranslateAsync(request, TimeSpan.FromSeconds(1), default));
         }
         else Assert.Null(result);
-        Assert.Equal(new[] { "please use ⟪OW0⟫", "please use shatter" }, texts);
+        Assert.Equal(2, texts.Count);
+        Assert.Matches(@"^please use ⟪OWX[A-F0-9]{8}_0⟫$", texts[0]);
+        Assert.Equal("please use shatter", texts[1]);
     }
 
     [Fact]
@@ -242,7 +449,7 @@ public sealed class TranslatorTests
     [InlineData("page non-200 success", 0)]
     [InlineData("post redirect", 3)]
     [InlineData("post non-200 success", 3)]
-    [InlineData("challenge with auth failure", 3)]
+    [InlineData("challenge with auth failure", 6)]
     [InlineData("challenge with HTTP 200", 3)]
     [InlineData("forbidden", 6)]
     [InlineData("unauthorized", 6)]
@@ -288,7 +495,7 @@ public sealed class TranslatorTests
                 "challenge with HTTP 200" => Reply("""[{"showCaptcha":true,"translations":[{"text":"⟪OW0⟫"}]}]"""),
                 "forbidden" => Reply("", HttpStatusCode.Forbidden),
                 "unauthorized" => Reply("", HttpStatusCode.Unauthorized),
-                "broken placeholder" => Reply("""[{"translations":[{"text":"请用OW0"}]}]"""),
+                "broken placeholder" => Reply(posts % 2 == 1 ? """[{"translations":[{"text":"请用OW0"}]}]""" : """[{"translations":[]}]"""),
                 "empty" => Reply("""[{"translations":[{"text":" "}]}]"""),
                 _ => throw new InvalidOperationException("Unexpected translation POST")
             });
@@ -298,7 +505,7 @@ public sealed class TranslatorTests
         hybrid.ProviderObserved += events.Add;
         for (int i = 0; i < 4; i++)
             Assert.Null(await hybrid.TranslateAsync(Request(gate, "please use shatter"), TimeSpan.FromSeconds(3), default));
-        Assert.Equal(expectedPosts == 0 ? 3 : fault is "forbidden" or "unauthorized" ? 6 : 1, gets);
+        Assert.Equal(expectedPosts == 0 ? 3 : fault is "forbidden" or "unauthorized" or "challenge with auth failure" ? 6 : 1, gets);
         Assert.Equal(expectedPosts, posts);
         Assert.Equal(new[] { ProviderOutcome.Failed, ProviderOutcome.Failed, ProviderOutcome.CoolingDown, ProviderOutcome.CoolingDown },
             events.Where(e => e.Provider == ProviderId.EdgeFree).Select(e => e.Outcome));
@@ -397,13 +604,41 @@ public sealed class TranslatorTests
             Assert.Equal("translate.googleapis.com", req.RequestUri.Host);
             Assert.Contains("sl=auto", req.RequestUri.Query);
             googleCalls++;
-            return Task.FromResult(Reply("""[[["甲","a"],["乙","b"]]]"""));
+            return Task.FromResult(Reply("""[[["甲","지금 "],["乙","follow me"]]]"""));
         }));
         var hybrid = new HybridTranslator(gate, new GlossaryStore());
         var req = Request(gate, "지금 follow me") with { SourceLang = DetectedLanguage.Mixed };
         var result = await hybrid.TranslateAsync(req, TimeSpan.FromSeconds(3), default);
         Assert.Equal(expected ? "甲乙" : null, result?.Text);
         Assert.Equal(expected ? 1 : 0, googleCalls);
+    }
+
+    [Theory]
+    [InlineData("탱커 diff", "ko")]
+    [InlineData("Anaを守って", "ja")]
+    [InlineData("Widowmakerを守って", "ja")]
+    [InlineData("Junker Queenを守って", "ja")]
+    public async Task MyMemoryUsesHighConfidencePrimaryScriptWithoutChangingMixedLabel(string body, string expected)
+    {
+        int memory = 0;
+        using var gate = new PolicyGate(new(), (_, _) => new Handler((req, _) =>
+        {
+            if (req.RequestUri!.Host == "cn.bing.com")
+                return Task.FromResult(Reply("", HttpStatusCode.ServiceUnavailable));
+            memory++;
+            Assert.Contains($"langpair={expected}|zh-CN", Uri.UnescapeDataString(req.RequestUri.Query));
+            string text = System.Web.HttpUtility.ParseQueryString(req.RequestUri.Query)["q"]!;
+            var marker = System.Text.RegularExpressions.Regex.Match(text, @"⟪OWX[A-F0-9]{8}_0⟫").Value;
+            return Task.FromResult(Reply($$"""{"responseData":{"translatedText":"译文{{marker}}"},"responseStatus":200}"""));
+        }));
+        var hybrid = new HybridTranslator(gate, new GlossaryStore());
+        var analysis = OwTranslator.Core.Parsing.LanguageDetector.Analyze(body);
+        Assert.Equal(DetectedLanguage.Mixed, analysis.Language);
+        Assert.Equal(expected == "ja" ? DetectedLanguage.Japanese : DetectedLanguage.Korean, analysis.PrimaryLanguage);
+        var result = await hybrid.TranslateAsync(Request(gate, body) with { SourceLang = analysis.Language },
+            TimeSpan.FromSeconds(3), default);
+        Assert.Equal(ProviderId.MyMemory, result?.Provider);
+        Assert.Equal(1, memory);
     }
 
     [Theory]
@@ -540,14 +775,48 @@ public sealed class TranslatorTests
     {
         var terms = new GlossaryStore();
         string term = new string('z', 600);
-        terms.Upsert(new(term, "术语", DetectedLanguage.English, DetectedLanguage.Chinese));
+        terms.Upsert(new(term, "术语", DetectedLanguage.English, DetectedLanguage.Chinese, ProtectInline: true));
+        string input = term + " urgent";
+        Assert.InRange(Encoding.UTF8.GetByteCount(
+            terms.Snapshot.Protect(input, DetectedLanguage.English, DetectedLanguage.Chinese).Text), 1, 500);
         using var gate = new PolicyGate(new(), (_, _) => new Handler((req, ct) =>
         {
             Assert.Equal("cn.bing.com", req.RequestUri!.Host);
             return Task.FromResult(Reply("", HttpStatusCode.ServiceUnavailable));
         }));
         var hybrid = new HybridTranslator(gate, terms);
-        Assert.Null(await hybrid.TranslateAsync(Request(gate, term + " urgent"), TimeSpan.FromSeconds(3), default));
+        Assert.Null(await hybrid.TranslateAsync(Request(gate, input), TimeSpan.FromSeconds(3), default));
+    }
+
+    [Theory]
+    [InlineData(24, true)]
+    [InlineData(25, false)]
+    public async Task MyMemorySendsShortMarkersOnlyWhenTheyFitItsUtf8Budget(int slots, bool protectedRequest)
+    {
+        string input = string.Join(" ", Enumerable.Repeat("nano", slots));
+        int sends = 0;
+        using var gate = new PolicyGate(new(), (_, _) => new Handler((req, _) =>
+        {
+            if (req.RequestUri!.Host == "cn.bing.com")
+                return Task.FromResult(Reply("", HttpStatusCode.ServiceUnavailable));
+
+            sends++;
+            string query = System.Web.HttpUtility.ParseQueryString(req.RequestUri.Query)["q"]!;
+            Assert.InRange(Encoding.UTF8.GetByteCount(query), 1, 500);
+            if (protectedRequest)
+                Assert.Equal(slots, query.Count(c => c == '⟪'));
+            else
+                Assert.Equal(input, query);
+            return Task.FromResult(Reply(JsonSerializer.Serialize(new
+            {
+                responseData = new { translatedText = protectedRequest ? query : "译文" }, responseStatus = 200
+            })));
+        }));
+        var result = await new HybridTranslator(gate, new GlossaryStore())
+            .TranslateAsync(Request(gate, input), TimeSpan.FromSeconds(3), default);
+        Assert.Equal(ProviderId.MyMemory, result?.Provider);
+        Assert.Equal(protectedRequest ? string.Join(" ", Enumerable.Repeat("纳米激素", slots)) : "译文", result?.Text);
+        Assert.Equal(1, sends);
     }
 
     [Fact]

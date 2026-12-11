@@ -24,7 +24,12 @@ internal sealed class App : Application
 
         var mainWindow = new MainWindow(host);
         app.MainWindow = mainWindow;
-        return app.Run(mainWindow);
+        int result = app.Run(mainWindow);
+        host.Dispose();
+        // The UI has already closed. Give an accepted OLE object a bounded chance
+        // to finish rendering while its own STA continues pumping messages.
+        _ = host.ClipboardShutdown.Wait(TimeSpan.FromSeconds(2));
+        return result;
     }
 
     internal static void ReportFailure(Exception error) =>

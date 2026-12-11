@@ -19,7 +19,10 @@ public static class LineMerger
                 && current.BBox.Top - previous.BBox.Bottom
                     <= Math.Round((previous.BBox.Height + current.BBox.Height) / 2.0 * 0.45, 4);
             var row = new MergedChatLine(current, adjacent);
-            if (adjacent && !row.Prefix.IsStrongBoundary)
+            bool isParentheticalContinuation = adjacent && row.Prefix.Kind == ChatLinePrefixKind.Ambiguous &&
+                result[^1].Prefix.Kind == ChatLinePrefixKind.Player &&
+                ChatLinePrefixRecognizer.IsParentheticalContinuation(current.Text);
+            if (adjacent && (!row.Prefix.IsStrongBoundary || isParentheticalContinuation))
             {
                 var block = result[^1];
                 var bounds = block.Line.BBox;

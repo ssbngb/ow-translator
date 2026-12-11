@@ -7,7 +7,10 @@ public enum TranslationDirection { Incoming, Outgoing }
 
 /// <summary>Text is the parsed message body or the reply-bar input. Player metadata stays local.</summary>
 public sealed record TranslationRequest(string Text, DetectedLanguage SourceLang, DetectedLanguage TargetLang,
-    TranslationDirection Direction, long PolicyGeneration, long? TimelineEpoch = null, long CaptureGeneration = 0);
+    TranslationDirection Direction, long PolicyGeneration, long? TimelineEpoch = null, long CaptureGeneration = 0)
+{
+    public DetectedLanguage PrimarySourceLang { get; init; }
+}
 public sealed record TranslationResult(string Text, ProviderId Provider);
 
 public interface ITranslator

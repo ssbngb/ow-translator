@@ -34,6 +34,46 @@ public sealed class AppRuntimeHostTests : IDisposable
     }
 
     [Fact]
+    public async Task UnavailableDesktopRetriesAndManualPauseStillBlocksCapture()
+    {
+        capture.Status = CaptureStatus.DesktopUnavailable;
+        host.StartMonitoring();
+        await Until(() => host.Status.PauseReason == CaptureStatus.DesktopUnavailable);
+        Assert.Equal(MonitoringState.Blocked, host.Status.MonitoringState);
+        int failedCalls = capture.Calls;
+        capture.Status = CaptureStatus.Captured;
+        await Until(() => capture.Calls > failedCalls && host.Status.PauseReason == null);
+        capture.Status = CaptureStatus.DesktopUnavailable;
+        await Until(() => host.Status.PauseReason == CaptureStatus.DesktopUnavailable);
+        host.TogglePause();
+        host.StopMonitoring();
+        host.StartMonitoring();
+        Assert.Equal(MonitoringState.Paused, host.Status.MonitoringState);
+        host.NotifyDisplayChanged();
+        Assert.Equal(CaptureStatus.DisplayChanged, host.Status.PauseReason);
+        host.TogglePause();
+        Assert.Equal(MonitoringState.Paused, host.Status.MonitoringState);
+        capture.Status = CaptureStatus.Captured;
+        host.SaveGameCaptureAnchor(new(-90, 112, 20, 10));
+        Assert.Equal(MonitoringState.Paused, host.Status.MonitoringState);
+        host.TogglePause();
+        await Until(() => host.Status.MonitoringState == MonitoringState.Monitoring);
+    }
+
+    [Fact]
+    public async Task PauseHotkeyDuringRequiredCalibrationDoesNotPreventAutomaticRecovery()
+    {
+        host.StartMonitoring();
+        await Until(() => capture.Calls > 0);
+        host.NotifyDisplayChanged();
+        Assert.Equal(CaptureStatus.DisplayChanged, host.Status.PauseReason);
+        host.TogglePause();
+        Assert.Equal(CaptureStatus.DisplayChanged, host.Status.PauseReason);
+        host.SaveGameCaptureAnchor(new(-90, 112, 20, 10));
+        await Until(() => host.Status.MonitoringState == MonitoringState.Monitoring);
+    }
+
+    [Fact]
     public async Task CalibrationsPersistIndependentlyAndSettingsReachLiveServices()
     {
         host.SaveGameCaptureAnchor(new(-90, 110, 40, 30));
@@ -172,11 +212,13 @@ public sealed class AppRuntimeHostTests : IDisposable
     private sealed class Capturer(ManualTimeProvider clock) : IScreenCapturer
     {
         internal int Calls;
+        internal volatile CaptureStatus Status = CaptureStatus.Captured;
         public long DisplayGeneration { get; private set; }
         public void NotifyDisplayChanged() => DisplayGeneration++;
         public ScreenCaptureResult Capture(CaptureSelection selection, long generation, long epoch)
         {
             Interlocked.Increment(ref Calls);
+            if (Status != CaptureStatus.Captured) return new(Status);
             return new(CaptureStatus.Captured, new(1, 1, 4, [248, 189, 56, 255],
                 clock.GetElapsedTime(0, clock.GetTimestamp()).Ticks / TimeSpan.TicksPerMillisecond, generation, epoch));
         }

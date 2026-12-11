@@ -18,6 +18,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
     Action<Action>? dispatchNotification = null) : IDisposable
 {
     private readonly object sync = new();
+    private readonly SemaphoreSlim clipboardSlot = new(1);
     private ReplyBarState state;
     private ForegroundState foregroundState = ForegroundState.ExternalForeground;
     private ForegroundState previousForeground = ForegroundState.ExternalForeground;
@@ -164,15 +165,34 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
     {
         for (int attempt = 0; ; attempt++)
         {
+            ClipboardWriteResult write;
+            try
+            {
+                await clipboardSlot.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    nint owner;
+                    lock (sync) owner = window;
+                    write = await clipboard.TrySetTextAsync(owner, text, () =>
+                    {
+                        lock (sync) return IsCurrent(id) && state == ReplyBarState.Copying && !ct.IsCancellationRequested;
+                    }, () => recordCopiedReply(text, nowMs())).ConfigureAwait(false);
+                }
+                finally { clipboardSlot.Release(); }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+            catch (Exception error)
+            {
+                System.Diagnostics.Trace.TraceInformation("Reply clipboard write failed ({0}).", error.GetType().Name);
+                write = ClipboardWriteResult.Failed;
+            }
+
             Task? wait = null;
             lock (sync)
             {
                 if (!IsCurrent(id) || state != ReplyBarState.Copying) return;
-                // Session validation and the irreversible write are serialized with Esc, open and resubmit.
-                var write = clipboard.TrySetText(window, text);
                 if (write == ClipboardWriteResult.Success)
                 {
-                    recordCopiedReply(text, nowMs());
                     draft = "";
                     retryText = null;
                     state = ReplyBarState.CopiedToast;

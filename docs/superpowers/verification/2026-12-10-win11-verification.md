@@ -2,6 +2,68 @@
 
 2026-12-10，Release / win-x64 / framework-dependent。本机完成了制包审计、双 OCR 后端、故障恢复和真实 GUI 内存采样。**Phase 5B 的 Bing 免费主通道首轮三向直连通过，第二轮 2/3 通过。两轮日志脱敏均通过，MyMemory 独立探测仍受限流。** Win10、真实对局性能及下文列出的项目仍待签收。
 
+## 2026-12-11 · v0.1.3 Beta 第四轮修复后验证
+
+基于 `7f1c058` 的未提交工作树。`dotnet build OwTranslator.sln -c Release` 为 **0 警告、0 错误**。`dotnet test OwTranslator.sln -c Release` 为 **773 通过、0 失败、0 跳过**，较第三轮 756 项净增 17 项。
+
+- 生产两帧管线验证残损语音轮盘独立出现及紧邻同色玩家行时，昵称留在本地。正常圆括号续行和时间、比分正文可正常处理。
+- WPF 保存用例覆盖默认 DeepSeek 的根 URL、`/v1`、完整完成地址及大小写和尾斜杠变体，每种都验证旧密钥的保留、清除与取消。DPAPI 迁移测试覆盖恢复暂存配置、保留并发新主文件及隔离无效暂存文件。
+- 原生 OLE 测试在独立子进程的私有窗口站执行。接受前 Esc 保持剪贴板原样且零登记。接受后 Esc 或首次 Flush 重试耗尽时，登记仍恰好一次，生产两帧管线抑制自译回声且零 HTTP 派发。四种剪贴板格式、原生剪贴板占用及外部接管均已复测。
+- 占位符测试拒绝正确槽位与零宽字符或全角副本并存的响应，并保留周围原文。双语 README 已对齐校准后自动启动与四向悬浮布局。
+
+| 本地 ZIP | 大小 / 条目 | ZIP SHA-256 | `release-manifest.json` SHA-256 |
+|---|---|---|---|
+| `dist/OWTranslator-win-x64.zip` | 7,084,357 字节 / 11 | `47A302C1FEA34692F655CD75869F46D0411051DEF82AC6A4F30938047954C7DF` | `F248B55FF4122E7BB686BB439DF36E769606BBD86C4AB35C89A6B7AD2E424688` |
+| `dist/OWTranslator-win-x64-self-contained.zip` | 83,109,638 字节 / 479 | `828395F82CA512B06B1FCA4D203BA25A1634E376A041D36163D4CD1A2546C3C8` | `8474FCC8FF539018F37A5AEBCD3C0F7B1578DCD22D70530092BC544CE8F58948` |
+
+PowerShell 7 审计双目录、双 ZIP 与 Worker 自检，并分别以可信 `-ExpectedManifestPath` 独立复审两个 ZIP。Windows PowerShell 5.1 审计默认发布目录和 ZIP、Worker 自检，并独立复审默认 ZIP。两种 PowerShell 的发布负向夹具均拒绝 **15/15**，各命令退出 0。Git 索引与 7 个可达提交树通过审计。
+
+默认便携制品的真实 OneOCR Worker 冒烟退出 **0**。Snipping Tool 运行时 `11.2610.23.0`，启动 **940.4 ms**，10 帧端到端 P95 **83.514 ms**，纯 IPC P95 **1.137 ms**。Job 回收、单次故障恢复、连续故障转 WinOCR 及显式重检到 `Ready` 均通过。最新日志为 `dist/v0.1.3-worker-smoke.log`。
+
+三倍率标注回放退出 **1**，固定 14 帧、56 条标注的 BGRA SHA-256 仍为 `BBCB1239E1D26D950A899C591F27784B881AE5E8214D8C1DF5AAA2A29DFB0686`。两后端各倍率频道均为 56/56，漏行、拆行、并行、额外行和丢帧均为 0。完整逐边残差和原生四点记录在 `dist/v0.1.3-bbox-replay.log`。
+
+| 后端 | 1× P95 | 1.5× P95 | 2× P95 | 1.5× 左／上／右／下有符号边差 P50 |
+|---|---:|---:|---:|---|
+| OneOCR | 3.000 px | 3.333 px | 3.000 px | −2.000 / −2.333 / +1.333 / +0.333 px |
+| WinOCR（仅 `zh-Hans-CN`） | 101.000 px | 71.000 px | 48.500 px | 0.000 / 0.000 / −0.333 / 0.000 px |
+
+OneOCR 三倍率误差、夹具哈希、回映公式和 `≤1.5 px` 门槛与第三轮一致。继续保留 **Beta**。Win10 便携实机、OW2 真实对局 60 秒性能、完整四语言包真实游戏画面、混合 DPI 双屏实机、设备间实际剪贴板云同步仍待签收。
+
+## 2026-12-11 · v0.1.3 Beta 第三轮审查修复后验证
+
+基于 `7f1c058` 的未提交工作树，在 Windows 11 x64（26H2，26300.10248）、.NET SDK 10.0.405 上执行。Release 构建 0 警告、0 错误。测试 756 项全部通过，较第三轮审查基线 718 项净增 38 项，0 失败、0 跳过。
+
+- 生产多帧管线验证残损昵称行本地保留、同色前一行仅派发正文、正常圆括号续行合并与自译回声拦截。回环 HTTP 在客户端进入响应正文缓冲后验证取消。翻译夹具覆盖日语主语言、占位符改写和重复残片、Google 源片段覆盖、兼容 AI 截断和 Bing 5xx 冷却。
+- DPAPI 用例使用附加熵制造合法的不可解密封装，验证 API 端点失效时阻断 AI 派发和探测，乱填明文只能出现在加密恢复备份。测试覆盖旧备份被占用、删除失败去重和配置被并发换档。
+- 真实 WPF/STA 测试验证热键回滚、校准重入、回话 Esc 和外切，校验四个剪贴板格式的 4 字节 DWORD 值均为 0。显式屏障覆盖 OLE 接受后、Flush 前的 Esc 与随后持久化，以及外部所有权转移。应用关窗后为剪贴板 STA 提供最多 2 秒收尾时间。若外部占用持续到进程退出，延迟渲染数据仍可能无法持久化。
+- 真实 Job 的命名事件覆盖连续取消降级及重检与应用关闭交叠。指纹持久化受阻时，Worker 槽和关闭可先收敛。注入 OCR 引擎走生产三倍率评分，验证增加一个未匹配行足以让回放退出 1。
+
+| 本地 ZIP | 大小 / 条目 | SHA-256 |
+|---|---|---|
+| `dist/OWTranslator-win-x64.zip` | 7,082,335 字节 / 11 | `E54AA637DA3C1E9AA81DD11CD88D1DB8F4BBE496DCCD2519A94E3B0B3D5F1090` |
+| `dist/OWTranslator-win-x64-self-contained.zip` | 83,107,619 字节 / 479 | `7A7596534509A560932FDF804C9EC7A058A13DBB49FD8BA2C931964BDD2ABC06` |
+
+两个包的最终目录、ZIP、三个项目 DLL 的 PE 调试目录及 Worker 自检均通过。PowerShell 7 复核双包，Windows PowerShell 5.1 复核默认包，两边均使用独立可信清单测试 ZIP。审计验证工作树、Git 索引及 7 个可达提交树，并检查自包含包的托管和原生依赖闭包。两个 PowerShell 版本均拒绝全部 15 个负向夹具，包括可信清单被替换、清单与 ZIP 同时移除 `PresentationCore.dll` 或原生依赖、非 `config.json` 前缀的 DPAPI 备份、Git 替换视图与确定携带 CodeView 的程序集。
+
+真实 OneOCR Worker 冒烟退出 0。Snipping Tool 运行时版本 11.2610.23.0，冷启动 921.6 ms，10 帧端到端 P95 83.188 ms，纯 IPC P95 1.109 ms。宿主被终止时 Job 回收子进程。单次故障恢复后下一帧在 646.8 ms 返回 4 行。连续真实 Worker 故障后 Auto 进入 WinOCR，在 622.4 ms 返回 4 行。显式重检清除隔离缓存中选定指纹，恢复 Ready 并识别 4 行。日志保存在本地 `dist/v0.1.3-worker-smoke.log`。
+
+### 三倍率标注回放
+
+发布包回放退出 **1**。固定 14 帧 56 条标注的 BGRA SHA-256 为 `BBCB1239E1D26D950A899C591F27784B881AE5E8214D8C1DF5AAA2A29DFB0686`，与 v0.1.2 相同。主验收倍率保持 1.5×，1× 与 2× 用于诊断。OneOCR 门槛保持 ≤1.5 px。任意未匹配的额外行均会使门禁失败。本轮各倍率两后端均为 56/56 频道正确，漏行、拆行、并行、多余行与丢帧均为 0。
+
+| 后端与倍率 | 最大绝对边误差 P95 | 精确解析 | 带符号边差 P50（左 / 上 / 右 / 下，px） |
+|---|---:|---:|---|
+| OneOCR 1× | 3.000 px | 55/56 | −2.000 / −2.000 / +2.000 / +1.000 |
+| OneOCR 1.5× | 3.333 px | 56/56 | −2.000 / −2.333 / +1.333 / +0.333 |
+| OneOCR 2× | 3.000 px | 56/56 | −2.000 / −2.000 / +1.500 / +0.500 |
+| WinOCR 1× | 101.000 px | 0/56 | 0.000 / 0.000 / 0.000 / 0.000 |
+| WinOCR 1.5× | 71.000 px | 5/56 | 0.000 / 0.000 / −0.333 / 0.000 |
+| WinOCR 2× | 48.500 px | 10/56 | 0.000 / −0.500 / 0.000 / +0.500 |
+
+OneOCR 左和上边在三档均呈稳定外扩，右和下边的中位值也向外，但部分样本出现内缩。1.5× 的左边 P05 为 −3.333 px，上边 P05 为 −3.000 px。逐语种看，韩文左和上边、日文左边的 P05 为 −3.333 px。原生四点已经呈现差异。例如第 0 帧英文原生四点为 `(15,14) (302,14) (302,45) (15,45)`，回映是 `(10,9.333,201.333,30)`，逐边差为 `−1.000 / −1.667 / +1.333 / +1.000`。证据支持原生检测边界与合成字墨边界存在尺度相关的差异，尚不能确定原生框的定义。逐行四点、回映坐标与按语种统计保存在本地 `dist/v0.1.3-bbox-replay.log`。回映公式和质量门槛保持原值。
+
+本机 WinOCR 仅有 `zh-Hans-CN`。本轮保留 Beta，Win10 实机、OW2 真实对局 60 秒性能、完整四语言包真实游戏画面以及混合 DPI 双屏实机交互仍待签收。Windows 剪贴板排除标记已逐项读取验证，设备间实际云同步行为未在本机实测。本轮使用回环与模拟 HTTP 测试传输契约，既有两次在线免费链记录见下文。
+
 ## 2026-12-11 代码审查复核
 
 本轮在 Windows 11 家庭版中文版 x64（Build 26300）运行。Release 解决方案构建 0 警告、0 错误；699 项测试全部通过，无跳过。STA/WPF 回归实际检查了 88 DIP 侧栏的 HWND 边界、换行、滚动位置、词典保存及删除失败、恢复提示和隐私弹窗关闭。
@@ -96,7 +158,7 @@
 | 恢复前连续故障 | 向真实进程注入原生异常退出码 `0xC0000005`，重启后首帧成功前再次终止进程（退出码 1）。OneOCR 进入 OcrUnavailable，Auto 选中 Windows OCR。自第一次终止至兜底 Ready 551.3 ms，至返回 4 行 648.3 ms。新客户端也识别到了隔离缓存中的禁用指纹。 |
 | 强杀 Job 宿主 | 只终止父进程 PID 14816，OS 回收其 Worker PID 15096，测试等待子进程退出成功。 |
 
-## Phase 5B 免费链直连复测
+## 2026-12-10 · Phase 5B 免费链直连复测
 
 使用真实 Release 翻译器、直连、Google 关闭。每条样本新建策略与翻译器，排除术语直译与会话缓存。Bing 页面与 POST 共用 2.2 秒，整链上限 3.0 秒。表中为客户端整链延迟，单位 ms。
 
@@ -131,7 +193,10 @@
 dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 .\scripts\publish-portable.ps1 -Configuration Release -Runtime win-x64
+.\scripts\publish-portable.ps1 -Configuration Release -Runtime win-x64 -SelfContained
 .\scripts\audit-release.ps1 -ReleaseDir .\dist\OWTranslator-win-x64 -ZipPath .\dist\OWTranslator-win-x64.zip
+.\scripts\audit-release.ps1 -ZipPath .\dist\OWTranslator-win-x64-self-contained.zip -ExpectedManifestPath .\dist\OWTranslator-win-x64-self-contained\release-manifest.json
+.\scripts\test-release-audit.ps1 -ReleaseDir .\dist\OWTranslator-win-x64
 dotnet run --project tests/OwTranslator.Ocr.Smoke -c Release -- .\dist\OWTranslator-win-x64\OwTranslator.App.exe
 dotnet run --project tests/OwTranslator.Ocr.Smoke -c Release -- --labeled-replay .\dist\OWTranslator-win-x64\OwTranslator.App.exe
 dotnet run --project tests/OwTranslator.Ocr.Smoke -c Release -- --free-chain

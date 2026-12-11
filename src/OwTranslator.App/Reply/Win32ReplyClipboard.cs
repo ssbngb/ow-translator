@@ -1,49 +1,203 @@
+using System.IO;
 using System.Runtime.InteropServices;
-using System.Text;
+using System.Runtime.InteropServices.ComTypes;
+using System.Windows.Threading;
+using DataFormats = System.Windows.Forms.DataFormats;
+using DataObject = System.Windows.Forms.DataObject;
 
 namespace OwTranslator.App.Reply;
 
-public enum ClipboardWriteResult { Success, Busy, Failed }
+public enum ClipboardWriteResult { Success, Busy, Failed, Cancelled }
 
-/// <summary>Attempts one write. The controller schedules up to three short lock-contention retries.</summary>
 public interface IReplyClipboard
 {
     ClipboardWriteResult TrySetText(nint owner, string text);
+
+    Task<ClipboardWriteResult> TrySetTextAsync(nint owner, string text, Func<bool> canCommit, Action? onAccepted = null)
+    {
+        if (!canCommit()) return Task.FromResult(ClipboardWriteResult.Cancelled);
+        var result = TrySetText(owner, text);
+        if (result == ClipboardWriteResult.Success) onAccepted?.Invoke();
+        return Task.FromResult(result);
+    }
 }
 
-public sealed class Win32ReplyClipboard : IReplyClipboard
+public sealed class Win32ReplyClipboard : IReplyClipboard, IDisposable
 {
-    public ClipboardWriteResult TrySetText(nint owner, string text)
+    private const int ClipboardCannotOpen = unchecked((int)0x800401D0);
+    internal const string ExcludeFromMonitoring = "ExcludeClipboardContentFromMonitorProcessing";
+    internal const string IncludeInHistory = "CanIncludeInClipboardHistory";
+    internal const string UploadToCloud = "CanUploadToCloudClipboard";
+    internal const string AlternateCloudFormat = "CanUploadClipboardDataToCloud";
+    private readonly Lazy<Task<Dispatcher>> dispatcher;
+    private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Func<Task>? afterAccepted;
+    private readonly Func<int> flush = OleFlushClipboard;
+    private int disposed;
+    // Accessed only on the clipboard STA.
+    private int pending;
+    private DataObject? current;
+    private DispatcherTimer? recovery;
+
+    public Win32ReplyClipboard() => dispatcher = new(StartDispatcher);
+
+    internal Win32ReplyClipboard(Func<Task> afterAccepted, Func<int> flush) : this()
     {
-        if (owner == 0 || text.Contains('\0')) return ClipboardWriteResult.Failed;
-        byte[] bytes = Encoding.Unicode.GetBytes(text + '\0');
-        nint memory = GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, (nuint)bytes.Length);
-        if (memory == 0) return ClipboardWriteResult.Failed;
-        try
-        {
-            nint pointer = GlobalLock(memory);
-            if (pointer == 0) return ClipboardWriteResult.Failed;
-            try { Marshal.Copy(bytes, 0, pointer, bytes.Length); }
-            finally { GlobalUnlock(memory); }
-            if (!OpenClipboard(owner)) return ClipboardWriteResult.Busy;
-            try
-            {
-                if (!EmptyClipboard() || SetClipboardData(13 /* CF_UNICODETEXT */, memory) == 0)
-                    return ClipboardWriteResult.Failed;
-                memory = 0; // On success the system owns the allocation.
-                return ClipboardWriteResult.Success;
-            }
-            finally { CloseClipboard(); }
-        }
-        finally { if (memory != 0) GlobalFree(memory); }
+        this.afterAccepted = afterAccepted;
+        this.flush = flush;
     }
 
-    [DllImport("user32.dll")] private static extern bool OpenClipboard(nint owner);
-    [DllImport("user32.dll")] private static extern bool EmptyClipboard();
-    [DllImport("user32.dll")] private static extern nint SetClipboardData(uint format, nint memory);
-    [DllImport("user32.dll")] private static extern bool CloseClipboard();
-    [DllImport("kernel32.dll")] private static extern nint GlobalAlloc(uint flags, nuint bytes);
-    [DllImport("kernel32.dll")] private static extern nint GlobalLock(nint memory);
-    [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(nint memory);
-    [DllImport("kernel32.dll")] private static extern nint GlobalFree(nint memory);
+    public ClipboardWriteResult TrySetText(nint owner, string text) =>
+        TrySetTextAsync(owner, text, () => true).GetAwaiter().GetResult();
+
+    internal Task ShutdownCompletion => dispatcher.IsValueCreated ? stopped.Task : Task.CompletedTask;
+
+    public async Task<ClipboardWriteResult> TrySetTextAsync(nint owner, string text, Func<bool> canCommit, Action? onAccepted = null)
+    {
+        if (Volatile.Read(ref disposed) != 0) return ClipboardWriteResult.Cancelled;
+        var sta = await dispatcher.Value.ConfigureAwait(false);
+        return await sta.InvokeAsync(() => SetTextAsync(owner, text, canCommit, onAccepted)).Task.Unwrap().ConfigureAwait(false);
+    }
+
+    private Task<Dispatcher> StartDispatcher()
+    {
+        var completion = new TaskCompletionSource<Dispatcher>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            int result = OleInitialize(0);
+            if (result < 0)
+            {
+                completion.SetException(Marshal.GetExceptionForHR(result)!);
+                stopped.TrySetResult();
+                return;
+            }
+            try
+            {
+                completion.SetResult(Dispatcher.CurrentDispatcher);
+                Dispatcher.Run();
+            }
+            finally
+            {
+                OleUninitialize();
+                stopped.TrySetResult();
+            }
+        }) { IsBackground = true, Name = "OW Translator clipboard" };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return completion.Task;
+    }
+
+    private async Task<ClipboardWriteResult> SetTextAsync(nint owner, string text, Func<bool> canCommit, Action? onAccepted)
+    {
+        if (Volatile.Read(ref disposed) != 0)
+        {
+            MaybeShutdown();
+            return ClipboardWriteResult.Cancelled;
+        }
+        if (owner == 0 || text.Contains('\0')) return ClipboardWriteResult.Failed;
+        var data = new DataObject();
+        foreach (string format in new[] { ExcludeFromMonitoring, IncludeInHistory, UploadToCloud, AlternateCloudFormat })
+        {
+            if (RegisterClipboardFormat(format) == 0) return ClipboardWriteResult.Failed;
+            data.SetData(format, false, new MemoryStream(new byte[sizeof(uint)], writable: false));
+        }
+        data.SetData(DataFormats.UnicodeText, false, text);
+        if (!canCommit() || Volatile.Read(ref disposed) != 0) return ClipboardWriteResult.Cancelled;
+        int result = OleSetClipboard((IDataObject)data);
+        if (result != 0)
+            return result == ClipboardCannotOpen ? ClipboardWriteResult.Busy : ClipboardWriteResult.Failed;
+
+        // OLE accepted the object. Esc can close the session, but persistence now
+        // belongs to the message-pumping STA that owns the delayed-render object.
+        current = data;
+        recovery?.Stop();
+        pending++;
+        try
+        {
+            onAccepted?.Invoke();
+            if (afterAccepted != null) await afterAccepted();
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                if (TryPersist(data) is { } finished) return finished;
+                if (attempt < 3) await Task.Delay(20);
+            }
+            return ClipboardWriteResult.Failed;
+        }
+        finally
+        {
+            pending--;
+            if (ReferenceEquals(current, data)) ScheduleRecovery();
+            MaybeShutdown();
+        }
+    }
+
+    private ClipboardWriteResult? TryPersist(DataObject data)
+    {
+        if (!ReferenceEquals(current, data)) return ClipboardWriteResult.Failed;
+        uint sequence = GetClipboardSequenceNumber();
+        int ownership = OleIsCurrentClipboard((IDataObject)data);
+        if (ownership == 1)
+        {
+            current = null;
+            return ClipboardWriteResult.Failed;
+        }
+        if (ownership != 0 || sequence != GetClipboardSequenceNumber() || flush() != 0) return null;
+        current = null;
+        return ClipboardWriteResult.Success;
+    }
+
+    private void ScheduleRecovery()
+    {
+        if (recovery == null)
+        {
+            recovery = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            recovery.Tick += (_, _) =>
+            {
+                if (current is { } data && TryPersist(data) == null) return;
+                recovery.Stop();
+                MaybeShutdown();
+            };
+        }
+        recovery.Start();
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) == 0 && dispatcher.IsValueCreated) _ = RequestShutdownAsync();
+    }
+
+    private async Task RequestShutdownAsync()
+    {
+        try
+        {
+            var sta = await dispatcher.Value.ConfigureAwait(false);
+            await sta.InvokeAsync(MaybeShutdown).Task.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceInformation("Clipboard STA shutdown settled ({0}).", ex.GetType().Name);
+        }
+    }
+
+    private void MaybeShutdown()
+    {
+        if (Volatile.Read(ref disposed) != 0 && pending == 0 && current == null)
+            Dispatcher.CurrentDispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint RegisterClipboardFormat(string format);
+
+    [DllImport("ole32.dll")]
+    private static extern int OleFlushClipboard();
+    [DllImport("ole32.dll")]
+    private static extern int OleInitialize(nint reserved);
+    [DllImport("ole32.dll")]
+    private static extern void OleUninitialize();
+    [DllImport("ole32.dll")]
+    private static extern int OleSetClipboard([MarshalAs(UnmanagedType.Interface)] IDataObject data);
+    [DllImport("ole32.dll")]
+    private static extern int OleIsCurrentClipboard([MarshalAs(UnmanagedType.Interface)] IDataObject data);
+    [DllImport("user32.dll")]
+    private static extern uint GetClipboardSequenceNumber();
 }

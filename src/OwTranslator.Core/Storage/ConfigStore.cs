@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -9,60 +10,228 @@ namespace OwTranslator.Core.Storage;
 
 public sealed class ConfigStore(string? path = null)
 {
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+    private static ReadOnlySpan<byte> DpapiHeader =>
+        [1, 0, 0, 0, 0xd0, 0x8c, 0x9d, 0xdf, 0x01, 0x15, 0xd1, 0x11, 0x8c, 0x7a, 0, 0xc0, 0x4f, 0xc2, 0x97, 0xeb];
     private readonly string filePath = Path.GetFullPath(path ?? Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OWTranslator", "config.json"));
 
-    public string? RecoveryNotice { get; private set; }
+    private string? fileRecoveryNotice;
+    private string? credentialRecoveryNotice;
+    public string? RecoveryNotice => JoinNotices(fileRecoveryNotice, credentialRecoveryNotice);
 
-    public AppConfig Load()
+    public AppConfig Load() => WithPathLock(LoadLocked);
+
+    private AppConfig LoadLocked()
     {
-        RecoveryNotice = null;
-        JsonObject root;
-        AppConfig config;
-        try
-        {
-            using (var file = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
-                root = JsonNode.Parse(file) as JsonObject ?? throw new JsonException("Expected a configuration object.");
-
-            // Versions before proxy validation could also retain a hidden address in direct/system mode.
-            // Remove legacy userinfo before validating other settings or making a recovery copy.
-            if (root["Proxy"] is JsonObject proxy && proxy["Address"] is JsonValue address &&
-                address.TryGetValue<string>(out var raw) && raw.Contains('@'))
-            {
-                // A malformed hidden address such as "user:password@host" has no URI
-                // authority. Discard it instead of copying ambiguous credentials to disk.
-                proxy["Address"] = Uri.TryCreate(raw, UriKind.Absolute, out var uri) && uri.Host.Length > 0 &&
-                    uri.Scheme is "http" or "socks5" && uri.AbsolutePath == "/" && !raw.Contains('\\') &&
-                    uri.Query.Length == 0 && uri.Fragment.Length == 0
-                    ? new UriBuilder(uri) { UserName = "", Password = "" }.Uri.AbsoluteUri : null;
-                AtomicJsonFile.Write(filePath, root);
-                RecoveryNotice = "已从旧代理地址中移除用户名和密码。";
-            }
-
-            config = root.Deserialize<AppConfig>() ?? throw new JsonException("Invalid configuration.");
-            Validate(config);
-        }
+        fileRecoveryNotice = null;
+        credentialRecoveryNotice = null;
+        ProtectLegacyBackups();
+        RecoverMigration();
+        byte[] original;
+        try { original = File.ReadAllBytes(filePath); }
         catch (FileNotFoundException) { return new(); }
         catch (DirectoryNotFoundException) { return new(); }
-        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException or FormatException)
-        {
-            string backup = AtomicJsonFile.Quarantine(filePath);
-            RecoveryNotice = $"配置文件损坏，已备份为 {backup}，并恢复默认设置。";
-            return new();
-        }
 
         try
         {
-            if (root["ProtectedApiKey"]?.GetValue<string>() is not { Length: > 0 } encrypted) return config;
-            byte[] clear = ProtectedData.Unprotect(Convert.FromBase64String(encrypted), null, DataProtectionScope.CurrentUser);
-            try { return config with { ApiKey = Encoding.UTF8.GetString(clear) }; }
-            finally { CryptographicOperations.ZeroMemory(clear); }
-        }
-        catch (Exception ex) when (ex is CryptographicException or FormatException or InvalidOperationException)
-        {
-            RecoveryNotice = $"{RecoveryNotice} 无法解密 API Key，请在翻译设置中重新输入。其他配置已保留。".TrimStart();
+            JsonObject root = ReadObject(original);
+            bool migrated = SanitizeProxy(root);
+            var config = ReadConfig(root);
+            var knownFields = JsonSerializer.SerializeToNode(config)!.AsObject();
+            if ((migrated || HasUnknownFields(root, knownFields, allowProtected: true)) &&
+                !AtomicJsonFile.Migrate(filePath, original, SerializeProtected(config, knownFields)))
+                return LoadLocked();
+            UpdateCredentialRecoveryNotice(config);
             return config;
         }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException or FormatException)
+        {
+            string backup = AtomicJsonFile.Quarantine(filePath, original);
+            AddFileRecoveryNotice($"配置文件损坏，已为当前 Windows 用户加密备份为 {backup}，并恢复默认设置。");
+            return new();
+        }
+        finally { CryptographicOperations.ZeroMemory(original); }
+    }
+
+    private void RecoverMigration()
+    {
+        string path = AtomicJsonFile.MigrationPath(filePath);
+        if (!File.Exists(path)) return;
+        if (File.Exists(filePath))
+        {
+            try { File.Delete(path); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                AddFileRecoveryNotice("已保留当前配置，旧迁移文件暂无法删除。");
+            }
+            return;
+        }
+
+        byte[] staged = File.ReadAllBytes(path);
+        try
+        {
+            var root = ReadObject(staged);
+            var config = ReadConfig(root);
+            if (HasUnknownFields(root, JsonSerializer.SerializeToNode(config)!.AsObject(), allowProtected: true))
+                throw new JsonException("Unexpected fields in the staged configuration.");
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException or FormatException)
+        {
+            AtomicJsonFile.Quarantine(path, staged, filePath);
+            AddFileRecoveryNotice("未完成的配置迁移文件无效，已为当前 Windows 用户加密备份。");
+            return;
+        }
+        finally { CryptographicOperations.ZeroMemory(staged); }
+
+        if (AtomicJsonFile.PublishMigration(filePath)) AddFileRecoveryNotice("已恢复上次中断的配置迁移。");
+    }
+
+    private static JsonObject ReadObject(byte[] data) => JsonNode.Parse(data) as JsonObject ??
+        throw new JsonException("Expected a configuration object.");
+
+    private static AppConfig ReadConfig(JsonObject root)
+    {
+        var config = root.Deserialize<AppConfig>() ?? throw new JsonException("Invalid configuration.");
+        var encryptedKey = ReadProtected(root, "ProtectedApiKey");
+        var encryptedBase = ReadProtected(root, "ProtectedApiBaseUrl");
+        config = config with
+        {
+            ApiKey = encryptedKey.Value ?? "",
+            UnreadableApiKey = encryptedKey.Unreadable,
+            ApiBaseUrl = encryptedBase.Value ?? (encryptedBase.Unreadable == null
+                ? root["ApiBaseUrl"]?.GetValue<string>() ?? AppConfig.DefaultApiBaseUrl
+                : AppConfig.DefaultApiBaseUrl),
+            UnreadableApiBaseUrl = encryptedBase.Unreadable
+        };
+        Validate(config);
+        return config;
+    }
+
+    private void ProtectLegacyBackups()
+    {
+        string directory = Path.GetDirectoryName(filePath)!;
+        if (!Directory.Exists(directory)) return;
+        int protectedCount = 0;
+        int pendingCount = 0;
+        try
+        {
+            foreach (string path in Directory.EnumerateFiles(directory, Path.GetFileName(filePath) + ".corrupt-*"))
+            {
+                try
+                {
+                    byte[] original = File.ReadAllBytes(path);
+                    try { AtomicJsonFile.Quarantine(path, original, filePath); }
+                    finally { CryptographicOperations.ZeroMemory(original); }
+                    protectedCount++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+                {
+                    pendingCount++;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AddFileRecoveryNotice("无法检查全部旧版配置备份。");
+        }
+        if (protectedCount > 0) AddFileRecoveryNotice($"{protectedCount} 份旧版配置备份已为当前 Windows 用户加密。");
+        if (pendingCount > 0) AddFileRecoveryNotice($"{pendingCount} 份旧版配置备份暂无法安全迁移，下次启动会重试。");
+    }
+
+    private static string? JoinNotices(string? first, string? second) =>
+        first is null ? second : second is null ? first : first + Environment.NewLine + second;
+
+    private void AddFileRecoveryNotice(string notice) => fileRecoveryNotice = JoinNotices(fileRecoveryNotice, notice);
+
+    private void UpdateCredentialRecoveryNotice(AppConfig config) => credentialRecoveryNotice = JoinNotices(
+        config.HasUnreadableApiKey ? "无法解密 API Key，原加密数据已保留。" : null,
+        config.HasUnreadableApiBaseUrl
+            ? "无法解密 API 端点，原加密数据已保留。请在「翻译与网络」中填写并保存端点后恢复 AI 通道。"
+            : null);
+
+    private static bool HasUnknownFields(JsonObject actual, JsonObject known, bool allowProtected = false)
+    {
+        foreach (var (name, value) in actual)
+        {
+            if (allowProtected && name is "ProtectedApiKey" or "ProtectedApiBaseUrl") continue;
+            if (!known.TryGetPropertyValue(name, out var model)) return true;
+            if (value is JsonObject child && model is JsonObject modelChild && HasUnknownFields(child, modelChild))
+                return true;
+        }
+        return false;
+    }
+
+    private bool SanitizeProxy(JsonObject root)
+    {
+        if (root["Proxy"] is not JsonObject proxy || proxy["Address"] is not JsonValue address ||
+            !address.TryGetValue<string>(out var raw) || !raw.Contains('@')) return false;
+        proxy["Address"] = Uri.TryCreate(raw, UriKind.Absolute, out var uri) && uri.Host.Length > 0 &&
+            uri.Scheme is "http" or "socks5" && uri.AbsolutePath == "/" && !raw.Contains('\\') &&
+            uri.Query.Length == 0 && uri.Fragment.Length == 0
+            ? new UriBuilder(uri) { UserName = "", Password = "" }.Uri.AbsoluteUri : null;
+        AddFileRecoveryNotice("已从旧代理地址中移除用户名和密码。");
+        return true;
+    }
+
+    private static (string? Value, string? Unreadable) ReadProtected(JsonObject root, string field)
+    {
+        if (!root.TryGetPropertyValue(field, out var raw)) return default;
+        if (raw is not JsonValue value || !value.TryGetValue<string>(out var encrypted) || string.IsNullOrEmpty(encrypted))
+            throw new JsonException("Invalid protected credential.");
+        byte[] blob = Convert.FromBase64String(encrypted);
+        try
+        {
+            if (!encrypted.Equals(Convert.ToBase64String(blob), StringComparison.Ordinal) || !HasDpapiEnvelope(blob))
+                throw new JsonException("Invalid protected credential.");
+            byte[] clear;
+            try { clear = ProtectedData.Unprotect(blob, null, DataProtectionScope.CurrentUser); }
+            catch (CryptographicException) { return (null, encrypted); }
+            try { return (StrictUtf8.GetString(clear), null); }
+            finally { CryptographicOperations.ZeroMemory(clear); }
+        }
+        finally { CryptographicOperations.ZeroMemory(blob); }
+    }
+
+    private static bool HasDpapiEnvelope(ReadOnlySpan<byte> blob)
+    {
+        // Current-user CryptProtectData v1, as emitted by ProtectedData. Validate the
+        // complete field layout, including the empty description, before retaining a
+        // blob that Windows cannot authenticate in this account.
+        if (blob.Length < 84 || !blob.StartsWith(DpapiHeader) ||
+            BinaryPrimitives.ReadUInt32LittleEndian(blob[20..]) != 1 ||
+            new Guid(blob.Slice(24, 16)) == Guid.Empty) return false;
+        blob = blob[44..]; // version, provider GUID, master-key version and GUID, flags
+        return TryTakeField(ref blob, out var description) &&
+            (description.IsEmpty || description.SequenceEqual<byte>([0, 0])) &&
+            TrySkipAlgorithm(ref blob) &&
+            TryTakeField(ref blob, out var salt) && !salt.IsEmpty &&
+            TryTakeField(ref blob, out _) && // legacy HMAC key
+            TrySkipAlgorithm(ref blob) &&
+            TryTakeField(ref blob, out _) && // HMAC key
+            TryTakeField(ref blob, out var encrypted) && !encrypted.IsEmpty &&
+            TryTakeField(ref blob, out var signature) && !signature.IsEmpty &&
+            blob.IsEmpty;
+    }
+
+    private static bool TrySkipAlgorithm(ref ReadOnlySpan<byte> remaining)
+    {
+        if (remaining.Length < 8 || BinaryPrimitives.ReadUInt32LittleEndian(remaining) == 0 ||
+            BinaryPrimitives.ReadUInt32LittleEndian(remaining[4..]) == 0) return false;
+        remaining = remaining[8..];
+        return true;
+    }
+
+    private static bool TryTakeField(ref ReadOnlySpan<byte> remaining, out ReadOnlySpan<byte> field)
+    {
+        field = default;
+        if (remaining.Length < 4) return false;
+        uint length = BinaryPrimitives.ReadUInt32LittleEndian(remaining);
+        remaining = remaining[4..];
+        if (length > remaining.Length) return false;
+        field = remaining[..(int)length];
+        remaining = remaining[(int)length..];
+        return true;
     }
 
     private static void Validate(AppConfig config)
@@ -80,21 +249,45 @@ public sealed class ConfigStore(string? path = null)
             throw new ArgumentException("Invalid configuration values.");
     }
 
-    public void Save(AppConfig config)
+    public void Save(AppConfig config) => WithPathLock(() => { SaveLocked(config); return true; });
+
+    private void SaveLocked(AppConfig config)
     {
         Validate(config);
-        var root = JsonSerializer.SerializeToNode(config)!.AsObject();
-        if (!string.IsNullOrEmpty(config.ApiKey))
+        AtomicJsonFile.Write(filePath, SerializeProtected(config, JsonSerializer.SerializeToNode(config)!.AsObject()));
+        UpdateCredentialRecoveryNotice(config);
+    }
+
+    private static JsonObject SerializeProtected(AppConfig config, JsonObject root)
+    {
+        WriteProtected(root, "ProtectedApiKey", config.ApiKey, config.UnreadableApiKey);
+        WriteProtected(root, "ProtectedApiBaseUrl",
+            config.ApiBaseUrl == AppConfig.DefaultApiBaseUrl ? "" : config.ApiBaseUrl, config.UnreadableApiBaseUrl);
+        return root;
+    }
+
+    private static void WriteProtected(JsonObject root, string field, string value, string? unreadable)
+    {
+        if (value.Length == 0)
         {
-            byte[] clear = Encoding.UTF8.GetBytes(config.ApiKey);
-            try
-            {
-                root["ProtectedApiKey"] = Convert.ToBase64String(
-                    ProtectedData.Protect(clear, null, DataProtectionScope.CurrentUser));
-            }
-            finally { CryptographicOperations.ZeroMemory(clear); }
+            if (unreadable != null) root[field] = unreadable;
+            return;
         }
-        AtomicJsonFile.Write(filePath, root);
+        byte[] clear = Encoding.UTF8.GetBytes(value);
+        try { root[field] = Convert.ToBase64String(ProtectedData.Protect(clear, null, DataProtectionScope.CurrentUser)); }
+        finally { CryptographicOperations.ZeroMemory(clear); }
+    }
+
+    private T WithPathLock<T>(Func<T> action)
+    {
+        string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(filePath.ToUpperInvariant())));
+        using var mutex = new Mutex(false, @"Local\OWTranslator.Config." + key);
+        try
+        {
+            if (!mutex.WaitOne(TimeSpan.FromSeconds(5))) throw new IOException("The configuration is busy.");
+        }
+        catch (AbandonedMutexException) { }
+        try { return action(); }
+        finally { mutex.ReleaseMutex(); }
     }
 }
-

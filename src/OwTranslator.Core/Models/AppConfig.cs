@@ -9,7 +9,7 @@ public enum AppTheme { Dark, Light }
 
 public sealed record ProxyConfig(ProxyMode Mode = ProxyMode.Direct, Uri? Address = null);
 public sealed record GlossaryEntry(string Source, string Translation,
-    DetectedLanguage SourceLang, DetectedLanguage TargetLang);
+    DetectedLanguage SourceLang, DetectedLanguage TargetLang, bool ProtectInline = false);
 
 public sealed record FilterSettings
 {
@@ -35,6 +35,7 @@ public sealed record FilterSettings
 
 public sealed record AppConfig
 {
+    public const string DefaultApiBaseUrl = "https://api.deepseek.com";
     public FilterSettings Filters { get; init; } = new();
     public TranslationMode TranslationMode { get; init; } = TranslationMode.Free;
     public OcrEngineMode OcrEngineMode { get; init; } = OcrEngineMode.Auto;
@@ -42,10 +43,21 @@ public sealed record AppConfig
     public ProxyConfig Proxy { get; init; } = new();
     public bool AllowAiFallback { get; init; } = true;
     public bool EnableGoogleFallback { get; init; }
-    public string ApiBaseUrl { get; init; } = "https://api.deepseek.com";
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string ApiBaseUrl { get; init; } = DefaultApiBaseUrl;
     public string Model { get; init; } = "deepseek-flash";
     [System.Text.Json.Serialization.JsonIgnore]
     public string ApiKey { get; init; } = "";
+    internal string? UnreadableApiKey { get; init; }
+    internal string? UnreadableApiBaseUrl { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasUnreadableApiKey => UnreadableApiKey != null;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasUnreadableApiBaseUrl => UnreadableApiBaseUrl != null;
+
+    public AppConfig WithApiKey(string key) => this with { ApiKey = key, UnreadableApiKey = null };
+    public AppConfig WithApiBaseUrl(string url) => this with { ApiBaseUrl = url, UnreadableApiBaseUrl = null };
     public bool DisableDeepSeekThinking { get; init; } = true;
     public int MaxVisibleLines { get; init; } = 5;
     public double OverlayGapDip { get; init; } = 8;

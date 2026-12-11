@@ -28,6 +28,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer overlayAutoSaveTimer;
     private readonly ObservableCollection<GlossaryEntry> filteredGlossary = [];
     private GlobalHotkeyManager? hotkeys;
+    private CalibrationOverlayWindow? calibration;
     private HwndSource? hwndSource;
     private volatile bool isExiting;
     private bool loadingControls;
@@ -85,11 +86,6 @@ public partial class MainWindow : Window
         LoadConfigIntoControls(host.Config);
         RefreshGlossary();
         RefreshWindowsOcrLanguages();
-        if (host.StartupRecoveryNotice is { } recovery)
-        {
-            RecoveryNoticeText.Text = recovery;
-            RecoveryNoticeBanner.Visibility = Visibility.Visible;
-        }
         ApplyStatus(host.Status);
     }
 
@@ -165,6 +161,7 @@ public partial class MainWindow : Window
         {
             host.NotifyDisplayChanged();
             overlayWindow.UpdateCaptureRect(host.CurrentCaptureRect, displayChanged: true);
+            replyBarWindow.RefreshLayout();
         }
         return 0;
     }
@@ -198,6 +195,7 @@ public partial class MainWindow : Window
         hotkeys?.Dispose();
         tray.Dispose();
         overlayWindow.Close();
+        calibration?.Close();
         replyBarWindow.Close();
     }
 
@@ -299,17 +297,17 @@ public partial class MainWindow : Window
             ModeLocalRadio.IsChecked = cfg.TranslationMode == TranslationMode.LocalOnly;
             UpdateTranslationSectionsVisibility(cfg.TranslationMode, animate: false);
 
-            AiBaseUrlBox.Text = cfg.ApiBaseUrl;
+            AiBaseUrlBox.Text = cfg.HasUnreadableApiBaseUrl ? "" : cfg.ApiBaseUrl;
             AiModelBox.Text = cfg.Model;
             AiApiKeyBox.Password = "";
             clearApiKeyRequested = false;
-            ApiKeyLabel.Text = string.IsNullOrWhiteSpace(cfg.ApiKey)
+            ApiKeyLabel.Text = cfg.HasUnreadableApiKey ? "API Key（无法解密 · 可替换或清除）"
+                : string.IsNullOrWhiteSpace(cfg.ApiKey)
                 ? "API Key（DPAPI 加密保存 · 未设置）"
                 : "API Key（已加密保存 ✓ · 留空保持不变）";
             DisableThinkingCheck.IsChecked = cfg.DisableDeepSeekThinking;
             AllowAiFallbackCheck.IsChecked = cfg.AllowAiFallback;
             EnableGoogleCheck.IsChecked = cfg.EnableGoogleFallback;
-            TestConnectivityBtn.IsEnabled = cfg.TranslationMode != TranslationMode.LocalOnly;
 
             SelectTag(ProxyModeCombo, cfg.Proxy.Mode.ToString());
             ProxyAddressBox.Text = cfg.Proxy.Address?.ToString() ?? "";
@@ -344,6 +342,9 @@ public partial class MainWindow : Window
             foreach (string lang in cfg.OcrLanguagePriority) PriorityLangsList.Items.Add(lang);
 
             UpdateDemoWarningBanner(cfg);
+            string? recovery = host.StartupRecoveryNotice;
+            RecoveryNoticeText.Text = recovery ?? "";
+            RecoveryNoticeBanner.Visibility = recovery != null ? Visibility.Visible : Visibility.Collapsed;
             UpdateCaptureTile(cfg, host.CurrentCaptureRect);
             overlayWindow.UpdateConfig(cfg);
         }
@@ -359,7 +360,7 @@ public partial class MainWindow : Window
         bool showNet = mode != TranslationMode.LocalOnly;
         AiConfigSection.Visibility = showAi ? Visibility.Visible : Visibility.Collapsed;
         NetworkConfigSection.Visibility = showNet ? Visibility.Visible : Visibility.Collapsed;
-        TestConnectivityBtn.IsEnabled = showNet;
+        TestConnectivityBtn.IsEnabled = CanTestConnectivity(mode);
 
         if (animate)
         {
@@ -374,14 +375,17 @@ public partial class MainWindow : Window
         var cfg = host.Config;
         bool running = status.MonitoringState != MonitoringState.Stopped;
         bool paused = status.MonitoringState == MonitoringState.Paused;
+        bool needsCalibration = paused && status.PauseReason.HasValue;
 
         DockStartStopBtn.Content = running ? "停止监控" : "启动监控";
         DockPauseBtn.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
-        DockPauseBtn.Content = paused ? "继续 F8" : "暂停 F8";
+        DockPauseBtn.Content = needsCalibration ? "需重新框选 F7" : paused ? "继续 F8" : "暂停 F8";
+        DockPauseBtn.IsEnabled = status.MonitoringState != MonitoringState.Calibrating;
 
         var (dockTitle, heroHeadline, color) = status.MonitoringState switch
         {
             MonitoringState.Monitoring => ("实时监控中", "正在实时翻译", Color.FromRgb(48, 209, 88)),
+            MonitoringState.Paused when needsCalibration => ("待重新框选", "请重新框选聊天区域", Color.FromRgb(255, 214, 10)),
             MonitoringState.Paused => ("已暂停监控", "监控已暂停", Color.FromRgb(255, 214, 10)),
             MonitoringState.Calibrating => ("框选区域中", "正在框选聊天区域", Color.FromRgb(100, 210, 255)),
             MonitoringState.WaitingForGame => ("等待游戏窗口", "等待 Overwatch.exe 启动", Color.FromRgb(155, 176, 201)),
@@ -445,7 +449,8 @@ public partial class MainWindow : Window
         UpdateDemoWarningBanner(cfg);
         UpdateCaptureTile(cfg, status.CaptureRect);
         overlayWindow.UpdateCaptureRect(status.CaptureRect ?? FallbackRectFromConfig(cfg));
-        tray.UpdateLabels(paused, overlayWindow.IsUserVisible, dockTitle);
+        replyBarWindow.QueueLayout();
+        tray.UpdateLabels(paused && !needsCalibration, overlayWindow.IsUserVisible, dockTitle);
     }
 
     private static string DescribeStatusDetail(RuntimeStatusSnapshot status, AppConfig cfg)
@@ -461,7 +466,7 @@ public partial class MainWindow : Window
                 CaptureStatus.ReplyBarIntersects => "回话条弹出期间已自动暂停抓屏。",
                 CaptureStatus.ExternalForeground => "当前前台非游戏窗口，已低开销挂起（CPU < 0.5%）。",
                 CaptureStatus.Occluded => "检测到其他窗口遮挡聊天区，本轮已自动跳过。",
-                CaptureStatus.DesktopUnavailable => "桌面抓屏暂时不可用，请恢复后重启监控。",
+                CaptureStatus.DesktopUnavailable => "桌面抓屏暂时不可用，恢复后会自动重试。",
                 _ => $"暂缓原因：{reason}"
             };
         }
@@ -545,11 +550,21 @@ public partial class MainWindow : Window
         }
     }
 
-    private void PauseResumeButton_Click(object sender, RoutedEventArgs e) => TogglePauseAction();
+    private void PauseResumeButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (host.Status is { MonitoringState: MonitoringState.Paused, PauseReason: not null }) LaunchCalibration();
+        else TogglePauseAction();
+    }
 
     private void TogglePauseAction()
     {
-        if (host.Status.MonitoringState == MonitoringState.Stopped) { host.StartMonitoring(); return; }
+        var status = host.Status;
+        if (status.MonitoringState == MonitoringState.Stopped) { host.StartMonitoring(); return; }
+        if (status is { MonitoringState: MonitoringState.Paused, PauseReason: not null })
+        {
+            ShowFeedback("请按 F7 重新框选聊天区域");
+            return;
+        }
         host.TogglePause();
     }
 
@@ -560,7 +575,7 @@ public partial class MainWindow : Window
         bool next = !overlayWindow.IsUserVisible;
         overlayWindow.SetUserVisible(next);
         DockOverlayToggleBtn.Content = next ? "悬浮窗：开" : "悬浮窗：关";
-        tray.UpdateLabels(host.Status.MonitoringState == MonitoringState.Paused, next, DockStatusTitle.Text);
+        tray.UpdateLabels(host.Status is { MonitoringState: MonitoringState.Paused, PauseReason: null }, next, DockStatusTitle.Text);
     }
 
     private void QuickReplyButton_Click(object sender, RoutedEventArgs e) => OpenReplyAction();
@@ -569,16 +584,32 @@ public partial class MainWindow : Window
 
     private void CalibrateButton_Click(object sender, RoutedEventArgs e) => LaunchCalibration();
 
-    private void LaunchCalibration()
+    internal void LaunchCalibration()
     {
-        var cal = new CalibrationOverlayWindow(host);
-        if (cal.ShowDialog() == true && cal.SelectedPhysicalRect is { } rect)
+        if (calibration != null)
         {
-            overlayWindow.UpdateCaptureRect(rect);
-            UpdateCaptureTile(host.Config, rect);
-            ShowFeedback($"已更新聊天选区：{rect.Width} × {rect.Height} px");
-            if (host.Status.MonitoringState == MonitoringState.Stopped)
-                host.StartMonitoring();
+            calibration.Activate();
+            return;
+        }
+        var cal = new CalibrationOverlayWindow(host);
+        calibration = cal;
+        host.SetCalibrating(true);
+        try
+        {
+            if (cal.ShowDialog() == true && cal.SelectedPhysicalRect is { } rect)
+            {
+                overlayWindow.UpdateCaptureRect(rect);
+                UpdateCaptureTile(host.Config, rect);
+                replyBarWindow.RefreshLayout();
+                ShowFeedback($"已更新聊天选区：{rect.Width} × {rect.Height} px");
+                if (host.Status.MonitoringState == MonitoringState.Stopped)
+                    host.StartMonitoring();
+            }
+        }
+        finally
+        {
+            calibration = null;
+            host.SetCalibrating(false);
         }
     }
 
@@ -690,7 +721,7 @@ public partial class MainWindow : Window
             if (isExiting) return;
             SandboxAccentBar.Background = new SolidColorBrush(isLight ? Color.FromRgb(215, 0, 21) : Color.FromRgb(255, 69, 58));
             SandboxResultText.Foreground = new SolidColorBrush(isLight ? Color.FromRgb(196, 30, 30) : Color.FromRgb(255, 180, 174));
-            SandboxResultText.Text = $"试译失败：{ex.Message}";
+            SandboxResultText.Text = $"试译失败（{ex.GetType().Name}）。";
         }
         finally
         {
@@ -711,7 +742,7 @@ public partial class MainWindow : Window
 
     private void PresetDeepSeek_Click(object sender, RoutedEventArgs e)
     {
-        AiBaseUrlBox.Text = "https://api.deepseek.com";
+        AiBaseUrlBox.Text = AppConfig.DefaultApiBaseUrl;
         AiModelBox.Text = "deepseek-flash";
         DisableThinkingCheck.IsChecked = true;
         ModeAiRadio.IsChecked = true;
@@ -749,18 +780,20 @@ public partial class MainWindow : Window
         ProxyAddressBox.IsEnabled = GetSelectedTag(ProxyModeCombo) is "Http" or "Socks5";
     }
 
-    private void SaveTranslationSettings_Click(object sender, RoutedEventArgs e)
+    private void SaveTranslationSettings_Click(object sender, RoutedEventArgs e) => SaveTranslationSettings();
+
+    internal bool SaveTranslationSettings(Func<MessageBoxResult>? confirmKey = null)
     {
-        var next = BuildTranslationConfig(out string? error);
-        if (next == null) { ShowFeedback(error ?? "配置格式有误", isError: true); return; }
-        TryApplyConfig(next, "翻译与网络设置已保存并即时生效");
+        var next = BuildTranslationConfig(confirmEndpoint: true, out string? error, confirmKey);
+        if (next == null) { ShowFeedback(error ?? "配置格式有误", isError: true); return false; }
+        return TryApplyConfig(next, "翻译与网络设置已保存并即时生效");
     }
 
     private async void TestConnectivityBtn_Click(object sender, RoutedEventArgs e)
     {
-        var next = BuildTranslationConfig(out string? error);
+        var next = BuildTranslationConfig(confirmEndpoint: false, out string? error);
         if (next == null) { ShowFeedback(error ?? "请先修正配置错误", isError: true); return; }
-        if (next.TranslationMode == TranslationMode.LocalOnly) return;
+        if (!CanTestConnectivity(next.TranslationMode)) return;
         if (!TryApplyConfig(next, null)) return;
 
         TestConnectivityBtn.IsEnabled = false;
@@ -780,15 +813,18 @@ public partial class MainWindow : Window
             if (isExiting) return;
             sw.Stop();
             ConnectivityResultText.Foreground = new SolidColorBrush(Color.FromRgb(255, 69, 58));
-            ConnectivityResultText.Text = $"✗ {ex.Message}";
+            ConnectivityResultText.Text = $"连接失败（{ex.GetType().Name}）。";
         }
         finally
         {
-            if (!isExiting) TestConnectivityBtn.IsEnabled = host.Config.TranslationMode != TranslationMode.LocalOnly;
+            if (!isExiting) TestConnectivityBtn.IsEnabled = CanTestConnectivity(host.Config.TranslationMode);
         }
     }
 
-    private AppConfig? BuildTranslationConfig(out string? error)
+    private bool CanTestConnectivity(TranslationMode mode) =>
+        mode != TranslationMode.LocalOnly && (mode != TranslationMode.Ai || !host.Config.HasUnreadableApiBaseUrl);
+
+    private AppConfig? BuildTranslationConfig(bool confirmEndpoint, out string? error, Func<MessageBoxResult>? confirmKey = null)
     {
         error = null;
         var mode = ModeAiRadio.IsChecked == true ? TranslationMode.Ai
@@ -811,16 +847,36 @@ public partial class MainWindow : Window
             return null;
         }
 
-        string apiKey = clearApiKeyRequested
-            ? ""
-            : (!string.IsNullOrEmpty(AiApiKeyBox.Password) ? AiApiKeyBox.Password.Trim() : host.Config.ApiKey);
+        var config = host.Config;
+        bool changesKey = clearApiKeyRequested || !string.IsNullOrEmpty(AiApiKeyBox.Password);
+        if (changesKey)
+            config = config.WithApiKey(clearApiKeyRequested ? "" : AiApiKeyBox.Password.Trim());
 
-        return host.Config with
+        string endpoint = AiBaseUrlBox.Text.Trim();
+        if (!config.HasUnreadableApiBaseUrl)
+            config = config.WithApiBaseUrl(endpoint);
+        else if (confirmEndpoint && endpoint.Length != 0)
+        {
+            if (!changesKey && (!string.IsNullOrWhiteSpace(config.ApiKey) || config.HasUnreadableApiKey) &&
+                OpenAiCompatibleTranslator.IsDefaultEndpoint(endpoint))
+            {
+                var answer = confirmKey?.Invoke() ?? MessageBox.Show(this,
+                    "恢复默认 DeepSeek 端点时，是否保留此前保存的 API Key？\n是：保留。否：清除。取消：返回修改。",
+                    "确认默认端点和 API Key", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
+                if (answer == MessageBoxResult.Cancel)
+                {
+                    error = "已取消端点更改。";
+                    return null;
+                }
+                if (answer == MessageBoxResult.No) config = config.WithApiKey("");
+            }
+            config = config.WithApiBaseUrl(endpoint);
+        }
+
+        return config with
         {
             TranslationMode = mode,
-            ApiBaseUrl = AiBaseUrlBox.Text.Trim(),
             Model = AiModelBox.Text.Trim(),
-            ApiKey = apiKey,
             DisableDeepSeekThinking = DisableThinkingCheck.IsChecked == true,
             AllowAiFallback = AllowAiFallbackCheck.IsChecked == true,
             EnableGoogleFallback = EnableGoogleCheck.IsChecked == true,
@@ -946,25 +1002,6 @@ public partial class MainWindow : Window
         { ShowFeedback("淡出秒数需在 0–300 之间（0 为常驻）", isError: true); return; }
 
         var nextHotkeys = new HotkeySettings(HkReplyBox.Text.Trim(), HkCalibrateBox.Text.Trim(), HkPauseBox.Text.Trim(), HkOverlayBox.Text.Trim());
-        var effectiveHotkeys = nextHotkeys;
-        string? hotkeyWarning = null;
-
-        if (hotkeys != null && !hotkeys.IsFullyBound(nextHotkeys))
-        {
-            if (!hotkeys.TryRebind(nextHotkeys, out string? hkError))
-            {
-                effectiveHotkeys = host.Config.Hotkeys;
-                HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 69, 58));
-                HotkeyStatusText.Text = $"✗ {hkError}";
-                hotkeyWarning = $"热键注册失败（{hkError}），已保留原热键";
-            }
-            else
-            {
-                HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(48, 209, 88));
-                HotkeyStatusText.Text = $"✓ 已绑定：{nextHotkeys.Reply} · {nextHotkeys.Calibrate} · {nextHotkeys.Pause} · {nextHotkeys.ToggleOverlay}";
-            }
-        }
-
         var pos = SetPosBelowRadio.IsChecked == true ? OverlayPosition.Below : OverlayPosition.Above;
         var nextConfig = host.Config with
         {
@@ -976,7 +1013,7 @@ public partial class MainWindow : Window
             FontSizeDip = Math.Round(FontSizeSlider.Value),
             OverlayOpacity = Math.Round(OpacitySlider.Value, 2),
             IdleFadeSeconds = fade,
-            Hotkeys = effectiveHotkeys,
+            Hotkeys = nextHotkeys,
             Filters = host.Config.Filters with
             {
                 EnableTeam = FilterTeamCheck.IsChecked == true,
@@ -989,15 +1026,7 @@ public partial class MainWindow : Window
             }
         };
 
-        if (hotkeyWarning != null)
-        {
-            if (TryApplyConfig(nextConfig, null))
-                ShowFeedback($"悬浮窗与过滤设置已保存，但{hotkeyWarning}", isError: true);
-        }
-        else
-        {
-            TryApplyConfig(nextConfig, "悬浮窗、快捷键与过滤设置已保存");
-        }
+        SaveWithHotkeys(nextConfig, "悬浮窗、快捷键与过滤设置已保存");
     }
 
     private void ResetOverlayFilterSettings_Click(object sender, RoutedEventArgs e)
@@ -1018,25 +1047,6 @@ public partial class MainWindow : Window
     {
         overlayAutoSaveTimer.Stop();
         var defaults = new AppConfig();
-        var effectiveHotkeys = defaults.Hotkeys;
-        string? hotkeyWarning = null;
-
-        if (hotkeys != null && !hotkeys.IsFullyBound(defaults.Hotkeys))
-        {
-            if (!hotkeys.TryRebind(defaults.Hotkeys, out string? hkError))
-            {
-                effectiveHotkeys = host.Config.Hotkeys;
-                HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 69, 58));
-                HotkeyStatusText.Text = $"✗ 默认热键注册失败：{hkError}";
-                hotkeyWarning = $"默认热键注册失败（{hkError}），已保留当前热键";
-            }
-            else
-            {
-                HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(48, 209, 88));
-                HotkeyStatusText.Text = $"✓ 已恢复默认热键：{defaults.Hotkeys.Reply} · {defaults.Hotkeys.Calibrate} · {defaults.Hotkeys.Pause} · {defaults.Hotkeys.ToggleOverlay}";
-            }
-        }
-
         var nextConfig = host.Config with
         {
             OverlayPosition = defaults.OverlayPosition,
@@ -1047,19 +1057,34 @@ public partial class MainWindow : Window
             FontSizeDip = defaults.FontSizeDip,
             OverlayOpacity = defaults.OverlayOpacity,
             IdleFadeSeconds = defaults.IdleFadeSeconds,
-            Hotkeys = effectiveHotkeys,
+            Hotkeys = defaults.Hotkeys,
             Filters = defaults.Filters with { DisplayName = host.Config.Filters.DisplayName }
         };
 
-        if (hotkeyWarning != null)
+        SaveWithHotkeys(nextConfig, "已恢复悬浮窗外观、过滤与快捷键默认设置");
+    }
+
+    internal void SaveWithHotkeys(AppConfig next, string message)
+    {
+        if (hotkeys == null)
         {
-            if (TryApplyConfig(nextConfig, null))
-                ShowFeedback($"外观与过滤已恢复默认，但{hotkeyWarning}", isError: true);
+            TryApplyConfig(next, message);
+            return;
         }
-        else
+
+        bool attemptedWrite = false;
+        bool applied = hotkeys.TryRebind(next.Hotkeys, () =>
         {
-            TryApplyConfig(nextConfig, "已恢复悬浮窗外观、过滤与快捷键默认设置");
-        }
+            attemptedWrite = true;
+            return TryApplyConfig(next, null);
+        }, out string? error);
+        if (!applied && !attemptedWrite)
+            TryApplyConfig(next with { Hotkeys = host.Config.Hotkeys }, null);
+
+        HotkeyStatusText.Foreground = new SolidColorBrush(error == null
+            ? Color.FromRgb(48, 209, 88) : Color.FromRgb(255, 69, 58));
+        HotkeyStatusText.Text = error ?? $"✓ 已绑定：{next.Hotkeys.Reply} · {next.Hotkeys.Calibrate} · {next.Hotkeys.Pause} · {next.Hotkeys.ToggleOverlay}";
+        ShowFeedback(error ?? message, isError: error != null);
     }
 
     // ==================== PAGE 4: GLOSSARY & OCR ====================
@@ -1183,6 +1208,7 @@ public partial class MainWindow : Window
         if (GlossaryGrid.SelectedItem is not GlossaryEntry entry) return;
         GlossarySourceBox.Text = entry.Source;
         GlossaryTargetBox.Text = entry.Translation;
+        GlossaryProtectInlineCheck.IsChecked = entry.ProtectInline;
         SelectTag(GlossarySrcLangCombo, entry.SourceLang.ToString());
         SelectTag(GlossaryDstLangCombo, entry.TargetLang.ToString());
     }
@@ -1198,7 +1224,7 @@ public partial class MainWindow : Window
         { ShowFeedback("请选择两种不同的原文与目标语言", isError: true); return; }
         try
         {
-            host.UpsertGlossaryEntry(new GlossaryEntry(src, dst, srcLang, dstLang));
+            host.UpsertGlossaryEntry(new GlossaryEntry(src, dst, srcLang, dstLang, GlossaryProtectInlineCheck.IsChecked == true));
         }
         catch (Exception ex) when (ex is ArgumentException or System.IO.IOException or UnauthorizedAccessException)
         { ShowFeedback($"词条保存失败：{ex.Message}", isError: true); return; }
@@ -1234,7 +1260,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ShowFeedback($"保存失败：{ex.Message}", isError: true);
+            ShowFeedback($"保存配置失败（{ex.GetType().Name}）。", isError: true);
             LoadConfigIntoControls(host.Config);
             return false;
         }

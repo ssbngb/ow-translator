@@ -1,3 +1,5 @@
+using System.Net;
+using System.Text.Json;
 using System.Threading.Channels;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Pipeline;
@@ -33,12 +35,115 @@ public sealed class PipelineCoordinatorTests : IDisposable
 
     private IReadOnlyList<PipelineCommit> Observe(int count)
     {
-        var permit = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));
-        var frame = new CaptureFrame(2, 1, 8, new byte[8], pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
-        Assert.True(pipeline.TryBeginOcr(permit, frame));
         var rows = Enumerable.Range(1, count).Select(i =>
             new OcrLine($"[Kim]: request {i}", new RectD(0, 30 * i, 80, 30 * i + 20), ChatChannel.Team, 1));
-        return pipeline.CompleteOcr(permit, frame, rows);
+        return ObserveRows(rows);
+    }
+
+    private IReadOnlyList<PipelineCommit> ObserveRows(IEnumerable<OcrLine> rows, PipelineCoordinator? subject = null)
+    {
+        subject ??= pipeline;
+        var permit = Assert.IsType<CapturePermit>(subject.CheckCapture(new(), engine));
+        var frame = new CaptureFrame(2, 1, 8, new byte[8], subject.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
+        Assert.True(subject.TryBeginOcr(permit, frame));
+        return subject.CompleteOcr(permit, frame, rows);
+    }
+
+    [Fact]
+    public async Task FullwidthAndDamagedPrefixesAreKeptOutOfTranslationIncludingNearbyWrappedLines()
+    {
+        pipeline.RecordCopiedReply("my recent reply", pipeline.NowMs);
+        gate.UpdatePolicy(gate.Snapshot.Config with { Filters = new() { DisplayName = "MyName" } });
+        OcrLine[] rows = new[] { "［BlueFox 01］：集合", "[Red:Wolf]: hold the bridge", "until I arrive",
+            "［PrivateFox 09］ protect our team", "keep moving", "［MyName］：my recent reply", "actual unprefixed chat" }
+            .Select((line, i) => new OcrLine(line, new(0, i * 21, 100, i * 21 + 18),
+                i == 6 ? ChatChannel.All : ChatChannel.Team, 1)).ToArray();
+        Assert.Empty(ObserveRows(rows));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var commits = ObserveRows(rows);
+        Assert.Equal(5, commits.Count);
+        Assert.Equal(MessageStatus.SkippedLocal, commits[0].Commit.Message.Status);
+        Assert.Equal("Red:Wolf", commits[1].Commit.Message.SenderName);
+        Assert.Equal(MessageStatus.SkippedLocal, commits[2].Commit.Message.Status);
+        Assert.Contains("PrivateFox", commits[2].Commit.Message.Body);
+        Assert.Equal(MessageStatus.SuppressedSelfEcho, commits[3].Commit.Message.Status);
+        var calls = new[] { await Next(), await Next() };
+        Assert.Equal(["actual unprefixed chat", "hold the bridge until I arrive"], calls.Select(c => c.Request.Text).Order());
+        Assert.False(translator.Calls.Reader.TryRead(out _));
+        foreach (var call in calls) call.Reply.SetResult(null);
+        await Task.WhenAll(commits.Select(c => c.Completion));
+    }
+
+    [Theory]
+    [InlineData("BlueFox 01］集合")]
+    [InlineData("BlueFox 01：集合")]
+    [InlineData("BlueFox (Ana)：集合")]
+    [InlineData("［蓝狐（Ana）:集合")]
+    public async Task OnlyConfirmedBodyReachesHttpAfterDamagedPrefixAndParentheticalWrap(string damaged)
+    {
+        var bodies = Channel.CreateUnbounded<string>();
+        var config = new AppConfig
+        {
+            TranslationMode = TranslationMode.Ai, AllowAiFallback = false,
+            Filters = new() { DisplayName = "BlueFox 01" }
+        };
+        using var policy = new PolicyGate(config, (_, _) => new JsonBodyRecorder(bodies.Writer), timeProvider: clock);
+        using var subject = new PipelineCoordinator(policy, new HybridTranslator(policy, new GlossaryStore(), clock), clock);
+        subject.RecordCopiedReply("my private echo", subject.NowMs);
+        OcrLine[] rows = new[] { damaged, "[RedWolf]: wait", "(after the next fight)",
+            damaged, "［BlueFox 01］：my private echo", "(Other Private Name)" }
+            .Select((line, i) => new OcrLine(line, new(0, i * 21, 120, i * 21 + 18), ChatChannel.Team, 1)).ToArray();
+        Assert.Empty(ObserveRows(rows, subject));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var commits = ObserveRows(rows, subject);
+        Assert.Equal(new[] { MessageStatus.SkippedLocal, MessageStatus.Pending, MessageStatus.SkippedLocal,
+            MessageStatus.SuppressedSelfEcho, MessageStatus.SkippedLocal }, commits.Select(c => c.Commit.Message.Status));
+        Assert.Equal(damaged, commits[0].Commit.Message.Body);
+        Assert.Equal(damaged, commits[2].Commit.Message.Body);
+        var completed = await Task.WhenAll(commits.Select(c => c.Completion)).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(MessageStatus.Translated, completed[1].Status);
+        Assert.True(bodies.Reader.TryRead(out var body));
+        Assert.Equal("wait (after the next fight)", body);
+        Assert.False(bodies.Reader.TryRead(out _));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DamagedVoiceWheelNeverReachesHttpWhenAloneOrImmediatelyAfterPlayer(bool adjacent)
+    {
+        var bodies = Channel.CreateUnbounded<string>();
+        using var policy = new PolicyGate(new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = false },
+            (_, _) => new JsonBodyRecorder(bodies.Writer), timeProvider: clock);
+        using var subject = new PipelineCoordinator(policy, new HybridTranslator(policy, new GlossaryStore(), clock), clock);
+        var damaged = new OcrLine("BlueFox (Ana)：集合", new(0, 21, 120, 39), ChatChannel.Team, 1);
+        var previous = new OcrLine("[RedWolf]: wait", new(0, 0, 120, 18), ChatChannel.Team, 1);
+        OcrLine[] rows = adjacent ? [previous, damaged] : [damaged];
+        Assert.Empty(ObserveRows(rows, subject));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var commits = ObserveRows(rows, subject);
+        Assert.Equal(adjacent ? 2 : 1, commits.Count);
+        Assert.Equal(MessageStatus.SkippedLocal, commits[^1].Commit.Message.Status);
+        await Task.WhenAll(commits.Select(c => c.Completion)).WaitAsync(TimeSpan.FromSeconds(5));
+        if (adjacent)
+        {
+            Assert.True(bodies.Reader.TryRead(out var body));
+            Assert.Equal("wait", body);
+        }
+        Assert.False(bodies.Reader.TryRead(out _));
+    }
+
+    private sealed class JsonBodyRecorder(ChannelWriter<string> bodies) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            bodies.TryWrite(json.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!);
+            return new(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"choices":[{"finish_reason":"stop","message":{"content":"等下波团战"}}]}""")
+            };
+        }
     }
 
     private IReadOnlyList<PipelineCommit> Commit(int count)

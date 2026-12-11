@@ -44,13 +44,11 @@ public partial class CalibrationOverlayWindow : Window
 
         Loaded += (_, _) =>
         {
-            host.SetCalibrating(true);
             UpdateDimMasks(null);
             Activate();
             Focus();
         };
 
-        Closed += (_, _) => host.SetCalibrating(false);
     }
 
     private void Canvas_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)

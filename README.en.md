@@ -30,7 +30,7 @@
 ## Highlights
 
 - **4-Language Bidirectional Translation**: Translates incoming **English, Korean, and Japanese** chat into Simplified Chinese in real time. Press `F6` to open the reply bar, translate Chinese into **EN / KO / JA** (or auto-match the last non-Chinese speaker), and copy the result to paste manually in game.
-- **Non-Overlapping Click-Through HUD**: Anchors strictly **above or below** the in-game chat box without covering original messages, preserving player display names and channel color bars, with auto-flip/hide when space is tight and idle auto-fade.
+- **Non-Overlapping Click-Through HUD**: Anchors **above, below, to the left, or to the right** of the in-game chat box without covering original messages or channel colors. It changes sides or hides when space is tight and can fade when idle.
 - **Smart Chat Filtering**: Focuses on player-typed Team, Match (All), Group, and Whisper channels while filtering hero switches, join/leave notices, and voice wheel lines. Includes line merging, multi-frame consensus, and self-echo suppression.
 - **4,400+ Built-in Overwatch Glossary Entries**: Covers all 55 heroes (official names & nicknames), core abilities/ultimates, Perks, Korean consonant chat shorthand (`ㄱㄱ`, `ㅈㅅ`, `ㅅㄱ`, `정치`), and Japanese server callouts (`ミリ`, `アンチピック`, `リグル`), with live hot-editing in the UI.
 - **Flexible Translation & Proxy Modes**: Choose between **zero-key Free mode**, **DeepSeek / OpenAI-compatible AI**, or **Local-Only offline glossary**, with built-in proxy options (`Direct`, `System`, `HTTP`, `SOCKS5`).
@@ -56,7 +56,7 @@
    - Game selections are saved relative to the game client area and follow window movement.
    - Demo selections use separate absolute desktop coordinates.
 3. **Monitor & Reply**
-   Click **Start Monitoring** in the bottom dock to see translations outside the chat region. To reply, press **`F6`** → type Chinese & press `Enter` → translation is copied to clipboard → press `Ctrl+V` in game to send.
+   Monitoring starts when you confirm the `F7` selection. Translations appear outside the chat region. To reply, press **`F6`** → type Chinese and press `Enter` → paste the copied translation with `Ctrl+V` in game and send it manually.
 
 > [!TIP]
 > **Streamer Mode ("Hide My Name")**: Because *Overwatch 2* replaces your visible name with a random anonymous BattleTag, disable **Self-Echo Suppression** (or leave your display name blank) in **Overlay & Filters** to avoid rare accidental name collisions.
@@ -149,12 +149,14 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 - **Stays Local**: Screenshots, pixel buffers, capture coordinates, and parsed **sender name fields** never leave your machine.
 - **Sent Remotely**: Only message bodies (with player prefixes stripped) and Reply Bar input are transmitted when remote translation is enabled and local glossary/cache misses.
+  - OCR lines with an ambiguous player prefix stay local.
   - Note: Names typed inside free text (e.g., `heal Kim99`) are part of the message body and will be transmitted.
   - The home page **Translation Sandbox** follows your active translation policy; in **Demo Mode**, any recognized text inside the capture box follows the same policy.
 - **Credentials & Redacted Diagnostics**:
-  - API keys are encrypted with current-user **Windows DPAPI** inside `%AppData%\OWTranslator\config.json` (never stored in plaintext).
+  - API keys and custom API endpoints are encrypted with current-user **Windows DPAPI** inside `%AppData%\OWTranslator\config.json`. Unreadable configurations are backed up with the same protection.
   - Diagnostic entries record only `Host`, allowlisted `Path`, `HTTP Status`, and elapsed milliseconds — **chat text, query strings, API keys, tokens, and cookies are never logged**.
   - `Direct` proxy mode bypasses system proxies; loopback endpoints (`localhost` / `127.0.0.1`) always connect directly.
+- **Reply Clipboard**: Replies carry the Windows flags that exclude them from clipboard history and device sync. Paste with Ctrl+V and send manually.
 
 ### Anti-Cheat & Game Interaction Boundary
 
