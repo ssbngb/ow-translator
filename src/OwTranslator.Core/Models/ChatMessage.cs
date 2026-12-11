@@ -21,6 +21,9 @@ public sealed record ParsedMessage(string? SenderName, string Body, ChatChannel 
     DetectedLanguage SourceLang, MessageStatus Status = MessageStatus.Pending)
 {
     internal bool IsAiContextEligible { get; init; }
+    internal RectD PlayerRowAnchor { get; init; }
+    internal RectD ClosingBracketResidualAnchor { get; init; }
+    internal bool HasWrappedBody { get; init; }
 }
 
 public sealed record ChatMessage(long Seq, string? SenderName, string Body, ChatChannel Channel,

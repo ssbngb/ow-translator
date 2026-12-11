@@ -98,4 +98,90 @@ public sealed class LineMergerTests
         Assert.Equal("[Left]: left", rows[0].Line.Text);
         Assert.Equal("[Right]: right", rows[1].Line.Text);
     }
+
+    [Fact]
+    public void SamePhysicalRowIsReadLeftToRightDespiteTopEdgeJitter()
+    {
+        var rows = LineMerger.Merge([
+            new("[Kim]: push", new(0, 1, 100, 21), ChatChannel.Team, 1),
+            new("left", new(110, 0, 145, 20), ChatChannel.Team, 1),
+            new("now", new(170, 2, 205, 22), ChatChannel.Team, 1)
+        ]);
+        Assert.Equal("push left now", OwChatParser.Parse(Assert.Single(rows), new())?.Body);
+    }
+
+    [Fact]
+    public void AThirdWrappedRowCannotMovePastTheOriginalAlignmentAnchor()
+    {
+        var rows = LineMerger.Merge([
+            Line("[Kim]: push", 0, left: 80),
+            Line("left", 22, left: 41),
+            Line("CAFE", 44, left: 2)
+        ]);
+        Assert.Equal(2, rows.Count);
+        Assert.Equal("push left", OwChatParser.Parse(rows[0], new())?.Body);
+        Assert.Null(OwChatParser.Parse(rows[1], new()));
+    }
+
+    [Theory]
+    [InlineData(20, 12, 18)]
+    [InlineData(24, 25, 10)]
+    public void AlignedWrapSurvivesUnevenHeightsAndModerateOverlap(double firstHeight, double nextTop, double nextHeight)
+    {
+        var rows = LineMerger.Merge([Line("[Kim]: hold", 0, height: firstHeight),
+            Line("the point", nextTop, height: nextHeight)]);
+        Assert.Equal("hold the point", OwChatParser.Parse(Assert.Single(rows), new())?.Body);
+    }
+
+    [Theory]
+    [InlineData(1.0)]
+    [InlineData(1.333)]
+    [InlineData(2.0)]
+    public void ProportionalMapOffsetDoesNotDependOnAnAbsolutePixelFloor(double scale)
+    {
+        var rows = LineMerger.Merge([Line("[Kim]: push", 0, height: 10 * scale),
+            Line("CAFE", 11 * scale, left: 36 * scale, height: 10 * scale)]);
+        Assert.Equal(2, rows.Count);
+        Assert.Equal("push", OwChatParser.Parse(rows[0], new())?.Body);
+    }
+
+    [Fact]
+    public void DistantSideBySideOrMisalignedOrOversizedMapTextDoesNotMergeIntoPlayerChat()
+    {
+        var chat = Line("[Kim]: push left", top: 0, left: 10, height: 20);
+        var sideSign = new OcrLine("CAFE", new RectD(260, 0, 340, 20), ChatChannel.Team, 1);
+        var shiftedBelow = new OcrLine("EXIT", new RectD(220, 22, 280, 42), ChatChannel.Team, 1);
+        var giantBelow = new OcrLine("BUSAN", new RectD(10, 22, 200, 82), ChatChannel.Team, 1);
+
+        Assert.Equal(2, LineMerger.Merge([chat, sideSign]).Count);
+        Assert.Equal(2, LineMerger.Merge([chat, shiftedBelow]).Count);
+        Assert.Equal(2, LineMerger.Merge([chat, giantBelow]).Count);
+    }
+
+    [Fact]
+    public void LeftColumnDoesNotInterruptPlayerWrapInTheRightColumn()
+    {
+        var rows = LineMerger.Merge([
+            Line("ON THE AIR", 0, left: 8),
+            Line("[Kim]: help the tank", 3, left: 240),
+            Line("do not overextend", 25, left: 240),
+            Line("second col", 29, left: 5)
+        ]);
+        var parsed = Assert.Single(rows.Select(row => OwChatParser.Parse(row, new())).OfType<ParsedMessage>());
+        Assert.Equal("help the tank do not overextend", parsed.Body);
+    }
+
+    [Theory]
+    [InlineData("PUSH LEFT NOW")]
+    [InlineData("WELCOME TO OUR TEAM")]
+    public void MapWelcomeSignDoesNotMergeButAnUppercasePlayerCallCanWrap(string call)
+    {
+        var rows = LineMerger.Merge([Line("[Kim]: push left", 0), Line("WELCOME TO BUSAN", 21)]);
+        Assert.Equal(2, rows.Count);
+        Assert.Equal("push left", OwChatParser.Parse(rows[0], new())?.Body);
+        Assert.Null(OwChatParser.Parse(rows[1], new()));
+
+        rows = LineMerger.Merge([Line("[Kim]: please", 0), Line(call, 21)]);
+        Assert.Equal("please " + call, OwChatParser.Parse(Assert.Single(rows), new())?.Body);
+    }
 }

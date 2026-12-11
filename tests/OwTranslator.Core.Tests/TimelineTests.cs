@@ -28,6 +28,50 @@ public sealed class TimelineTests
         Assert.Equal(new long[] { 1, 2, 3, 4, 5 }, consensus.Timeline.Messages.Select(m => m.Seq));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MissingRowsCanReturnWithoutReplayingTheWindow(bool middleMissing)
+    {
+        Observe("top", "middle", "bottom");
+        Assert.Equal(3, Observe("top", "middle", "bottom").Count);
+        string[] obscured = middleMissing ? ["top", "bottom"] : ["top", "middle"];
+        Assert.Empty(Observe(obscured));
+        Assert.Empty(Observe(obscured));
+        Assert.Empty(Observe("top", "middle", "bottom"));
+        Assert.Empty(Observe("top", "middle", "bottom"));
+        Assert.Equal(new long[] { 1, 2, 3 }, consensus.Timeline.Messages.Select(m => m.Seq));
+    }
+
+    [Fact]
+    public void GapInTheOldRowsDoesNotHideASecondCopyAtTheBottom()
+    {
+        Observe("take cover", "middle", "gg");
+        Assert.Equal(3, Observe("take cover", "middle", "gg").Count);
+        Assert.Empty(Observe("take cover", "gg", "gg"));
+        var next = Assert.Single(Observe("take cover", "gg", "gg")).Message;
+        Assert.Equal("gg", next.Body);
+        Assert.Equal(4, next.Seq);
+        Assert.Empty(Observe("take cover", "middle", "gg", "gg"));
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(12)]
+    public void BlankFramesDoNotReplayTheSameVisibleChat(int blanks)
+    {
+        Observe("group up");
+        Assert.Equal(1, Assert.Single(Observe("group up")).Message.Seq);
+        for (int i = 0; i < blanks; i++)
+        {
+            now += 1000;
+            Assert.Empty(Observe());
+        }
+        Assert.Empty(Observe("group up"));
+        Assert.Empty(Observe("group up"));
+        Assert.Equal(1, Assert.Single(consensus.Timeline.Messages).Seq);
+    }
+
     [Fact]
     public void NoOverlapJumpAppendsFromTopAndMarksAmbiguity()
     {

@@ -338,14 +338,17 @@ public sealed class AppRuntimeHost : IDisposable
                 ReplyBar.SetForegroundState(foreground);
             }
             uint pid = game?.ProcessId ?? 0;
-            var process = game?.ProcessIdentity ?? default;
-            if (!config.DemoMode && lastGame.HasValue && lastGame != process)
+            if (!config.DemoMode && lastGame is { } previous &&
+                (game != null ? !Matches(previous, game) : games.HasExited(previous.Pid, previous.StartTime)))
             {
                 ResetHistory();
+                lastGame = null;
                 activeAnchor = null;
                 gameAnchorSeen = false;
             }
-            lastGame = config.DemoMode ? null : process;
+            if (!config.DemoMode && game != null && (!lastGame.HasValue || game.ProcessStartedAtUtcTicks != 0))
+                lastGame = game.ProcessIdentity;
+            bool windowDisappeared = game == null && lastGame.HasValue && observationState != MonitoringState.WaitingForGame;
             var anchor = config.DemoMode && config.DemoCaptureRect is { } demo
                 ? new CaptureAnchor(demo.X, demo.Y, demo.Width, demo.Height, 0, 0)
                 : !config.DemoMode && game is { IsMinimized: false }
@@ -356,18 +359,19 @@ public sealed class AppRuntimeHost : IDisposable
                 if (IsUsableGameAnchor(anchor, game))
                 {
                     bool switchedAnchor = activeAnchor != anchor;
-                    if (switchedAnchor && (gameAnchorSeen || recalibrationReason.HasValue)) ResetHistory();
+                    if (switchedAnchor && (gameAnchorSeen || recalibrationReason.HasValue))
+                        pipeline.InvalidateCaptureGeneration();
                     if (recalibrationReason is CaptureStatus.ClientSizeChanged or CaptureStatus.DisplayChanged ||
                         switchedAnchor && recalibrationReason == CaptureStatus.InvalidSelection)
                         recalibrationReason = null;
+                    activeAnchor = anchor;
                 }
                 else if (config.CaptureAnchor != null || config.CaptureAnchors.Count != 0)
                 {
-                    if (activeAnchor != null) ResetHistory();
+                    if (anchor != null) activeAnchor = null;
                     PauseFor(anchor == null ? CaptureStatus.ClientSizeChanged : CaptureStatus.InvalidSelection);
                     anchor = null;
                 }
-                activeAnchor = anchor;
                 gameAnchorSeen = true;
             }
             observedRect = GetObservedRect(anchor, game);
@@ -376,7 +380,7 @@ public sealed class AppRuntimeHost : IDisposable
             CaptureStatus? block = !config.DemoMode && game?.IsMinimized == true ? CaptureStatus.GameMinimized :
                 replyVisible && replyOverlap ? CaptureStatus.ReplyBarIntersects :
                 !config.DemoMode && foreground == ForegroundState.ExternalForeground ? CaptureStatus.ExternalForeground : null;
-            if (block != transientBlock && block.HasValue) pipeline.InvalidateCaptureGeneration();
+            if (windowDisappeared || block != transientBlock && block.HasValue) pipeline.InvalidateCaptureGeneration();
             transientBlock = block;
             if (manuallyPaused || recalibrationReason.HasValue || calibrating || redetecting ||
                 observationState != MonitoringState.Monitoring || block.HasValue ||
@@ -480,7 +484,8 @@ public sealed class AppRuntimeHost : IDisposable
             notifications.Writer.TryWrite(() => SuggestedDisplayNameChanged?.Invoke(name));
         }
         var language = commit.Message.SourceLang;
-        if (!commit.SuppressAutoTargetLangUpdate && commit.Message.Status != MessageStatus.SuppressedSelfEcho &&
+        if (!commit.SuppressAutoTargetLangUpdate &&
+            commit.Message.Status is not (MessageStatus.SuppressedSelfEcho or MessageStatus.SkippedLocal) &&
             !string.IsNullOrWhiteSpace(commit.Message.SenderName) &&
             language is DetectedLanguage.English or DetectedLanguage.Korean or DetectedLanguage.Japanese && language != lastLanguage)
             SetSpeaker(language);
@@ -703,10 +708,13 @@ public sealed class AppRuntimeHost : IDisposable
         PolicySnapshot snapshot;
         CancellationToken token;
         lock (sync) { EnsureOpen(); snapshot = policy.Snapshot; token = lifetime.Token; }
+        inputLine = inputLine.Trim();
+        if (inputLine.IndexOfAny(['\r', '\n', '\v', '\f', '\u0085', '\u2028', '\u2029', '\0']) >= 0)
+            return new(null, null);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, token);
-        // The typed sandbox simulates an enabled team-color row and uses the real filtering rules.
+        // Manual text can be tried without a player prefix. Recognized events and damaged prefixes remain local.
         var line = new OcrLine(inputLine, new RectD(0, 0, 1, 1), ChatChannel.Team, 1);
-        var parsed = OwChatParser.Parse(LineMerger.Merge([line])[0], snapshot.Config.Filters);
+        var parsed = OwChatParser.Parse(LineMerger.Merge([line])[0], snapshot.Config.Filters, ChatParseMode.Sandbox);
         if (parsed == null || parsed.Status != MessageStatus.Pending) return new(parsed, null);
         var request = new TranslationRequest(parsed.Body, parsed.SourceLang, DetectedLanguage.Chinese,
             TranslationDirection.Incoming, snapshot.Generation);

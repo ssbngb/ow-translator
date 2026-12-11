@@ -931,7 +931,7 @@ public partial class MainWindow : Window
             {
                 SandboxAccentBar.Background = new SolidColorBrush(Color.FromRgb(142, 142, 147));
                 SandboxResultText.Foreground = (Brush)FindResource("TextSecondaryBrush");
-                SandboxResultText.Text = $"SkippedLocal（中文或中文主体黑话，免外发）：{res.Parsed.Body}";
+                SandboxResultText.Text = $"仅本地处理：{res.Parsed.Body}";
                 return;
             }
             if (res.Translation is { } tr && !string.IsNullOrWhiteSpace(tr.Text))

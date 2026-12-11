@@ -85,6 +85,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         {
             if (!lane.IsOpen) return null;
             bool countFailure = true;
+            bool rejectedContent = false;
             TimeSpan? retryAfter = null;
             try
             {
@@ -126,6 +127,11 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                     }
                 }
             }
+            catch (OpenAiCompatibleTranslator.RejectedContentException)
+            {
+                countFailure = false;
+                rejectedContent = true;
+            }
             catch (HttpRequestException ex)
             {
                 retryAfter = (ex as TranslationHttpException)?.RetryAfter;
@@ -145,7 +151,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                 }))
                 throw new OperationCanceledException("Translation policy or timeline changed.");
             Observed?.Invoke(new(service.Id, original.PolicyGeneration,
-                breaker.IsCoolingDown ? ProviderOutcome.CoolingDown : ProviderOutcome.Failed));
+                !rejectedContent && breaker.IsCoolingDown ? ProviderOutcome.CoolingDown : ProviderOutcome.Failed));
             return null;
         }
         finally

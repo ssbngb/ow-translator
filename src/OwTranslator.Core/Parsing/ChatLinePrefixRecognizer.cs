@@ -7,7 +7,8 @@ public enum ChatLinePrefixKind
     None, Player, VoiceWheel, System, StrongResidual, BareColon, Ambiguous
 }
 
-public readonly record struct ChatLinePrefix(ChatLinePrefixKind Kind, string? SenderName, string Body)
+public readonly record struct ChatLinePrefix(ChatLinePrefixKind Kind, string? SenderName, string Body,
+    bool IsParenthesisResidual = false)
 {
     public bool IsStrongBoundary =>
         Kind is ChatLinePrefixKind.Player or ChatLinePrefixKind.VoiceWheel
@@ -27,8 +28,41 @@ public static partial class ChatLinePrefixRecognizer
     [GeneratedRegex(BracketedName + HeroSuffix)]
     private static partial Regex VoiceWheel();
 
-    [GeneratedRegex(@"^[\[［【（(]?[^\[\]［］()（）【】:：\r\n]+[\]］)）】]?\s*" + HeroSuffix)]
-    private static partial Regex DamagedVoiceWheel();
+    [GeneratedRegex(@"^(?<open>[\[［【（(])?(?<name>(?>[^\[\]［］()（）【】:：\r\n]+))(?:(?<close>[\]］)）】])[^\S\r\n]*)?[（(](?<hero>[^()（）\r\n]+)[）)]")]
+    private static partial Regex WheelVariantPrefix();
+
+    private const int WheelActionTimeoutMs = 50;
+    private const string TargetNickname = @"[^\s\[\]［］()（）:：\r\n][^\[\]［］()（）:：\r\n]{0,47}?";
+    private const string TargetHero = @"(?:\s*[（(][^()（）\r\n]{1,32}[）)])?";
+    private const string ChineseTarget = @"(?:目[标標][点點]|[这這][里裡]|[这這][边邊]|[载載]具|[运運][载載]目[标標]|[敌敵]人|[敌敵]方)";
+    private const string ChineseCountdown = @"[0-9０-９]{1,2}(?:[.．…、，,：: ]+[0-9０-９]{1,2}){0,9}";
+    private const string ChineseWheelPunctuation = @"[!！。.?？…]{0,3}";
+
+    [GeneratedRegex(
+        @"\A(?:(?:[对對]" + TargetNickname + TargetHero + @")?[说說]\s*[:：]\s*)?(?:" +
+        @"正在(?:等待)?[复復]活" + ChineseWheelPunctuation + @"(?:\s*[（(][0-9０-９]{1,3}\s*秒[）)])?|" +
+        @"正在(?:[赶趕][来來]|[进進]攻|防守|撤退|倒[计計][时時]|[监監][视視]|盯防|前[进進]|[冲衝][锋鋒])|" +
+        @"(?:想要|希望)(?:[进進]攻|攻[击擊]|防守|集合|撤退|推[车車]|占[点點]|[护護]送|停下|占[领領])" + ChineseTarget + @"?|" +
+        @"(?:我)?需要(?:治[疗療]者?|[帮幫]助|支援|[护護]盾|增益)|" +
+        @"(?:我的)?[终終][极極]技能(?:快要?[准準][备備]好了|[准準][备備]好了|已就[绪緒]|(?:正在)?充能(?:\s*[:：]?\s*[0-9０-９]{1,3}[%％])?)|" +
+        @"[发發][现現]了?[敌敵](?:人|方)|[标標][记記]了" + ChineseTarget + @"|我上了|我跟[着著]你|我?[准準][备備]好了|" +
+        @"跟我[来來]|到我[这這][儿兒]?[来來]|快[来來]集合|向前推[进進]|[继繼][续續]攻[击擊]|撤退|回撤|" +
+        @"(?:倒[计計][时時]|倒[数數])(?:\s*[:：]?\s*" + ChineseCountdown + @")?|" +
+        @"(?:注意|防守|[进進]攻)" + ChineseTarget + @"|[敌敵]人[来來]了|" +
+        @"你好|再[见見]|[谢謝][谢謝]|不用[谢謝]|不客[气氣]|我很抱歉|抱歉|干得好|做得好|收到|明白|好的|是的|不行|同意|反[对對])" +
+        ChineseWheelPunctuation + @"\z", RegexOptions.CultureInvariant, WheelActionTimeoutMs)]
+    private static partial Regex WheelAction();
+
+    [GeneratedRegex(
+        @"\A(?:wants to attack the objective|is waiting to respawn[!]?(?: \([0-9]{1,3}s\))?|" +
+        @"is counting down:\s*[0-9]{1,2}(?:[. ]+[0-9]{1,2}){0,9}|is going in|is watching here|says thanks|" +
+        @"my ultimate is ready|to\s+" + TargetNickname + TargetHero + @"\s*[:：]\s*hello)[.!?]{0,3}\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, WheelActionTimeoutMs)]
+    private static partial Regex ClassicEnglishWheelAction();
+
+    [GeneratedRegex(@"(?<=\p{IsCJKUnifiedIdeographs})[^\S\r\n]+|(?<![^\S\r\n])[^\S\r\n]+(?=\p{IsCJKUnifiedIdeographs})",
+        RegexOptions.CultureInvariant, WheelActionTimeoutMs)]
+    private static partial Regex ChineseWheelSpacing();
 
     [GeneratedRegex(BracketedName + @"[:：]")]
     private static partial Regex Player();
@@ -50,26 +84,6 @@ public static partial class ChatLinePrefixRecognizer
 
     [GeneratedRegex(@"^[0-9０-９]{1,2}[:：][0-9０-９]{1,2}(?:$|[^\S\r\n]+[^\s:：])")]
     private static partial Regex TimeOrScore();
-
-    [GeneratedRegex(@"^[（(](?<body>[^()\[\]（）［］:：\r\n]+)[）)]$")]
-    private static partial Regex Parenthetical();
-
-    [GeneratedRegex(@"\b(?:a|an|the|we|you|they|for|and|to|after|before|when|if)\b",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex SentenceWords();
-
-    internal static bool IsParentheticalContinuation(string text)
-    {
-        var match = Parenthetical().Match(text.Trim());
-        if (!match.Success) return false;
-
-        var body = match.Groups["body"].Value.Trim();
-        // A complete parenthesis with sentence words can continue a known
-        // player row. A name-shaped fragment still starts an independent row.
-        return SentenceWords().IsMatch(body) &&
-            body.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
-                .Count(word => word.Any(char.IsLetter)) >= 3;
-    }
 
     public static ChatLinePrefix Recognize(string text)
     {
@@ -94,23 +108,58 @@ public static partial class ChatLinePrefixRecognizer
             if (name.Length > 0) return new(ChatLinePrefixKind.Player, name, body);
         }
 
-        match = DamagedVoiceWheel().Match(text);
-        if (match.Success && HeroNames.Contains(match.Groups["hero"].Value.Trim()))
+        if (RecognizeWheelVariant(text) is { } wheel) return wheel;
+
+        if (MissingOpeningBracket().IsMatch(text))
             return new(ChatLinePrefixKind.Ambiguous, null, text);
 
-        if (MissingOpeningBracket().IsMatch(text) ||
-            (MissingBrackets().IsMatch(text) && !TimeOrScore().IsMatch(text)))
+        if (!SystemMessageFilter.TryIsCompleteSystemEvent(text, out bool isSystem))
             return new(ChatLinePrefixKind.Ambiguous, null, text);
+        if (isSystem) return new(ChatLinePrefixKind.System, null, text);
 
-        if (SystemMessageFilter.IsCompleteSystemEvent(text)) return new(ChatLinePrefixKind.System, null, text);
+        if (MissingBrackets().IsMatch(text) && !TimeOrScore().IsMatch(text))
+            return new(ChatLinePrefixKind.Ambiguous, null, text);
 
         match = StrongResidual().Match(text);
-        if (match.Success) return new(ChatLinePrefixKind.StrongResidual, null, text[match.Length..]);
+        if (match.Success) return new(ChatLinePrefixKind.StrongResidual, null, text[match.Length..],
+            IsParenthesisResidual: text[0] is ')' or '）');
 
         match = BareColon().Match(text);
         if (match.Success) return new(ChatLinePrefixKind.BareColon, null, text[match.Length..]);
 
         var kind = UnparsedDelimiter().IsMatch(text) ? ChatLinePrefixKind.Ambiguous : ChatLinePrefixKind.None;
         return new(kind, null, text);
+    }
+
+    private static ChatLinePrefix? RecognizeWheelVariant(string text)
+    {
+        var match = WheelVariantPrefix().Match(text);
+        if (!match.Success) return null;
+
+        string action = text[match.Length..].TrimStart();
+        if (action.Length == 0) return null;
+        if (action[0] is ':' or '：') return new(ChatLinePrefixKind.Ambiguous, null, text);
+
+        string name = match.Groups["name"].Value.Trim();
+        if (name.Length == 0 || SystemNames.Contains(name))
+            return new(ChatLinePrefixKind.Ambiguous, null, text);
+
+        bool bracketed = match.Groups["open"].Success && match.Groups["close"].Success;
+        string hero = match.Groups["hero"].Value.Trim();
+        bool knownHero = HeroNames.Contains(hero);
+        if (bracketed && knownHero) return new(ChatLinePrefixKind.VoiceWheel, $"{name} ({hero})", action);
+        bool matchesAction;
+        try
+        {
+            matchesAction = action[0] is >= '\u4e00' and <= '\u9fff'
+                ? WheelAction().IsMatch(ChineseWheelSpacing().Replace(action, ""))
+                : ClassicEnglishWheelAction().IsMatch(action);
+        }
+        catch (RegexMatchTimeoutException) { return new(ChatLinePrefixKind.Ambiguous, null, text); }
+        if (!matchesAction || (!bracketed && name.Split((char[]?)null,
+            StringSplitOptions.RemoveEmptyEntries).Length > 3)) return null;
+        return knownHero
+            ? new(ChatLinePrefixKind.VoiceWheel, $"{name} ({hero})", action)
+            : new(ChatLinePrefixKind.Ambiguous, null, text);
     }
 }

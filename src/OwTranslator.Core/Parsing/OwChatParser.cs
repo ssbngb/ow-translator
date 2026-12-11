@@ -2,9 +2,14 @@ using OwTranslator.Core.Models;
 
 namespace OwTranslator.Core.Parsing;
 
+internal enum ChatParseMode { Game, Demo, Sandbox }
+
 public static class OwChatParser
 {
-    public static ParsedMessage? Parse(MergedChatLine line, FilterSettings settings)
+    public static ParsedMessage? Parse(MergedChatLine line, FilterSettings settings) =>
+        Parse(line, settings, ChatParseMode.Game);
+
+    internal static ParsedMessage? Parse(MergedChatLine line, FilterSettings settings, ChatParseMode mode)
     {
         var row = line.Line;
         var prefix = line.Prefix;
@@ -21,20 +26,27 @@ public static class OwChatParser
             ChatLinePrefixKind.System => !settings.EnableSystemFilter,
             ChatLinePrefixKind.Player => enabled,
             ChatLinePrefixKind.Ambiguous => playerChannel && enabled,
-            ChatLinePrefixKind.StrongResidual => enabled && language.HasSubstantiveForeignText
-                && (row.Channel != ChatChannel.SystemAlert || !settings.EnableSystemFilter),
-            ChatLinePrefixKind.BareColon => !line.HadSameColorAdjacentPrev && enabled
-                && row.Channel != ChatChannel.SystemAlert && language.HasSubstantiveForeignText,
-            ChatLinePrefixKind.None => !line.HadSameColorAdjacentPrev && playerChannel && enabled
-                && row.ChannelConfidence >= settings.HighChannelConfidence && language.HasSubstantiveForeignText,
+            ChatLinePrefixKind.StrongResidual => mode != ChatParseMode.Sandbox && enabled && language.HasSubstantiveForeignText
+                && (row.Channel != ChatChannel.SystemAlert || !settings.EnableSystemFilter)
+                && (!prefix.IsParenthesisResidual || !settings.EnableSystemFilter),
+            ChatLinePrefixKind.BareColon => false,
+            ChatLinePrefixKind.None => enabled && language.HasSubstantiveForeignText &&
+                (mode == ChatParseMode.Sandbox || mode == ChatParseMode.Demo && playerChannel &&
+                    !line.HadSameColorAdjacentPrev && row.ChannelConfidence >= settings.HighChannelConfidence),
             _ => false
         };
 
         if (!keep) return null;
-        var status = prefix.Kind != ChatLinePrefixKind.Ambiguous && language.HasSubstantiveForeignText
+        bool localOnly = prefix.Kind is ChatLinePrefixKind.Ambiguous or ChatLinePrefixKind.System or ChatLinePrefixKind.VoiceWheel
+            || prefix.IsParenthesisResidual;
+        var status = !localOnly && language.HasSubstantiveForeignText
             ? MessageStatus.Pending : MessageStatus.SkippedLocal;
         return new(prefix.SenderName, prefix.Body, row.Channel, language.Language, status)
         {
+            PlayerRowAnchor = prefix.Kind == ChatLinePrefixKind.Player ? line.FirstRowBounds : default,
+            ClosingBracketResidualAnchor = prefix.Kind == ChatLinePrefixKind.StrongResidual && !prefix.IsParenthesisResidual
+                ? line.FirstRowBounds : default,
+            HasWrappedBody = line.HasWrappedBody,
             IsAiContextEligible = !line.HasUncertainContinuation && prefix.Kind == ChatLinePrefixKind.Player && playerChannel &&
                 ChatLinePrefixRecognizer.Recognize(prefix.Body).Kind == ChatLinePrefixKind.None
         };

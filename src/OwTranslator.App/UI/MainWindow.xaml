@@ -106,7 +106,7 @@
                         <Border x:Name="DemoWarningBanner" Visibility="Collapsed" Margin="0,0,0,14" Padding="14,10" CornerRadius="12"
                                 Background="{DynamicResource BannerDemoBgBrush}" BorderBrush="{DynamicResource BannerDemoBorderBrush}" BorderThickness="1">
                             <TextBlock Foreground="{DynamicResource BannerDemoTextBrush}" FontSize="12.5" FontWeight="Medium" TextWrapping="Wrap"
-                                       Text="演示模式已开启：选区内识别到的任意屏幕文字均将按当前设置发往远端翻译服务" />
+                                       Text="演示模式已开启：选区内符合翻译条件的屏幕文字会按当前设置发往远端翻译服务" />
                         </Border>
 
                         <Border x:Name="NoSpaceWarningBanner" Visibility="Collapsed" Margin="0,0,0,14" Padding="14,10" CornerRadius="12"
@@ -535,7 +535,7 @@
                                 </WrapPanel>
                                 <Border Style="{StaticResource FullDivider}" />
                                 <CheckBox x:Name="FilterSystemCheck" Style="{StaticResource SwitchCheckBox}" Margin="16,12"
-                                          Content="过滤系统提示与语音轮盘（如切换英雄，绝不误伤玩家手打句）" />
+                                          Content="过滤系统提示与语音轮盘（取消后仍不外发翻译或用作 AI 上下文）" />
                                 <Border Style="{StaticResource FullDivider}" />
                                 <CheckBox x:Name="FilterSelfEchoCheck" Style="{StaticResource SwitchCheckBox}" Margin="16,12"
                                           Content="屏蔽自己刚发出的回话（开启主播保护模式建议关闭）" />

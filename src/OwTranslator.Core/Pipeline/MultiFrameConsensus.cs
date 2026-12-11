@@ -1,4 +1,3 @@
-using System.Text;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Parsing;
 
@@ -123,7 +122,7 @@ public sealed class MultiFrameConsensus
                 Candidate candidate = pending[match];
                 next.Add(candidate with
                 {
-                    Confirmed = candidate.Confirmed ?? row,
+                    Confirmed = candidate.Confirmed ?? Confirm(row, candidate.Evidence),
                     ConfirmationSettings = settings,
                     VisibleIndex = i
                 });
@@ -133,7 +132,7 @@ public sealed class MultiFrameConsensus
             AddBetweenAnchors(pending.Count, visible.Count);
             pending = next;
             var results = PublishConfirmedPrefix(settings, out int lastPublishedEnd);
-            Timeline.RememberVisiblePrefix(visible, Math.Max(known, lastPublishedEnd));
+            Timeline.RememberVisiblePrefix(visible, Math.Max(known, lastPublishedEnd), known == 0 ? results.Count : 0);
             deferredObservation = pending.Any(c => c.Confirmed != null) ? visible.ToArray() : null;
             return results;
 
@@ -155,7 +154,8 @@ public sealed class MultiFrameConsensus
     {
         var results = PublishConfirmedPrefix(settings, out int lastPublishedEnd);
         if (lastPublishedEnd > 0 && deferredObservation != null)
-            Timeline.RememberVisiblePrefix(deferredObservation, lastPublishedEnd);
+            Timeline.RememberVisiblePrefix(deferredObservation, lastPublishedEnd,
+                Timeline.LastObservationAmbiguous ? results.Count : 0);
         if (pending.Count == 0) deferredObservation = null;
         return results;
     }
@@ -182,34 +182,28 @@ public sealed class MultiFrameConsensus
     private bool IsCurrent(CaptureFrame frame) =>
         frame.CaptureGeneration == generation && frame.TimelineEpoch == Timeline.TimelineEpoch;
 
+    private static ParsedMessage Confirm(ParsedMessage row, ParsedMessage earlier) =>
+        row.Channel == earlier.Channel ? row : row with
+        {
+            Channel = row.Channel == ChatChannel.Unknown ? earlier.Channel : row.Channel,
+            IsAiContextEligible = false
+        };
+
     private int FindEvidence(ParsedMessage row, int start)
     {
-        int nearMatch = -1;
+        int sameSlotMatch = -1, nearMatch = -1;
         for (int i = start; i < pending.Count; i++)
         {
             ParsedMessage earlier = pending[i].Evidence;
-            if (earlier.Channel != row.Channel || earlier.SenderName != row.SenderName ||
-                earlier.Status != row.Status) continue;
-            if (earlier.Body == row.Body || pending[i].Confirmed?.Body == row.Body) return i;
-            if (pending[i].Confirmed == null && nearMatch < 0 && IsOcrVariant(earlier.Body, row.Body)) nearMatch = i;
+            if (earlier.SenderName != row.SenderName || earlier.Status != row.Status) continue;
+            var confirmed = pending[i].Confirmed;
+            if (OcrRowMatch.Exact(earlier, row) || confirmed != null && OcrRowMatch.Exact(confirmed, row)) return i;
+            if (sameSlotMatch < 0 && OcrRowMatch.SamePlayerSlot(earlier, row) &&
+                (earlier.Channel == row.Channel || OcrRowMatch.IsKnownPlayerChannelAndUnknown(earlier.Channel, row.Channel)) &&
+                OcrRowMatch.Normalize(earlier.Body) == OcrRowMatch.Normalize(row.Body)) sameSlotMatch = i;
+            if (earlier.Channel == row.Channel && confirmed == null && nearMatch < 0 &&
+                OcrRowMatch.IsOneLetterEdit(earlier.Body, row.Body)) nearMatch = i;
         }
-        return nearMatch;
-    }
-
-    // Canonical decomposition exposes individual Hangul Jamo. Allow one letter
-    // edit for strings of at least eight decomposed scalars. Numbers and
-    // punctuation remain significant, and sender names must always match exactly.
-    private static bool IsOcrVariant(string first, string second)
-    {
-        Rune[] a = first.Normalize(NormalizationForm.FormD).EnumerateRunes().ToArray();
-        Rune[] b = second.Normalize(NormalizationForm.FormD).EnumerateRunes().ToArray();
-        if (a.AsSpan().SequenceEqual(b)) return true;
-        if (Math.Min(a.Length, b.Length) < 8 || Math.Abs(a.Length - b.Length) > 1) return false;
-        if (a.Length > b.Length) (a, b) = (b, a);
-        int i = 0;
-        while (i < a.Length && a[i] == b[i]) i++;
-        if (!Rune.IsLetter(b[i])) return false;
-        if (a.Length < b.Length) return a.AsSpan(i).SequenceEqual(b.AsSpan(i + 1));
-        return Rune.IsLetter(a[i]) && a.AsSpan(i + 1).SequenceEqual(b.AsSpan(i + 1));
+        return sameSlotMatch >= 0 ? sameSlotMatch : nearMatch;
     }
 }

@@ -77,6 +77,29 @@ public sealed class AppRuntimeHostTests : IDisposable
     }
 
     [Fact]
+    public async Task SandboxTranslatesTypedPlainTextAndKeepsUncertainPrefixesLocal()
+    {
+        host.UpsertGlossaryEntry(new("hold the point", "守住目标点", DetectedLanguage.English, DetectedLanguage.Chinese));
+        var result = await host.SandboxTranslateAsync("hold the point");
+        Assert.Null(result.Parsed?.SenderName);
+        Assert.Equal(new TranslationResult("守住目标点", ProviderId.LocalGlossary), result.Translation);
+        Assert.Null((await host.SandboxTranslateAsync("Kim]: hold the point")).Translation);
+        Assert.Null((await host.SandboxTranslateAsync("]: hold the point")).Translation);
+        host.UpdateConfig(host.Config with { Filters = new() { EnableSystemFilter = false } });
+        var system = await host.SandboxTranslateAsync("[System]: hold the point");
+        Assert.Equal(MessageStatus.SkippedLocal, system.Parsed?.Status);
+        Assert.Null(system.Translation);
+    }
+
+    [Fact]
+    public async Task SandboxRejectsMultipleOcrLikeLinesBeforeSendingAnyBody()
+    {
+        var result = await host.SandboxTranslateAsync("hold the point\n[PrivateNick]: follow me");
+        Assert.Null(result.Parsed);
+        Assert.Null(result.Translation);
+    }
+
+    [Fact]
     public async Task CalibrationsPersistIndependentlyAndSettingsReachLiveServices()
     {
         host.SaveGameCaptureAnchor(new(-90, 110, 40, 30));
@@ -136,6 +159,89 @@ public sealed class AppRuntimeHostTests : IDisposable
     }
 
     [Fact]
+    public async Task BrieflyMissingGameWindowPreservesHistoryWhenTheSameProcessReturns()
+    {
+        host.UpsertGlossaryEntry(new("hold the point", "守住目标点", DetectedLanguage.English, DetectedLanguage.Chinese));
+        engine.Text = "[Kim]: hold the point";
+        Assert.NotNull((await host.SandboxTranslateAsync(engine.Text)).Translation);
+        host.StartMonitoring();
+        await Until(() => host.VisibleLines.Count == 1);
+        var original = Assert.Single(host.VisibleLines);
+        long generation = host.Status.CaptureGeneration;
+
+        game.WindowVisible = false;
+        await Until(() => host.Status.MonitoringState == MonitoringState.WaitingForGame);
+        Assert.Equal(original.TimelineEpoch, host.Status.TimelineEpoch);
+        Assert.True(host.Status.CaptureGeneration > generation);
+        Assert.Equal(original, Assert.Single(host.VisibleLines));
+
+        int calls = Volatile.Read(ref engine.Calls);
+        game.WindowVisible = true;
+        await Until(() => Volatile.Read(ref engine.Calls) > calls);
+        Assert.Equal(original, Assert.Single(host.History).Message);
+        Assert.Equal(original, Assert.Single(host.VisibleLines));
+    }
+
+    [Fact]
+    public async Task TemporarilyUnknownClientSizeDoesNotReplayTheSameChatAfterRestore()
+    {
+        host.UpsertGlossaryEntry(new("hold the point", "守住目标点", DetectedLanguage.English, DetectedLanguage.Chinese));
+        engine.Text = "[Kim]: hold the point";
+        Assert.NotNull((await host.SandboxTranslateAsync(engine.Text)).Translation);
+        var originalWindow = game.Window;
+        host.StartMonitoring();
+        await Until(() => host.VisibleLines.Count == 1);
+        var original = Assert.Single(host.VisibleLines);
+
+        game.Window = originalWindow with { ClientRect = new(-100, 100, 900, 600) };
+        await Until(() => host.Status.PauseReason == CaptureStatus.ClientSizeChanged);
+        Assert.Equal(original.TimelineEpoch, host.Status.TimelineEpoch);
+        Assert.Equal(original, Assert.Single(host.VisibleLines));
+
+        int calls = Volatile.Read(ref engine.Calls);
+        game.Window = originalWindow;
+        await Until(() => Volatile.Read(ref engine.Calls) > calls);
+        Assert.Equal(original, Assert.Single(host.History).Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SameProcessAnchorTransitionKeepsTheCommittedChat(bool temporarilyOutsideDesktop)
+    {
+        host.UpdateConfig(host.Config.WithCaptureAnchor(new(35, 45, 40, 20, 900, 700)));
+        host.UpsertGlossaryEntry(new("hold the point", "守住目标点", DetectedLanguage.English, DetectedLanguage.Chinese));
+        engine.Text = "[Kim]: hold the point";
+        var originalWindow = game.Window with { ProcessStartedAtUtcTicks = 100 };
+        game.Window = originalWindow;
+        host.StartMonitoring();
+        await Until(() => host.VisibleLines.Count == 1);
+        var original = Assert.Single(host.VisibleLines);
+        long generation = host.Status.CaptureGeneration;
+
+        game.Window = temporarilyOutsideDesktop
+            ? originalWindow with { ClientRect = new(3000, 100, 800, 600) }
+            : originalWindow with { ClientRect = new(620, 50, 900, 700), ProcessStartedAtUtcTicks = 0 };
+        if (temporarilyOutsideDesktop)
+            await Until(() => host.Status.PauseReason == CaptureStatus.InvalidSelection);
+        else
+            await Until(() => host.CurrentCaptureRect == new PhysicalRect(655, 95, 40, 20));
+        Assert.Equal(original.TimelineEpoch, host.Status.TimelineEpoch);
+        Assert.True(host.Status.CaptureGeneration > generation);
+        Assert.Equal(original, Assert.Single(host.VisibleLines));
+
+        int calls = Volatile.Read(ref engine.Calls);
+        game.Window = originalWindow;
+        if (temporarilyOutsideDesktop) host.NotifyDisplayChanged();
+        await Until(() => host.CurrentCaptureRect == new PhysicalRect(-90, 112, 20, 10) &&
+            Volatile.Read(ref engine.Calls) > calls);
+        capture.Blue = 249;
+        await Until(() => Volatile.Read(ref engine.Calls) >= calls + 2);
+        Assert.Equal(original, Assert.Single(host.History).Message);
+        Assert.Equal(original, Assert.Single(host.VisibleLines));
+    }
+
+    [Fact]
     public async Task RestoringGameResumesCaptureButPreservesManualPause()
     {
         host.StartMonitoring();
@@ -161,10 +267,12 @@ public sealed class AppRuntimeHostTests : IDisposable
         host.StartMonitoring();
         await Until(() => host.CurrentCaptureRect == new PhysicalRect(-90, 112, 20, 10));
         long initialEpoch = host.Status.TimelineEpoch;
+        long initialGeneration = host.Status.CaptureGeneration;
         game.Window = game.Window with { ClientRect = new(620, 50, 900, 700) };
         host.NotifyDisplayChanged();
         await Until(() => host.CurrentCaptureRect == new PhysicalRect(655, 95, 40, 20));
-        Assert.Equal(initialEpoch + 1, host.Status.TimelineEpoch);
+        Assert.Equal(initialEpoch, host.Status.TimelineEpoch);
+        Assert.True(host.Status.CaptureGeneration > initialGeneration);
         Assert.Equal(MonitoringState.Monitoring, host.Status.MonitoringState);
         game.Window = game.Window with { ClientRect = new(-100, 100, 1000, 700) };
         await Until(() => host.Status.PauseReason == CaptureStatus.ClientSizeChanged);
@@ -348,6 +456,20 @@ public sealed class AppRuntimeHostTests : IDisposable
     }
 
     [Fact]
+    public async Task LocalWheelDoesNotChangeAutomaticReplyLanguage()
+    {
+        host.UpdateConfig(host.Config with { Filters = host.Config.Filters with { EnableSystemFilter = false } });
+        host.UpsertGlossaryEntry(new("hold the point", "守住目标点", DetectedLanguage.English, DetectedLanguage.Chinese));
+        engine.Text = "[Lee]: hold the point";
+        engine.SecondRow = "[Kim] (아나): 지원이 필요합니다";
+        host.StartMonitoring();
+        await Until(() => host.History.Count == 1);
+        host.StopMonitoring();
+        Assert.Equal(DetectedLanguage.English, host.ReplyBar.Snapshot.AutoTarget);
+        Assert.Equal("hold the point", Assert.Single(host.History).Message.Body);
+    }
+
+    [Fact]
     public async Task ReplyIntersectionImmediatelyCancelsAnOcrInFlightInDemoMode()
     {
         host.SaveDemoCaptureRect(new(-60, 5, 20, 10));
@@ -381,11 +503,12 @@ public sealed class AppRuntimeHostTests : IDisposable
     private sealed class Game : IGameWindowLocator
     {
         internal volatile GameWindowInfo Window = new(11, 22, new(-100, 100, 800, 600), false);
+        internal volatile bool WindowVisible = true;
         internal int FindCalls;
-        public GameWindowInfo Find()
+        public GameWindowInfo? Find()
         {
             Interlocked.Increment(ref FindCalls);
-            return Window;
+            return WindowVisible ? Window : null;
         }
         public ForegroundState GetForegroundState(nint game, nint reply) => ForegroundState.GameForeground;
     }
@@ -409,6 +532,7 @@ public sealed class AppRuntimeHostTests : IDisposable
     private sealed class Engine : IOcrEngine
     {
         internal string Text = "[Kim]: hold";
+        internal string? SecondRow;
         internal bool Hang;
         internal int Calls;
         internal CancellationToken Token;
@@ -419,7 +543,8 @@ public sealed class AppRuntimeHostTests : IDisposable
             Token = cancellationToken;
             Interlocked.Increment(ref Calls);
             if (Hang) await Task.Delay(Timeout.Infinite, cancellationToken);
-            return [new(Text, new(0, 0, 1, 1))];
+            RectD bounds = new(0, 0, 1, 1);
+            return SecondRow is { } second ? [new(Text, bounds), new(second, bounds)] : [new(Text, bounds)];
         }
     }
 

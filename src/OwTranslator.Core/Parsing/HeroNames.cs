@@ -63,8 +63,10 @@ internal static class HeroNames
         "Wuyang", "无漾", "無漾", "우양", "ウーヤン",
         "Zarya", "查莉娅", "札莉雅", "자리야", "ザリア",
         "Zenyatta", "禅雅塔", "禪亞塔", "젠야타", "ゼニヤッタ",
-        // Common unaccented OCR spellings of official names.
+        // Common unaccented and punctuation OCR spellings of official names.
         "Lucio", "Torbjorn",
+        "Soldier 76", "Soldier:76", "士兵:76", "士兵: 76", "士兵 76", "솔저 76", "솔저:76",
+        "D Va", "DVA", "WreckingBall", "JunkerQueen", "JetpackCat",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     internal static bool Contains(string name) => Names.Contains(name);

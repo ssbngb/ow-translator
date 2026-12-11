@@ -6,7 +6,10 @@ using System.Collections.Immutable;
 namespace OwTranslator.Core.Pipeline;
 
 /// <summary>Stamp captured pixels with this permit's generations and the coordinator's NowMs.</summary>
-public sealed record CapturePermit(object Engine, long CaptureGeneration, long TimelineEpoch, CancellationToken CancellationToken);
+public sealed record CapturePermit(object Engine, long CaptureGeneration, long TimelineEpoch, CancellationToken CancellationToken)
+{
+    internal bool DemoMode { get; init; }
+}
 public sealed record PipelineCommit(CommitResult Commit, Task<ChatMessage> Completion);
 
 public sealed class PipelineCoordinator : IDisposable
@@ -113,7 +116,7 @@ public sealed class PipelineCoordinator : IDisposable
                 if (selectedEngine != null && !ReferenceEquals(selectedEngine, engine))
                     invalidated = InvalidateCapture();
                 selectedEngine = engine;
-                permit = new(engine, CaptureGeneration, TimelineEpoch, captureCts.Token);
+                permit = new(engine, CaptureGeneration, TimelineEpoch, captureCts.Token) { DemoMode = conditions.DemoMode };
             }
         }
         cancelAndDispose(invalidated);
@@ -154,7 +157,8 @@ public sealed class PipelineCoordinator : IDisposable
         ParsedMessage[] visible;
         try
         {
-            visible = LineMerger.Merge(lines).Select(line => OwChatParser.Parse(line, filters)).OfType<ParsedMessage>().ToArray();
+            var mode = permit.DemoMode ? ChatParseMode.Demo : ChatParseMode.Game;
+            visible = LineMerger.Merge(lines).Select(line => OwChatParser.Parse(line, filters, mode)).OfType<ParsedMessage>().ToArray();
         }
         catch
         {

@@ -31,13 +31,13 @@ public sealed class OcrPatrolTests : IDisposable
         internal CaptureStatus Status = CaptureStatus.Captured;
         internal Action? DuringCapture;
         internal int Calls;
+        internal byte[] Pixels = [248, 189, 56, 0, 248, 189, 56, 0, 248, 189, 56, 0, 248, 189, 56, 0];
         public ScreenCaptureResult Capture(CaptureSelection selection, long generation, long epoch)
         {
             Calls++;
             DuringCapture?.Invoke();
             if (Status != CaptureStatus.Captured) return new(Status);
-            byte[] pixels = [248, 189, 56, 0, 248, 189, 56, 0, 248, 189, 56, 0, 248, 189, 56, 0];
-            return new(Status, new(4, 1, 16, pixels, nowMs(), generation, epoch));
+            return new(Status, new(4, 1, 16, Pixels, nowMs(), generation, epoch));
         }
     }
 
@@ -45,18 +45,63 @@ public sealed class OcrPatrolTests : IDisposable
     {
         public OcrEngineState State => OcrEngineState.Ready;
         internal bool Drop;
+        internal string Text = "[Kim]: hold the point";
         public Task<IReadOnlyList<OcrLine>> RecognizeAsync(CaptureFrame frame, double scaleOverride = 0,
             CancellationToken cancellationToken = default) => Drop ? throw new OcrFrameDroppedException() :
-            Task.FromResult<IReadOnlyList<OcrLine>>([new("hold the point", new(0.1, 0, 3.9, 1))]);
+            Task.FromResult<IReadOnlyList<OcrLine>>([new(Text, new(0.1, 0, 3.9, 1))]);
     }
 
     [Fact]
-    public async Task UnprefixedLineIsParsedFromOriginalChannelPixelsAndCommittedOnlyOnConfirmation()
+    public async Task NeutralOcrPixelsCanConfirmAValidPlayerRowAndOcclusionDoesNotReplayIt()
+    {
+        var game = selection with { DemoMode = false };
+        var teamPixels = capturer.Pixels;
+        byte[] neutralPixels = [200, 200, 200, 0, 200, 200, 200, 0, 200, 200, 200, 0, 200, 200, 200, 0];
+        Assert.Empty((await patrol.TickAsync(game, new())).Commits);
+        capturer.Pixels = neutralPixels;
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var first = Assert.Single((await patrol.TickAsync(game, new())).Commits);
+        Assert.Equal(ChatChannel.Team, first.Commit.Message.Channel);
+        Assert.False(first.Commit.Message.IsAiContextEligible);
+        await first.Completion;
+
+        capturer.Status = CaptureStatus.Occluded;
+        Assert.Equal(CaptureStatus.Occluded, (await patrol.TickAsync(game, new())).CaptureStatus);
+        capturer.Status = CaptureStatus.Captured;
+        capturer.Pixels = teamPixels;
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        Assert.Empty((await patrol.TickAsync(game, new())).Commits);
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        Assert.Empty((await patrol.TickAsync(game, new())).Commits);
+        Assert.Equal(first.Commit.Message.Seq, Assert.Single(pipeline.Messages).Seq);
+    }
+
+    [Fact]
+    public async Task OnlyDemoConfirmsHighConfidenceDesktopTextWithoutAPrefix()
+    {
+        engine.Text = "hold the point";
+        Assert.Empty((await patrol.TickAsync(selection with { DemoMode = false }, new())).Commits);
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        Assert.Empty((await patrol.TickAsync(selection with { DemoMode = false }, new())).Commits);
+
+        pipeline.InvalidateCaptureGeneration();
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        Assert.Empty((await Tick()).Commits);
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var committed = await Assert.Single((await Tick()).Commits).Completion;
+        Assert.Null(committed.SenderName);
+        Assert.Equal("hold the point", committed.Body);
+        Assert.False(committed.IsAiContextEligible);
+    }
+
+    [Fact]
+    public async Task PrefixedLineIsParsedFromOriginalChannelPixelsAndCommittedOnlyOnConfirmation()
     {
         Assert.Empty((await Tick()).Commits);
         clock.Advance(TimeSpan.FromMilliseconds(250));
         var committed = Assert.Single((await Tick()).Commits);
         Assert.Equal(ChatChannel.Team, (await committed.Completion).Channel);
+        Assert.Equal("Kim", Assert.Single(pipeline.Messages).SenderName);
         Assert.Equal("hold the point", Assert.Single(pipeline.Messages).Body);
         long oldEpoch = pipeline.TimelineEpoch;
         long oldGeneration = pipeline.CaptureGeneration;
