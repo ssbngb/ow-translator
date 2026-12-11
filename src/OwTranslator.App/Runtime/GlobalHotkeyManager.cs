@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -53,7 +52,7 @@ public sealed class GlobalHotkeyManager : IDisposable
             };
             if (flag == 0 || (modifiers & flag) != 0)
             {
-                error = $"Invalid or repeated modifier '{parts[i]}' in '{text}'.";
+                error = "快捷键修饰键无效或重复。";
                 return false;
             }
             modifiers |= flag;
@@ -61,7 +60,14 @@ public sealed class GlobalHotkeyManager : IDisposable
         uint key = ParseVirtualKey(parts[^1]);
         if (key is 0 or 0x7b)
         {
-            error = key == 0x7b ? "F12 is reserved by Windows for the debugger." : $"Unsupported key in '{text}'.";
+            error = key == 0x7b ? "F12 由 Windows 保留。" : "不支持此快捷键。";
+            return false;
+        }
+        if ((modifiers == Alt && key is >= '1' and <= '9') ||
+            (modifiers is Control or Shift && key == 0x09) ||
+            (modifiers == 0 && key is 0x08 or 0x09 or 0x0d or 0x1b or 0x2e))
+        {
+            error = "该按键组合由回话条或快捷键录入器保留。";
             return false;
         }
         chord = new(modifiers, key);
@@ -89,6 +95,32 @@ public sealed class GlobalHotkeyManager : IDisposable
     // The ID belongs to the chord, so swapping actions needs no unregister/register gap.
     private static int Id(HotkeyChord chord) => 0x2000 + (int)((chord.Modifiers << 8) | chord.VirtualKey);
 
+    internal static string FormatChord(HotkeyChord chord)
+    {
+        string key = chord.VirtualKey switch
+        {
+            >= 0x70 and <= 0x87 => $"F{chord.VirtualKey - 0x70 + 1}",
+            >= 'A' and <= 'Z' or >= '0' and <= '9' => ((char)chord.VirtualKey).ToString(),
+            0x1b => "Esc", 0x09 => "Tab", 0x0d => "Enter", 0x20 => "Space", 0x21 => "PageUp",
+            0x22 => "PageDown", 0x23 => "End", 0x24 => "Home", 0x25 => "Left", 0x26 => "Up",
+            0x27 => "Right", 0x28 => "Down", 0x2d => "Insert", 0x2e => "Delete", 0x08 => "Backspace",
+            _ => ""
+        };
+        if (key.Length == 0) return key;
+        string prefix = ((chord.Modifiers & Control) != 0 ? "Ctrl+" : "") +
+            ((chord.Modifiers & Alt) != 0 ? "Alt+" : "") + ((chord.Modifiers & Shift) != 0 ? "Shift+" : "") +
+            ((chord.Modifiers & Win) != 0 ? "Win+" : "");
+        return prefix + key;
+    }
+
+    internal string? ActiveBinding(HotkeyAction action)
+    {
+        CheckThread();
+        foreach (var chord in registered)
+            if (actions.TryGetValue(Id(chord), out var active) && active == action) return FormatChord(chord);
+        return null;
+    }
+
     public bool IsFullyBound(HotkeySettings settings)
     {
         CheckThread();
@@ -111,7 +143,7 @@ public sealed class GlobalHotkeyManager : IDisposable
             if (!TryParse(binding.Text, out var chord, out error)) return false;
             if (!requested.TryAdd(chord, binding))
             {
-                error = $"'{binding.Text}' is assigned to both {requested[chord].Action} and {binding.Action}.";
+                error = $"快捷键「{binding.Text}」重复，请为每项操作选择不同的组合。";
                 return false;
             }
         }
@@ -124,7 +156,7 @@ public sealed class GlobalHotkeyManager : IDisposable
             if (code != 0)
             {
                 foreach (var staged in added) Release(staged);
-                error = $"Cannot register '{binding.Text}' for {binding.Action} ({code}): {new Win32Exception(code).Message}";
+                error = $"无法注册快捷键「{binding.Text}」，可能已被 Windows 或其他应用占用（错误 {code}）。";
                 error += DescribeBindings();
                 return false;
             }
@@ -154,7 +186,7 @@ public sealed class GlobalHotkeyManager : IDisposable
                 retirementFailed = true;
                 continue;
             }
-            error = $"Could not release the previous hotkey ({code}): {new Win32Exception(code).Message}";
+            error = $"无法释放原快捷键（错误 {code}）。";
             foreach (var staged in added) Release(staged);
             foreach (var previous in released)
             {
@@ -165,7 +197,7 @@ public sealed class GlobalHotkeyManager : IDisposable
                 {
                     actions.Remove(id);
                     boundSettings = null;
-                    error += $" Restoring hotkey 0x{id:X} failed ({restore}).";
+                    error += $" 无法恢复快捷键「{FormatChord(previous)}」（错误 {restore}）。";
                 }
             }
             error += DescribeBindings();

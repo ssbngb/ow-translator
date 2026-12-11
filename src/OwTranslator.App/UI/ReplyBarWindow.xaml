@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ui="clr-namespace:OwTranslator.App.UI"
         Title="OW Translator Reply"
-        PreviewKeyDown="Window_PreviewKeyDown"
+        PreviewKeyDown="Window_PreviewKeyDown" PreviewKeyUp="Window_PreviewKeyUp"
         WindowStyle="None"
         AllowsTransparency="True"
         Background="Transparent"
@@ -26,6 +26,7 @@
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="8" />
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
             <!-- Row 1: Vector Emblem + Apple Segmented Target Pills + Live Status -->
@@ -69,11 +70,16 @@
                 </Grid.ColumnDefinitions>
 
                 <TextBox x:Name="InputBox" Grid.Column="0" FontSize="13.5" Padding="11,6"
-                         TextChanged="InputBox_TextChanged" PreviewKeyDown="InputBox_PreviewKeyDown" />
+                         TextChanged="InputBox_TextChanged" />
 
                 <Button x:Name="SendButton" Grid.Column="2" Style="{StaticResource PrimaryButton}"
                         Padding="16,7" FontSize="13" Content="译并复制" Click="SendButton_Click" />
             </Grid>
+
+            <ScrollViewer x:Name="CalloutScroll" Grid.Row="3" Margin="0,6,0,0" Visibility="Collapsed"
+                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <UniformGrid x:Name="CalloutButtons" Columns="4" VerticalAlignment="Top" />
+            </ScrollViewer>
         </Grid>
     </Border>
 </Window>

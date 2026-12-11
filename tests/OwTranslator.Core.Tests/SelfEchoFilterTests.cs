@@ -123,7 +123,7 @@ public sealed class SelfEchoFilterTests
     [InlineData("Streamer", Reply, Reply, MessageStatus.Pending)]
     [InlineData(null, Reply, Reply, MessageStatus.Pending)]
     [InlineData(" ", Reply, Reply, MessageStatus.Pending)]
-    [InlineData("Kim", "힐좀", "힐좀", MessageStatus.Pending)]
+    [InlineData("Kim", "힐좀", "힐좀", MessageStatus.SuppressedSelfEcho)]
     [InlineData("Kim", "gg", "GG", MessageStatus.Pending)]
     [InlineData("Kim", "c9", "c9", MessageStatus.Pending)]
     [InlineData("Kim", "🎮🎮", "🎮🎮", MessageStatus.Pending)]

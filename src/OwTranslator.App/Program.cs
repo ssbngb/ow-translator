@@ -16,7 +16,7 @@ internal static class Program
         {
             using var instance = new Runtime.SingleInstanceGuard();
             if (!instance.IsFirstInstance) return 0;
-            return App.RunMainWindow();
+            return App.RunMainWindow(args.Contains("--minimized", StringComparer.Ordinal));
         }
         catch (Exception error)
         {

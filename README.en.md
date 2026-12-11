@@ -4,7 +4,7 @@
 
 **Real-time Windows Chat Translator Companion for *Overwatch* International Servers**
 
-Local ZH / EN / KO / JA OCR · Non-Overlapping Click-Through HUD · Zero-Injection Reply Workflow
+Local ZH / EN / KO / JA OCR · 4-Side Click-Through HUD · Zero-Injection Reply Bar & Tactical Callouts
 
 [简体中文](README.md) · **English**
 
@@ -22,11 +22,11 @@ Local ZH / EN / KO / JA OCR · Non-Overlapping Click-Through HUD · Zero-Injecti
 
 ## Screenshots
 
-**Non-overlapping Click-Through HUD & `F6` Reply Bar** — anchors outside the calibrated chat region, preserves player names and channel color bars, and filters system events automatically:
+**Non-overlapping Click-Through HUD & `F6` Reply Bar** — anchors outside the calibrated chat region, preserves player names and channel color bars, and supports optional original-text comparison and tactical callouts:
 
 ![Click-through HUD overlay and F6 reply bar demo](docs/assets/overlay-reply-demo.png)
 
-**Main Companion UI · Live Dark / Light Theme Switching** — runtime telemetry cards and built-in live translation sandbox:
+**Main Companion UI · Live Dark / Light Theme Switching** — runtime telemetry cards, live translation sandbox, and in-memory match history:
 
 | Dark Mode (Default) | Light Mode |
 | :---: | :---: |
@@ -36,12 +36,14 @@ Local ZH / EN / KO / JA OCR · Non-Overlapping Click-Through HUD · Zero-Injecti
 
 ## Highlights
 
-- **4-Language Bidirectional Translation**: Translates incoming **English, Korean, and Japanese** team chat into Simplified Chinese in real time. Press `F6` to open the Reply Bar, translate Chinese into **EN / KO / JA** (auto-matching the last non-Chinese speaker by default), and paste manually in game with `Ctrl+V`.
-- **Non-Overlapping Click-Through HUD**: Anchors **above, below, to the left, or to the right** of the chat box without covering original messages or channel colors. Supports **fit-to-text** or **fixed-width** bars (`180–720 DIP`), automatic side fallback/hiding when space is tight, and idle auto-fade.
-- **Smart Chat Filtering & Consensus**: Focuses on player Team, Match (All), Group, and Whisper channels while filtering hero switches, join/leave notices, and voice wheel lines. Includes wrapped-line merging, multi-frame consensus, and self-echo suppression.
-- **4,480+ Built-in Overwatch Glossary Entries**: Covers all 55 heroes (official names & nicknames), abilities/ultimates, Perks, Korean consonant shorthand (`ㄱㄱ` / `ㅈㅅ` / `ㅅㄱ` / `정치`), and Japanese callouts (`ミリ` / `アンチピック` / `リグル`), with live UI editing and opt-in inline protection for custom terms.
-- **Dual Local OCR & 3 Translation Modes**: Prioritizes isolated-process **OneOCR** on Windows 11 with native **Windows OCR** fallback across Windows 10/11. Supports **zero-key Free mode**, **DeepSeek / OpenAI-compatible AI**, and **Local-Only offline glossary**, plus built-in proxy configuration (`Direct`, `System`, `HTTP`, `SOCKS5`).
-- **Portable & Privacy-First**: Zero DLL injection, zero memory reading, zero simulated input. API keys and custom endpoints are encrypted with current-user Windows DPAPI, and copied replies include Windows clipboard history and cloud-sync exclusion flags.
+- **4-Language Bidirectional Translation**: Translates incoming **English, Korean, and Japanese** chat into Simplified Chinese in real time. Press `F6` to open the Reply Bar, translate Chinese into **EN / KO / JA** (auto-matching the last non-Chinese speaker by default), and paste manually in game with `Ctrl+V`.
+- **Fast & Confident Reply Workflow**: Briefly echoes the copied translation after copying; optional **editable preview confirmation** lets you review or edit the translation before pressing `Enter` a second time to copy. Includes **6 built-in offline tactical callouts** (customize and reorder up to 12; trigger by click or `Alt+5–9` without overwriting typed drafts) plus `Ctrl+Tab` / `Alt+1–4` language switching.
+- **4-Side Non-Overlapping Click-Through HUD**: Choose **Above, Below, Right, or Left** preference with automatic side fallback or hiding so original chat is never covered. Supports **fit-to-text** or **fixed-width** bars (`180–720 DIP`), an optional **original-text subline**, idle auto-fade, and per-resolution capture region memory (up to 16 game client sizes).
+- **In-Memory Match History**: Browse the latest **100** translated messages in the sidebar with keyword search, channel filters, and protected one-click copy for either the original body or translation. Stored strictly in memory and cleared on reset or exit.
+- **Smart Filtering & Consensus**: Focuses on Team, Match (All), Group, and Whisper channels while filtering hero switches, join/leave notices, and voice wheel lines. Includes wrapped-line merging, multi-frame consensus, and self-echo suppression (including short replies when your display name is bound).
+- **4,480+ Built-in Overwatch Glossary Entries**: Covers all 55 heroes (official names & nicknames), abilities/ultimates, Perks, Korean consonant shorthand (`ㄱㄱ` / `ㅈㅅ` / `ㅅㄱ` / `정치`), and Japanese callouts (`ミリ` / `アンチピック` / `リグル`). Supports live UI editing, opt-in inline protection, UTF-8 JSON merge import/export, and single-entry or full built-in reset.
+- **Dual Local OCR & 3 Translation Modes**: Prioritizes isolated-process **OneOCR** on Windows 11 with native **Windows OCR** fallback across Windows 10/11. Supports **zero-key Free mode**, **DeepSeek / OpenAI-compatible AI** (with configurable timeout and optional 60-second short context), and **Local-Only offline glossary**, plus built-in proxy support (`Direct`, `System`, `HTTP`, `SOCKS5`).
+- **Low-Friction Automation & Portable Privacy**: Record hotkeys directly in focused fields (synced to the sidebar and tray tooltip), with optional current-user sign-in startup, start-minimized-to-tray, and automatic game monitoring (respecting manual stops). Zero injection, zero memory reading, zero simulated input, and DPAPI-encrypted credentials.
 
 ---
 
@@ -60,23 +62,27 @@ Download the latest archive from **[GitHub Releases](https://github.com/ssbngb/o
 
 - **Game Display**: Run *Overwatch* in **Borderless Windowed** or **Windowed** mode with standard **SDR** (HDR disabled).
 - **OS**: Windows 11 x64 (verified with both OCR backends); Windows 10 x64 shares the build 19041+ API baseline, with target-machine unpackaged portable verification still pending sign-off.
+- **App Language**: Designed primarily for Simplified Chinese players on international servers (Simplified Chinese UI and incoming translation output).
 
 ### 3. Three Steps to Start
 
 1. **Launch & Review**: Run `OwTranslator.App.exe` and accept the first-launch privacy notice.
-2. **Calibrate Chat Box (`F7`)**: In game (or enable **Demo Mode** on the home page to test any desktop text), press `F7`, drag over the chat box, and confirm. Monitoring starts automatically upon confirmation; game selections follow window movement via client-relative coordinates.
-3. **Read & Reply**: Translations appear outside the chat region. Press **`F6`** → type Chinese and press `Enter` → paste the copied translation in game with `Ctrl+V` and send manually.
+2. **Calibrate Chat Box (`F7`)**: In game (or enable **Demo Mode** on the home page to test any desktop text), press `F7`, drag over the chat box, and confirm. Monitoring starts automatically and saves the region for the current game resolution.
+3. **Read & Reply**: Translations float outside the chat region (and remain searchable in the in-memory **Match History** panel). Press **`F6`** → type Chinese or click a tactical callout → paste the copied translation in game with `Ctrl+V` and send manually.
 
-### Default Hotkeys
+### Hotkeys Reference
 
-All hotkeys can be customized on **Overlay & Filters**, alongside a one-click **Reset to Defaults** button (which preserves your API key, capture region, and custom glossary):
+Global hotkeys can be recorded directly in **Overlay & Filters** (`Backspace` / `Delete` restores the saved binding; sidebar and tray tooltips stay synchronized), with a one-click **Reset to Defaults** button (preserving your API key, capture regions, and custom glossary):
 
-| Default Key | Action | Notes |
-| :---: | :--- | :--- |
-| `F6` | Open Reply Bar | `Enter` to translate & copy; `Esc` cancels anytime (including during translation/copy) |
-| `F7` | Calibrate Chat Region | Select the game chat box (or Demo region); starts monitoring once confirmed |
-| `F8` | Pause / Resume Monitoring | Temporarily suspends capture while keeping history |
-| `F9` | Toggle Translation Overlay | Quickly show or hide the floating HUD |
+| Shortcut | Scope | Action |
+| :---: | :---: | :--- |
+| `F6` | Global (customizable) | Open the Reply Bar |
+| `F7` | Global (customizable) | Calibrate chat region (saved per client resolution; auto-starts monitoring) |
+| `F8` | Global (customizable) | Pause / resume monitoring while keeping current history |
+| `F9` | Global (customizable) | Show / hide the floating translation HUD |
+| `Enter` / `Esc` | Reply Bar | Translate & copy (or preview first, release & press again to copy when confirmation is enabled); `Esc` cancels anytime |
+| `Ctrl+Tab` / `Alt+1–4` | Reply Bar | Cycle target languages or jump directly to Auto / EN / KO / JA |
+| `Alt+5–9` | Reply Bar | Trigger the first 5 tactical callouts (preserving any typed draft) |
 
 > [!TIP]
 > **Streamer Mode ("Hide My Name")**: Because *Overwatch* assigns a random anonymous BattleTag, disable **Self-Echo Suppression** (or leave your display name blank) in **Overlay & Filters** to avoid rare accidental name collisions.
@@ -92,7 +98,7 @@ Switch strategies anytime on the **Translation Engine** page:
 | Mode | Pipeline & Data Recipients | Best For |
 | :--- | :--- | :--- |
 | **Free (`Free`)** | Local glossary → session cache → **Microsoft Bing Web** (`cn.bing.com`) → **MyMemory**; may also try **Google** when a non-direct proxy is set or Google fallback is explicitly enabled. | Zero-config out-of-the-box use (best-effort free chain) |
-| **AI (`Ai`)** | Sends text to your configured OpenAI-compatible endpoint (preset: DeepSeek `deepseek-flash` with thinking disabled by default). With **Allow AI Fallback** enabled, failures can fall back to eligible free providers within the remaining budget. | Highest accuracy, context awareness, and reliability |
+| **AI (`Ai`)** | Uses the configured OpenAI-compatible endpoint (default preset: DeepSeek `deepseek-flash`, thinking disabled by default, timeout defaults to 3500 ms, configurable 1500–8000 ms; optional up-to-3 filtered bodies within 60 s as reference context). Optional fallback uses the remaining request budget. | Natural game-chat phrasing & configurable reliability |
 | **Local Only (`LocalOnly`)** | Exact local glossary matching only. **No remote cache lookup and zero network traffic.** | Offline use or strict zero-egress environments |
 
 ![Translation engine and proxy settings](docs/assets/translation-engine.png)
@@ -126,19 +132,19 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 | Area | Guarantee & Implementation Boundary |
 | :--- | :--- |
 | **Anti-Cheat Boundary** | Uses only standard Windows desktop APIs (BitBlt screen capture, read-only window metadata, external topmost windows, system clipboard). **Zero DLL injection, zero game memory reading, zero graphics API hooking, and zero simulated keyboard/mouse input.**<br>*Disclaimer: These describe how the tool operates; final compliance and enforcement decisions belong solely to the game operator.* |
-| **Local vs. Remote Data** | Screenshots, capture coordinates, and parsed **player sender name fields** stay strictly local. Only stripped **message bodies** and **Reply Bar input** are sent when remote translation is enabled and local glossary/cache misses. Lines with ambiguous or damaged player prefixes stay local. *(Names typed inside free text, e.g. `heal Kim99`, are part of the message body; Demo Mode and the Translation Sandbox follow your active policy.)* |
-| **Credentials & Diagnostics** | API keys, custom API endpoints, and unreadable configuration backups are encrypted with current-user **Windows DPAPI** in `%AppData%\OWTranslator\config.json`. If a custom endpoint cannot be decrypted, AI dispatch is hard-blocked to prevent sending keys to the default endpoint. Diagnostics record only redacted `Host`, allowlisted `Path`, `HTTP Status`, and elapsed milliseconds—**never chat text, query strings, keys, tokens, or cookies**. |
-| **Reply Clipboard Privacy** | Copied replies carry Windows exclusion flags for clipboard history, cloud sync, and clipboard monitors (DWORD `0`), while remaining ready for manual `Ctrl+V` pasting. |
+| **Local vs. Remote Data** | Screenshots, capture coordinates, the 100-item in-memory match history, and parsed **player sender name fields** stay local (history is never written to disk and clears on reset or exit). Remote services receive stripped message bodies or Reply Bar input. Incoming AI requests can optionally include up to 3 filtered message bodies from the same timeline within the last 60 seconds (enabled after privacy consent on fresh installs; existing users upgrading from prior versions keep single-message requests until opted in; damaged prefixes, ambiguous continuations, system messages, and matched reply echoes are excluded). Names typed in the body are still part of the body. |
+| **Credentials, Files & Registry** | API keys, custom API endpoints, and unreadable configuration backups are encrypted with current-user **Windows DPAPI** in `%AppData%\OWTranslator\config.json`. If a custom endpoint cannot be decrypted, AI dispatch is hard-blocked to prevent sending keys to the default endpoint. Glossary export blocks overwriting app-managed config/glossary files. Optional sign-in startup writes only to current-user `HKCU\...\Run` and reconciles on startup. Diagnostics record only redacted `Host`, allowlisted `Path`, `HTTP Status`, and elapsed milliseconds—**never chat text, context, query strings, keys, tokens, or cookies**. |
+| **Clipboard Privacy** | Replies, tactical callouts, and match history copies all carry Windows exclusion flags for clipboard history, cloud sync, and clipboard monitors (DWORD `0`), while remaining ready for manual `Ctrl+V` pasting. |
 | **Zero Proprietary Redistribution** | Microsoft Snipping Tool binaries (`oneocr.dll`, `oneocr.onemodel`, `onnxruntime.dll`) are OS-local components and are **strictly excluded** from Git history and all release archives (enforced automatically by `audit-release.ps1`). |
 
 ---
 
 ## Current Beta Status & Pending Sign-Offs
 
-OW Translator is currently in **v0.1.3 Beta**. The following items remain pending before removing the Beta label (see full metrics in the [Win11 Verification Report](docs/superpowers/verification/2026-12-10-win11-verification.md)):
+Current release: **v0.2.0 (Beta)** (834 automated tests passing; 15/15 negative release audit fixtures rejected). The following items remain pending live sign-off (full details in the [Win11 Verification Report](docs/superpowers/verification/2026-12-10-win11-verification.md)):
 
-- **OneOCR BBox Metric**: On the 56-item synthetic labeled replay at 1.5×, OneOCR achieves **56/56** channel accuracy and **56/56** exact parsing (0 missed/split/extra lines), with a BBox P95 of `3.333 px` (above the ≤ 1.5 px target due to native box vs. ink-box boundary definitions), pending evaluation on real annotated game frames;
-- **Pending Hardware Sign-Offs**: Unpackaged portable verification on target Windows 10 x64, 60-second live *Overwatch* match CPU/FPS benchmarks, real game-frame replay with all four Windows OCR language packs installed, mixed-DPI multi-monitor live interaction, and cross-device clipboard sync testing.
+- **OneOCR BBox Metric**: On the 56-item synthetic labeled replay at 1.5×, OneOCR scores **56/56** for channel and exact parsing, with zero missed, split, or extra lines. BBox P95 is `3.333 px` against the `≤ 1.5 px` target. Exact box-boundary conventions still need verification on independently annotated game frames.
+- **Pending Hardware Sign-Offs**: Unpackaged portable verification on target Windows 10 x64, 60-second live *Overwatch* match CPU/FPS benchmarks, real game-frame replay with all four Windows OCR language packs installed, mixed-DPI multi-monitor and real Chinese IME candidate-window interaction, cross-device clipboard sync, live Windows sign-in startup, and authorized live AI key connectivity.
 
 ---
 
@@ -147,12 +153,12 @@ OW Translator is currently in **v0.1.3 Beta**. The following items remain pendin
 Install the **.NET 10 SDK** on Windows x64 and run from the repository root:
 
 ```powershell
-# 1. Release build & full unit test suite (773 passing tests)
+# 1. Release build and full test suite (834 tests)
 dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 
 # 2. Build portable packages (generates release-manifest.json and runs release audit automatically)
-.\scripts\publish-portable.ps1                                              # Framework-dependent (~6.8 MB)
+.\scripts\publish-portable.ps1                                                         # Framework-dependent (~6.8 MB)
 .\scripts\publish-portable.ps1 -Configuration Release -Runtime win-x64 -SelfContained  # Self-contained (~79.3 MB)
 
 # 3. Run standalone release audit & 15 negative security audit fixtures

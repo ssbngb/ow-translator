@@ -6,6 +6,9 @@ namespace OwTranslator.Core.Translation;
 public sealed class HybridTranslator : ITranslator
 {
     private static readonly TimeSpan MaxRemoteBudget = TimeSpan.FromSeconds(3);
+    public static TimeSpan RequestBudget(AppConfig config) => config.TranslationMode == TranslationMode.Ai
+        ? TimeSpan.FromMilliseconds(config.AiTimeoutMs) + (config.AllowAiFallback ? MaxRemoteBudget : TimeSpan.Zero)
+        : MaxRemoteBudget;
     private readonly PolicyGate gate;
     private readonly GlossaryStore glossary;
     private readonly TimeProvider clock;
@@ -25,7 +28,7 @@ public sealed class HybridTranslator : ITranslator
         this.glossary = glossary;
         clock = timeProvider ?? TimeProvider.System;
         session = new(gate, clock);
-        ai = new(gate);
+        ai = new(gate, clock);
         free = new(gate, clock, session);
     }
 
@@ -49,7 +52,8 @@ public sealed class HybridTranslator : ITranslator
         }
         var config = snapshot.Config;
         if (config.TranslationMode == TranslationMode.LocalOnly) return null;
-        using var budget = new TranslationBudget(clock, started, remaining < MaxRemoteBudget ? remaining : MaxRemoteBudget, ct);
+        var limit = RequestBudget(config);
+        using var budget = new TranslationBudget(clock, started, remaining < limit ? remaining : limit, ct);
         if (config.TranslationMode == TranslationMode.Ai && !config.HasUnreadableApiBaseUrl)
         {
             var cached = session.FindCached(ai, request, config, terms, budget, ct);
@@ -58,9 +62,11 @@ public sealed class HybridTranslator : ITranslator
             if (result != null) return result;
         }
         if (config.TranslationMode == TranslationMode.Ai && !config.AllowAiFallback) return null;
-        var freeCached = free.FindCached(request, config, terms, budget, ct);
+        request = request with { AiContext = [] };
+        using var freeBudget = budget.ForProvider(MaxRemoteBudget);
+        var freeCached = free.FindCached(request, config, terms, freeBudget, ct);
         if (freeCached != null) return freeCached;
-        return await free.TranslateAsync(request, config, terms, budget, ct).ConfigureAwait(false);
+        return await free.TranslateAsync(request, config, terms, freeBudget, ct).ConfigureAwait(false);
     }
 
     public async Task<bool> TestConnectivityAsync(CancellationToken ct = default)
@@ -74,7 +80,7 @@ public sealed class HybridTranslator : ITranslator
         RemoteTranslator primary = config.TranslationMode == TranslationMode.Ai ? ai : free.Primary;
         var probe = new TranslationRequest("Hello", DetectedLanguage.English, DetectedLanguage.Chinese,
             TranslationDirection.Incoming, snapshot.Generation);
-        using var budget = new TranslationBudget(clock, started, primary.Timeout, ct);
+        using var budget = new TranslationBudget(clock, started, primary.TimeoutFor(config), ct);
         return await session.AttemptAsync(primary, probe, config, glossary.Snapshot, null,
             budget, ct, probe: true).ConfigureAwait(false) != null;
     }

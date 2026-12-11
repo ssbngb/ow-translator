@@ -57,6 +57,87 @@ public sealed class ReplyBarControllerTests : IDisposable
         controller.Open(12);
     }
 
+    [Fact]
+    public async Task PreviewEditsRequireExplicitConfirmationAndOnlyAcceptedTextIsRecorded()
+    {
+        var submit = controller.SubmitAsync("原始回话", DetectedLanguage.Korean, confirmBeforeCopy: true);
+        translator.Calls[0].Result.SetResult(new("first draft", ProviderId.LocalGlossary));
+        await submit;
+        Assert.Equal(ReplyBarState.Preview, controller.Snapshot.State);
+        Assert.Equal("first draft", controller.Snapshot.LastTranslation);
+        Assert.Empty(clipboard.Attempts);
+        Assert.Empty(echoes);
+        controller.SetPreviewText(" ");
+        await controller.ConfirmPreviewAsync();
+        Assert.Empty(clipboard.Attempts);
+        controller.SetPreviewText("player revised");
+        await controller.ConfirmPreviewAsync();
+        await controller.ConfirmPreviewAsync();
+        Assert.Equal(ReplyBarState.CopiedToast, controller.Snapshot.State);
+        Assert.Equal("player revised", controller.Snapshot.LastTranslation);
+        Assert.Equal("player revised", Assert.Single(clipboard.Attempts));
+        Assert.Equal(("player revised", 1000L), Assert.Single(echoes));
+    }
+
+    [Theory]
+    [InlineData("copy")]
+    [InlineData("external")]
+    [InlineData("reopen")]
+    [InlineData("escape")]
+    public async Task CalloutPreviewAndLanguageSwitchKeepTheHandTypedDraftSeparate(string action)
+    {
+        controller.SetDraft("手打草稿");
+        var callout = controller.SubmitCalloutAsync("需要治疗", DetectedLanguage.English, true);
+        translator.Calls[0].Result.SetResult(new("need healing", ProviderId.LocalGlossary));
+        await callout;
+        Assert.Equal("手打草稿", controller.Snapshot.Draft);
+        controller.SetPreviewText("first preview edit");
+        var switched = controller.RetranslatePreviewAsync(DetectedLanguage.Japanese);
+        Assert.Equal("需要治疗", translator.Calls[1].Request.Text);
+        Assert.Equal(DetectedLanguage.Japanese, translator.Calls[1].Request.TargetLang);
+        translator.Calls[1].Result.SetResult(new("回復が必要", ProviderId.LocalGlossary));
+        await switched;
+        Assert.Equal("回復が必要", controller.Snapshot.RetryText);
+        Assert.Empty(echoes);
+        controller.SetPreviewText("edited callout result");
+        switch (action)
+        {
+            case "copy":
+                await controller.ConfirmPreviewAsync();
+                Assert.Equal("edited callout result", Assert.Single(clipboard.Attempts));
+                Assert.Equal("edited callout result", Assert.Single(echoes).Text);
+                time.Advance(TimeSpan.FromSeconds(1));
+                break;
+            case "external": controller.OnExternalDeactivate(); break;
+            case "reopen": break;
+            case "escape": controller.CancelByEsc(); break;
+        }
+        controller.Open(12);
+        Assert.Equal(action == "escape" ? "" : "手打草稿", controller.Snapshot.Draft);
+        Assert.Null(controller.Snapshot.RetryText);
+        Assert.Equal(ReplyBarState.Editing, controller.Snapshot.State);
+        if (action != "copy")
+        {
+            Assert.Empty(clipboard.Attempts);
+            Assert.Empty(echoes);
+        }
+    }
+
+    [Fact]
+    public async Task CancellingOrLeavingPreviewNeverMakesAnUnapprovedTranslationRetryable()
+    {
+        var submit = controller.SubmitAsync("未确认内容", confirmBeforeCopy: true);
+        translator.Calls[0].Result.SetResult(new("unaccepted preview", ProviderId.LocalGlossary));
+        await submit;
+        controller.OnExternalDeactivate();
+        controller.Open(12);
+        Assert.Equal(ReplyBarState.Editing, controller.Snapshot.State);
+        Assert.Equal("未确认内容", controller.Snapshot.Draft);
+        await controller.RetryCopy();
+        Assert.Empty(clipboard.Attempts);
+        Assert.Empty(echoes);
+    }
+
     [Theory]
     [InlineData("esc")]
     [InlineData("external")]

@@ -19,18 +19,21 @@ public sealed class AppRuntimeHostTests : IDisposable
     private readonly Game game = new();
     private readonly Capturer capture;
     private readonly Engine engine = new();
+    private readonly Clipboard clipboard = new();
     private readonly AppRuntimeHost host;
     private readonly ConfigStore store;
     private readonly WindowsMediaOcrEngine windows;
 
-    public AppRuntimeHostTests()
+    public AppRuntimeHostTests() : this(null) { }
+
+    internal AppRuntimeHostTests(IReplyClipboard? nativeClipboard)
     {
         store = new(Path.Combine(folder, "config.json"));
         store.Save(new() { TranslationMode = TranslationMode.LocalOnly, CaptureAnchor = new(10, 12, 20, 10, 800, 600) });
         capture = new(clock);
         windows = new(["ja-JP"], new Backend(), clock);
         host = new(store, new GlossaryStore(Path.Combine(folder, "glossary.json")), clock, game, capture, windows,
-            engine, () => new(-1920, -200, 3840, 1500), new Clipboard(), new Foreground());
+            engine, () => new(-1920, -200, 3840, 1500), nativeClipboard ?? clipboard, new Foreground());
     }
 
     [Fact]
@@ -50,8 +53,8 @@ public sealed class AppRuntimeHostTests : IDisposable
         host.StartMonitoring();
         Assert.Equal(MonitoringState.Paused, host.Status.MonitoringState);
         host.NotifyDisplayChanged();
-        Assert.Equal(CaptureStatus.DisplayChanged, host.Status.PauseReason);
-        host.TogglePause();
+        game.Window = game.Window with { ClientRect = new(-100, 100, 900, 600) };
+        await Until(() => host.Status.PauseReason == CaptureStatus.ClientSizeChanged);
         Assert.Equal(MonitoringState.Paused, host.Status.MonitoringState);
         capture.Status = CaptureStatus.Captured;
         host.SaveGameCaptureAnchor(new(-90, 112, 20, 10));
@@ -65,10 +68,10 @@ public sealed class AppRuntimeHostTests : IDisposable
     {
         host.StartMonitoring();
         await Until(() => capture.Calls > 0);
-        host.NotifyDisplayChanged();
-        Assert.Equal(CaptureStatus.DisplayChanged, host.Status.PauseReason);
+        game.Window = game.Window with { ClientRect = new(-100, 100, 900, 600) };
+        await Until(() => host.Status.PauseReason == CaptureStatus.ClientSizeChanged);
         host.TogglePause();
-        Assert.Equal(CaptureStatus.DisplayChanged, host.Status.PauseReason);
+        Assert.Equal(CaptureStatus.ClientSizeChanged, host.Status.PauseReason);
         host.SaveGameCaptureAnchor(new(-90, 112, 20, 10));
         await Until(() => host.Status.MonitoringState == MonitoringState.Monitoring);
     }
@@ -126,7 +129,7 @@ public sealed class AppRuntimeHostTests : IDisposable
         host.SaveGameCaptureAnchor(new(-50, 150, 20, 10));
         await Until(() => host.Status.MonitoringState == MonitoringState.Monitoring);
         host.NotifyDisplayChanged();
-        Assert.Equal(CaptureStatus.DisplayChanged, host.Status.PauseReason);
+        Assert.Null(host.Status.PauseReason);
         Assert.Equal(1, capture.DisplayGeneration);
         host.StopMonitoring();
         Assert.Equal(MonitoringState.Stopped, host.Status.MonitoringState);
@@ -148,6 +151,179 @@ public sealed class AppRuntimeHostTests : IDisposable
         game.Window = game.Window with { IsMinimized = false };
         await Until(() => host.CurrentCaptureRect != null);
         Assert.Equal(MonitoringState.Paused, host.Status.MonitoringState);
+    }
+
+    [Fact]
+    public async Task KnownResolutionsReuseTheirOwnAnchorAndUnknownResolutionRequiresCalibration()
+    {
+        var second = new CaptureAnchor(35, 45, 40, 20, 900, 700);
+        host.UpdateConfig(host.Config.WithCaptureAnchor(second));
+        host.StartMonitoring();
+        await Until(() => host.CurrentCaptureRect == new PhysicalRect(-90, 112, 20, 10));
+        long initialEpoch = host.Status.TimelineEpoch;
+        game.Window = game.Window with { ClientRect = new(620, 50, 900, 700) };
+        host.NotifyDisplayChanged();
+        await Until(() => host.CurrentCaptureRect == new PhysicalRect(655, 95, 40, 20));
+        Assert.Equal(initialEpoch + 1, host.Status.TimelineEpoch);
+        Assert.Equal(MonitoringState.Monitoring, host.Status.MonitoringState);
+        game.Window = game.Window with { ClientRect = new(-100, 100, 1000, 700) };
+        await Until(() => host.Status.PauseReason == CaptureStatus.ClientSizeChanged);
+        Assert.Null(host.CurrentCaptureRect);
+        game.Window = game.Window with { ClientRect = new(-100, 100, 800, 600) };
+        await Until(() => host.CurrentCaptureRect == new PhysicalRect(-90, 112, 20, 10));
+        Assert.Equal(MonitoringState.Monitoring, host.Status.MonitoringState);
+    }
+
+    [Fact]
+    public async Task InvalidCaptureStaysPausedUntilTheDesktopLayoutChanges()
+    {
+        capture.Status = CaptureStatus.InvalidSelection;
+        host.StartMonitoring();
+        await Until(() => host.Status.PauseReason == CaptureStatus.InvalidSelection);
+        int blockedAt = capture.Calls;
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await Task.Yield();
+        Assert.Equal(blockedAt, capture.Calls);
+        Assert.Equal(MonitoringState.Paused, host.Status.MonitoringState);
+        capture.Status = CaptureStatus.Captured;
+        host.NotifyDisplayChanged();
+        await Until(() => capture.Calls > blockedAt && host.Status.MonitoringState == MonitoringState.Monitoring);
+    }
+
+    [Fact]
+    public async Task AutoAttachHonorsPrivacyAndManualStopUntilTheGameProcessChanges()
+    {
+        game.Window = game.Window with { ProcessStartedAtUtcTicks = 100 };
+        host.UpdateConfig(host.Config with { AutoMonitorOnGameLaunch = true });
+        Assert.False(host.TryAutoStart());
+        host.UpdateConfig(host.Config with { HasAcceptedPrivacyNotice = true });
+        Assert.True(host.TryAutoStart());
+        await Until(() => capture.Calls > 0);
+        host.StopMonitoring();
+        Assert.False(host.TryAutoStart());
+        game.Window = game.Window with { IsMinimized = true };
+        Assert.False(host.TryAutoStart());
+        game.Window = game.Window with { IsMinimized = false };
+        Assert.False(host.TryAutoStart());
+        Assert.Equal(MonitoringState.Stopped, host.Status.MonitoringState);
+        game.Window = game.Window with { ProcessStartedAtUtcTicks = 200 };
+        Assert.True(host.TryAutoStart());
+        await Until(() => host.Status.MonitoringState == MonitoringState.Monitoring);
+    }
+
+    [Fact]
+    public async Task AutoAttachTimerFindsNewGameAndRespectsManualStopAcrossTicks()
+    {
+        var initial = game.Window;
+        game.Window = initial with { IsMinimized = true };
+        host.UpdateConfig(host.Config with { HasAcceptedPrivacyNotice = true, AutoMonitorOnGameLaunch = true });
+        host.ConfigureAutoMonitoring();
+        Assert.Equal(MonitoringState.Stopped, host.Status.MonitoringState);
+        game.Window = initial;
+        await Until(() => capture.Calls > 0);
+        host.StopMonitoring();
+        int observations = Volatile.Read(ref game.FindCalls);
+        await Until(() => Volatile.Read(ref game.FindCalls) > observations);
+        Assert.Equal(MonitoringState.Stopped, host.Status.MonitoringState);
+        game.Window = initial with { ProcessId = 913 };
+        await Until(() => host.Status.MonitoringState == MonitoringState.Monitoring);
+    }
+
+    [Fact]
+    public async Task AutoMonitoringDoesNotRecaptureStillRunningAAfterAutoAttachingB()
+    {
+        var a = game.Window with { ProcessStartedAtUtcTicks = 100 };
+        var b = a with { ProcessId = 77, ProcessStartedAtUtcTicks = 200 };
+        game.Window = a;
+        host.UpdateConfig(host.Config with { HasAcceptedPrivacyNotice = true, AutoMonitorOnGameLaunch = true });
+        Assert.True(host.TryAutoStart());
+        await Until(() => capture.Calls > 0);
+        host.StopMonitoring();
+
+        game.Window = b;
+        int initial = capture.Calls;
+        Assert.True(host.TryAutoStart());
+        await Until(() => capture.Calls > initial && host.Status.MonitoringState == MonitoringState.Monitoring);
+        game.Window = a;
+        await Until(() => host.Status.MonitoringState == MonitoringState.WaitingForGame);
+        int afterB = capture.Calls;
+        int finds = Volatile.Read(ref game.FindCalls);
+        await Until(() => Volatile.Read(ref game.FindCalls) >= finds + 4);
+        Assert.Equal(afterB, capture.Calls);
+        Assert.Null(host.CurrentCaptureRect);
+        host.StopMonitoring();
+        Assert.False(host.TryAutoStart());
+
+        game.Window = a with { ProcessStartedAtUtcTicks = 300 };
+        Assert.True(host.TryAutoStart());
+        await Until(() => capture.Calls > afterB);
+    }
+
+    [Fact]
+    public void GlossaryExportRejectsManagedPathsAndLeavesCredentialsAndDictionaryIntact()
+    {
+        string configPath = Path.Combine(folder, "config.json");
+        string glossaryPath = Path.Combine(folder, "glossary.json");
+        host.UpdateConfig(host.Config.WithApiKey("synthetic-dpapi-fixture"));
+        host.UpsertGlossaryEntry(new("export fixture", "样例", DetectedLanguage.English, DetectedLanguage.Chinese));
+        byte[] configBefore = File.ReadAllBytes(configPath);
+        byte[] glossaryBefore = File.ReadAllBytes(glossaryPath);
+        string alias = Path.Combine(folder, "alias.json");
+        File.CreateSymbolicLink(alias, configPath);
+        foreach (var target in new[]
+        {
+            configPath, alias, Path.Combine(folder, "CoNfIg.JsOn"), Path.GetRelativePath(Environment.CurrentDirectory, configPath),
+            Path.Combine(folder, ".", "config.json"), configPath + ".migrating", configPath + ".dpapi-backup-guard",
+            glossaryPath, glossaryPath + ".corrupt-guard", Path.Combine(folder, "CONFIG.JSON. "),
+            Path.Combine(new OwTranslator.Ocr.OneOcr.OneOcrRuntimeLocator().CacheDirectory, "forbidden-export.json")
+        })
+        {
+            Assert.Throws<ManagedExportPathException>(() => host.ExportGlossary(target, false));
+            Assert.Equal(configBefore, File.ReadAllBytes(configPath));
+            Assert.Equal(glossaryBefore, File.ReadAllBytes(glossaryPath));
+        }
+        Assert.Equal("synthetic-dpapi-fixture", store.Load().ApiKey);
+        var ordinary = Path.Combine(folder, "dictionary-export.json");
+        Assert.Equal(1, host.ExportGlossary(ordinary, changesOnly: true));
+        var serialized = File.ReadAllText(ordinary);
+        Assert.Contains("export fixture", serialized);
+        Assert.DoesNotContain("ProtectedApiKey", serialized);
+    }
+
+    internal async Task CheckHistoryClipboardAsync(Action<string> checkClipboard, Func<uint> sequence,
+        TaskCompletionSource queued, Action releaseQueue)
+    {
+        host.UpsertGlossaryEntry(new("힐좀", "加血", DetectedLanguage.Korean, DetectedLanguage.Chinese));
+        host.BindSuggestedDisplayName("Me");
+        engine.Text = "[Kim]: 힐좀";
+        host.StartMonitoring();
+        await Until(() => host.History.Count == 1);
+        var item = Assert.Single(host.History);
+        Assert.Equal("Kim", item.Message.SenderName);
+        Assert.True(await host.CopyHistoryAsync(item, translation: false));
+        checkClipboard("힐좀");
+        Assert.True(await host.CopyHistoryAsync(item, translation: true));
+        checkClipboard("加血");
+
+        engine.Text = "[Me]: 힐좀";
+        capture.Blue = 249;
+        await Until(() => host.History.Count == 2);
+        Assert.Equal("Me", host.History[^1].Message.SenderName);
+        Assert.Equal(MessageStatus.Translated, host.History[^1].Message.Status);
+
+        uint before = sequence();
+        var stale = host.CopyHistoryAsync(item, translation: false);
+        try
+        {
+            await queued.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            host.ClearHistory();
+            Assert.Empty(host.History);
+        }
+        finally { releaseQueue(); }
+        Assert.False(await stale);
+        Assert.Equal(before, sequence());
+        checkClipboard("加血");
+        Assert.False(await host.CopyHistoryAsync(item, translation: false));
     }
 
     [Fact]
@@ -205,13 +381,19 @@ public sealed class AppRuntimeHostTests : IDisposable
     private sealed class Game : IGameWindowLocator
     {
         internal volatile GameWindowInfo Window = new(11, 22, new(-100, 100, 800, 600), false);
-        public GameWindowInfo Find() => Window;
+        internal int FindCalls;
+        public GameWindowInfo Find()
+        {
+            Interlocked.Increment(ref FindCalls);
+            return Window;
+        }
         public ForegroundState GetForegroundState(nint game, nint reply) => ForegroundState.GameForeground;
     }
 
     private sealed class Capturer(ManualTimeProvider clock) : IScreenCapturer
     {
         internal int Calls;
+        internal volatile byte Blue = 248;
         internal volatile CaptureStatus Status = CaptureStatus.Captured;
         public long DisplayGeneration { get; private set; }
         public void NotifyDisplayChanged() => DisplayGeneration++;
@@ -219,7 +401,7 @@ public sealed class AppRuntimeHostTests : IDisposable
         {
             Interlocked.Increment(ref Calls);
             if (Status != CaptureStatus.Captured) return new(Status);
-            return new(CaptureStatus.Captured, new(1, 1, 4, [248, 189, 56, 255],
+            return new(CaptureStatus.Captured, new(1, 1, 4, [Blue, 189, 56, 255],
                 clock.GetElapsedTime(0, clock.GetTimestamp()).Ticks / TimeSpan.TicksPerMillisecond, generation, epoch));
         }
     }
@@ -251,7 +433,12 @@ public sealed class AppRuntimeHostTests : IDisposable
 
     private sealed class Clipboard : IReplyClipboard
     {
-        public ClipboardWriteResult TrySetText(nint owner, string text) => ClipboardWriteResult.Success;
+        public string? Text { get; private set; }
+        public ClipboardWriteResult TrySetText(nint owner, string text)
+        {
+            Text = text;
+            return ClipboardWriteResult.Success;
+        }
     }
 
     private sealed class Foreground : IForegroundWindowService

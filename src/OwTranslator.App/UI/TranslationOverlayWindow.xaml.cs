@@ -29,6 +29,7 @@ public partial class TranslationOverlayWindow : Window
             ChatChannel channel,
             string senderPrefix,
             string translatedBody,
+            string? originalBody,
             Brush channelBrush,
             Brush senderBrush,
             Brush cardBackground,
@@ -43,6 +44,7 @@ public partial class TranslationOverlayWindow : Window
             Channel = channel;
             SenderPrefix = senderPrefix;
             TranslatedBody = translatedBody;
+            OriginalBody = originalBody;
             ChannelBrush = channelBrush;
             SenderBrush = senderBrush;
             this.cardBackground = cardBackground;
@@ -58,6 +60,8 @@ public partial class TranslationOverlayWindow : Window
         public ChatChannel Channel { get; }
         public string SenderPrefix { get; }
         public string TranslatedBody { get; }
+        public string? OriginalBody { get; }
+        public double OriginalFontSize => Math.Max(10, FontSize * .78);
         public Brush ChannelBrush { get; }
         public Brush SenderBrush { get; }
         public bool AnimateEntrance { get; }
@@ -77,7 +81,13 @@ public partial class TranslationOverlayWindow : Window
         public double FontSize
         {
             get => fontSize;
-            private set { if (Math.Abs(fontSize - value) > 0.01) { fontSize = value; OnPropertyChanged(); } }
+            private set
+            {
+                if (Math.Abs(fontSize - value) <= 0.01) return;
+                fontSize = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(OriginalFontSize));
+            }
         }
 
         public double LineHeight
@@ -244,7 +254,7 @@ public partial class TranslationOverlayWindow : Window
     }
 
     public (OverlayLayoutResult? Overlay, ReplyBarLayoutResult? ReplyBar) ComputeLayout(
-        double replyWidthDip = ReplyBarWindow.PreferredWidthDip, double replyHeightDip = ReplyBarWindow.PreferredHeightDip)
+        double replyWidthDip = ReplyBarWindow.PreferredWidthDip, Func<double, double>? replyHeight = null)
     {
         var effectiveRect = GetEffectiveCaptureRect();
         if (effectiveRect is not { Width: > 0, Height: > 0 } rect)
@@ -269,7 +279,8 @@ public partial class TranslationOverlayWindow : Window
                 currentConfig.OverlayPosition,
                 MeasureDesiredHeight(availableWidth),
                 replyWidthDip,
-                replyHeightDip,
+                replyHeight?.Invoke(Math.Min(replyWidthDip, display.WorkArea.Width / display.DpiScaleX)) ??
+                    ReplyBarWindow.PreferredHeightDip,
                 currentConfig.OverlayGapDip,
                 preferredWidthDip: preferredWidthDip);
         }
@@ -393,6 +404,8 @@ public partial class TranslationOverlayWindow : Window
         {
             var msg = desired[i];
             string prefix = string.IsNullOrWhiteSpace(msg.SenderName) ? "" : $"[{msg.SenderName}] ";
+            string? original = currentConfig.ShowOriginalInOverlay
+                ? msg.Body.Replace('\r', ' ').Replace('\n', ' ') : null;
             int index = i;
             while (index < items.Count && items[index].Seq != msg.Seq) index++;
             bool isNew = index == items.Count;
@@ -400,14 +413,15 @@ public partial class TranslationOverlayWindow : Window
             {
                 if (index != i) { items.Move(index, i); changed = true; }
                 var existing = items[i];
-                if (existing.Channel == msg.Channel && existing.SenderPrefix == prefix && existing.TranslatedBody == msg.TranslatedText)
+                if (existing.Channel == msg.Channel && existing.SenderPrefix == prefix &&
+                    existing.TranslatedBody == msg.TranslatedText && existing.OriginalBody == original)
                 {
                     existing.ApplyStyle(cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth);
                     continue;
                 }
             }
             var (channelBrush, senderBrush) = GetChannelBrushes(msg.Channel);
-            var item = new OverlayLineItem(msg.Seq, msg.Channel, prefix, msg.TranslatedText!, channelBrush, senderBrush,
+            var item = new OverlayLineItem(msg.Seq, msg.Channel, prefix, msg.TranslatedText!, original, channelBrush, senderBrush,
                 cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth, animateNew && isNew);
             if (isNew) items.Insert(i, item);
             else items[i] = item;
@@ -445,7 +459,7 @@ public partial class TranslationOverlayWindow : Window
         return (opacity, cardBg, cardBorder);
     }
 
-    private double MeasureDesiredHeight(double availableWidth)
+    internal double MeasureDesiredHeight(double availableWidth)
     {
         LinesList.Measure(new Size(availableWidth, double.PositiveInfinity));
         return Math.Max(48, LinesList.DesiredSize.Height);
@@ -472,7 +486,7 @@ public partial class TranslationOverlayWindow : Window
         RootGrid.BeginAnimation(OpacityProperty, anim);
     }
 
-    private static (Brush Channel, Brush Sender) GetChannelBrushes(ChatChannel channel) => channel switch
+    internal static (Brush Channel, Brush Sender) GetChannelBrushes(ChatChannel channel) => channel switch
     {
         ChatChannel.Team => (FreezeBrush(56, 189, 248), FreezeBrush(125, 211, 252)),
         ChatChannel.All => (FreezeBrush(249, 115, 22), FreezeBrush(253, 186, 116)),

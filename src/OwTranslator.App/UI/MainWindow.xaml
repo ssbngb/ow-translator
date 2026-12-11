@@ -54,6 +54,9 @@
                     <RadioButton x:Name="NavGlossaryOcr" Style="{StaticResource AppleSidebarNav}" Content="词典与 OCR"
                                  Tag="M4,5 A2,2 0 0 1 6,3 H19 V21 H6 A2,2 0 0 1 4,19 Z M8,8 H15 M8,12 H15"
                                  Checked="Nav_Checked" />
+                    <RadioButton x:Name="NavHistory" Style="{StaticResource AppleSidebarNav}" Content="本局记录"
+                                 Tag="M4,4 H20 V18 H10 L5,22 V18 H4 Z M8,9 H16 M8,13 H16"
+                                 Checked="Nav_Checked" />
                 </StackPanel>
 
                 <!-- Sidebar Footer: 1-Click Dark / Light Theme Switcher + Hotkey Hint -->
@@ -76,7 +79,7 @@
                             BorderThickness="1" CornerRadius="10" Padding="11,9">
                         <StackPanel>
                             <TextBlock Text="快捷键速览" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" />
-                            <TextBlock Text="F6 回话 · F7 框选 · F8 暂停 · F9 显隐" FontSize="10.5" Foreground="{DynamicResource TextTertiaryBrush}" Margin="0,3,0,0" TextWrapping="Wrap" />
+                            <TextBlock x:Name="HotkeySummaryText" FontSize="10.5" Foreground="{DynamicResource TextTertiaryBrush}" Margin="0,3,0,0" TextWrapping="Wrap" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
@@ -159,9 +162,13 @@
                                             BorderThickness="1" CornerRadius="9" Padding="3" Margin="0,0,0,8">
                                         <StackPanel Orientation="Horizontal">
                                             <RadioButton x:Name="DashPosAboveRadio" GroupName="DashPos" Style="{StaticResource PillRadio}"
-                                                         Content="译文上方" Checked="DashPosRadio_Checked" />
+                                                         Content="上方" Checked="DashPosRadio_Checked" />
                                             <RadioButton x:Name="DashPosBelowRadio" GroupName="DashPos" Style="{StaticResource PillRadio}"
-                                                         Content="译文下方" Checked="DashPosRadio_Checked" />
+                                                         Content="下方" Checked="DashPosRadio_Checked" />
+                                            <RadioButton x:Name="DashPosRightRadio" GroupName="DashPos" Style="{StaticResource PillRadio}"
+                                                         Content="右侧" Checked="DashPosRadio_Checked" />
+                                            <RadioButton x:Name="DashPosLeftRadio" GroupName="DashPos" Style="{StaticResource PillRadio}"
+                                                         Content="左侧" Checked="DashPosRadio_Checked" />
                                         </StackPanel>
                                     </Border>
 
@@ -342,7 +349,14 @@
                                     </Grid>
                                     <Border Style="{StaticResource FullDivider}" />
                                     <CheckBox x:Name="DisableThinkingCheck" Style="{StaticResource SwitchCheckBox}" Margin="16,12"
-                                              Content="关闭 DeepSeek 思考模式（deepseek-flash 推荐开启，降低延迟）" />
+                                              Content="关闭 DeepSeek 思考模式，减少翻译等待（官方端点）" />
+                                    <Border Style="{StaticResource FullDivider}" />
+                                    <DockPanel Margin="16,12">
+                                        <TextBox x:Name="AiTimeoutBox" DockPanel.Dock="Right" Width="100" MaxLength="4" />
+                                        <TextBlock Text="AI 超时（毫秒，1500–8000）" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" />
+                                    </DockPanel>
+                                    <CheckBox x:Name="EnableAiContextCheck" Style="{StaticResource SwitchCheckBox}" Margin="16,0,16,12"
+                                              Content="向 AI 提供最近 60 秒内最多 3 条已过滤正文，用于理解游戏语境" />
                                     <Border Style="{StaticResource FullDivider}" />
                                     <CheckBox x:Name="AllowAiFallbackCheck" Style="{StaticResource SwitchCheckBox}" Margin="16,12"
                                               Content="AI 故障时自动降级至免费通道（转发至 Bing / MyMemory / 已启用 Google）" />
@@ -416,11 +430,15 @@
                                     <TextBlock Grid.Column="0" Text="锚定位置（空间不足自动翻侧，绝不遮挡原文）" VerticalAlignment="Center" FontSize="13.5" Foreground="{DynamicResource TextPrimaryBrush}" />
                                     <Border Grid.Column="1" Background="{DynamicResource BgSegmentTrackBrush}" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="1" CornerRadius="8" Padding="2" VerticalAlignment="Center">
                                         <StackPanel Orientation="Horizontal">
-                                            <RadioButton x:Name="SetPosAboveRadio" GroupName="SetPos" Style="{StaticResource PillRadio}" Content="正上方" Checked="OverlayAppearance_Changed" />
-                                            <RadioButton x:Name="SetPosBelowRadio" GroupName="SetPos" Style="{StaticResource PillRadio}" Content="正下方" Checked="OverlayAppearance_Changed" />
+                                            <RadioButton x:Name="SetPosAboveRadio" GroupName="SetPos" Style="{StaticResource PillRadio}" Content="上方" Checked="OverlayAppearance_Changed" />
+                                            <RadioButton x:Name="SetPosBelowRadio" GroupName="SetPos" Style="{StaticResource PillRadio}" Content="下方" Checked="OverlayAppearance_Changed" />
+                                            <RadioButton x:Name="SetPosRightRadio" GroupName="SetPos" Style="{StaticResource PillRadio}" Content="右侧" Checked="OverlayAppearance_Changed" />
+                                            <RadioButton x:Name="SetPosLeftRadio" GroupName="SetPos" Style="{StaticResource PillRadio}" Content="左侧" Checked="OverlayAppearance_Changed" />
                                         </StackPanel>
                                     </Border>
                                 </Grid>
+                                <CheckBox x:Name="ShowOriginalCheck" Style="{StaticResource SwitchCheckBox}" Content="在译文下方显示原文" Margin="16,8,16,12"
+                                          Checked="OverlayAppearance_Changed" Unchecked="OverlayAppearance_Changed" />
                                 <Border Style="{StaticResource FullDivider}" />
                                 <Grid Height="50" Margin="16,0">
                                     <Grid.ColumnDefinitions>
@@ -557,23 +575,24 @@
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0">
                                     <TextBlock Text="安全回话条" Style="{StaticResource FieldLabel}" />
-                                    <TextBox x:Name="HkReplyBox" />
+                                    <TextBox x:Name="HkReplyBox" IsReadOnly="True" PreviewKeyDown="HotkeyRecorder_PreviewKeyDown" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="2">
                                     <TextBlock Text="框选聊天区" Style="{StaticResource FieldLabel}" />
-                                    <TextBox x:Name="HkCalibrateBox" />
+                                    <TextBox x:Name="HkCalibrateBox" IsReadOnly="True" PreviewKeyDown="HotkeyRecorder_PreviewKeyDown" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="4">
                                     <TextBlock Text="暂停 / 继续" Style="{StaticResource FieldLabel}" />
-                                    <TextBox x:Name="HkPauseBox" />
+                                    <TextBox x:Name="HkPauseBox" IsReadOnly="True" PreviewKeyDown="HotkeyRecorder_PreviewKeyDown" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="6">
                                     <TextBlock Text="显隐悬浮窗" Style="{StaticResource FieldLabel}" />
-                                    <TextBox x:Name="HkOverlayBox" />
+                                    <TextBox x:Name="HkOverlayBox" IsReadOnly="True" PreviewKeyDown="HotkeyRecorder_PreviewKeyDown" />
                                 </StackPanel>
                             </Grid>
                         </Border>
 
+                        <TextBlock Text="聚焦后按下快捷键。Backspace / Delete 恢复已保存的按键。" Style="{StaticResource MutedHint}" Margin="6,-7,0,12" />
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
@@ -585,6 +604,20 @@
                             <Button Grid.Column="2" Style="{StaticResource PrimaryButton}"
                                     Content="保存悬浮窗与过滤设置" Click="SaveOverlayFilterSettings_Click" />
                         </Grid>
+                        <TextBlock Text="回话与启动" Style="{StaticResource GroupHeader}" Margin="6,24,0,8" />
+                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14">
+                            <StackPanel>
+                                <CheckBox x:Name="ReplyConfirmCheck" Style="{StaticResource SwitchCheckBox}" Content="先预览回话译文，再按 Enter 复制" Margin="0,0,0,9" />
+                                <CheckBox x:Name="ShowCalloutsCheck" Style="{StaticResource SwitchCheckBox}" Content="在回话条显示战术短语" Margin="0,0,0,9" />
+                                <TextBlock Text="每行一个短语，按显示顺序填写。最多 12 条，每条最多 48 字符。" Style="{StaticResource MutedHint}" />
+                                <TextBox x:Name="CalloutsBox" AcceptsReturn="True" Height="104" VerticalScrollBarVisibility="Auto"
+                                         TextWrapping="Wrap" MaxLength="650" Margin="0,5,0,12" />
+                                <CheckBox x:Name="LaunchAtStartupCheck" Style="{StaticResource SwitchCheckBox}" Content="随当前 Windows 用户登录启动" Margin="0,0,0,9" />
+                                <CheckBox x:Name="StartInTrayCheck" Style="{StaticResource SwitchCheckBox}" Content="启动时缩到系统托盘" Margin="0,0,0,9" />
+                                <CheckBox x:Name="AutoMonitorCheck" Style="{StaticResource SwitchCheckBox}" Content="检测到有已保存选区的游戏窗口时自动监控" Margin="0,0,0,12" />
+                                <Button Style="{StaticResource PrimaryButton}" HorizontalAlignment="Right" Content="保存回话与启动设置" Click="SaveExperienceSettings_Click" />
+                            </StackPanel>
+                        </Border>
                     </StackPanel>
                 </ScrollViewer>
 
@@ -696,6 +729,13 @@
 
                                 <CheckBox x:Name="GlossaryProtectInlineCheck" Content="在句内保护此术语" Margin="0,0,0,10"
                                           ToolTip="新增自定义词条默认只匹配整句。勾选后也在句内按词边界匹配。" />
+                                <WrapPanel Margin="0,0,0,10">
+                                    <Button Style="{StaticResource SecondaryButton}" Content="合并导入 JSON" Click="ImportGlossary_Click" Margin="0,0,6,4" />
+                                    <Button Style="{StaticResource SecondaryButton}" Content="导出全部" Click="ExportGlossary_Click" Margin="0,0,6,4" />
+                                    <Button Style="{StaticResource SecondaryButton}" Content="仅导出改动" Click="ExportGlossary_Click" Tag="Changes" Margin="0,0,6,4" />
+                                    <Button Style="{StaticResource SecondaryButton}" Content="还原选中内置项" Click="RestoreGlossaryEntry_Click" Margin="0,0,6,4" />
+                                    <Button Style="{StaticResource DangerButton}" Content="恢复内置词典" Click="RestoreGlossary_Click" Margin="0,0,0,4" />
+                                </WrapPanel>
                                 <DataGrid x:Name="GlossaryGrid" Height="230" SelectionChanged="GlossaryGrid_SelectionChanged">
                                     <DataGrid.Columns>
                                         <DataGridTextColumn Header="原文术语" Binding="{Binding Source}" Width="*" />
@@ -708,6 +748,47 @@
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
+                <Grid x:Name="PageHistory" Visibility="Collapsed" Margin="0,0,0,88">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <StackPanel>
+                        <TextBlock Text="本局记录" Style="{StaticResource LargePageTitle}" />
+                        <TextBlock Text="最多保留 100 条译文，仅在内存中保留。清空、切换选区或退出时删除记录。"
+                                   Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,0,0,12" />
+                    </StackPanel>
+                    <WrapPanel Grid.Row="1" Margin="0,0,0,10">
+                        <TextBox x:Name="HistorySearchBox" Width="175" ToolTip="搜索发送者、原文或译文"
+                                 AutomationProperties.Name="搜索本局记录" TextChanged="HistoryFilter_Changed" Margin="0,0,8,4" />
+                        <ComboBox x:Name="HistoryChannelCombo" Width="90" SelectionChanged="HistoryFilter_Changed" Margin="0,0,8,4">
+                            <ComboBoxItem Content="全部频道" IsSelected="True" />
+                            <ComboBoxItem Content="队伍" Tag="Team" /><ComboBoxItem Content="全局" Tag="All" />
+                            <ComboBoxItem Content="小队" Tag="Group" /><ComboBoxItem Content="私聊" Tag="Whisper" />
+                            <ComboBoxItem Content="未知" Tag="Unknown" /><ComboBoxItem Content="系统" Tag="SystemAlert" />
+                        </ComboBox>
+                        <Button Style="{StaticResource SecondaryButton}" Content="复制原文" Click="CopyHistory_Click" Margin="0,0,6,4" />
+                        <Button Style="{StaticResource SecondaryButton}" Content="复制译文" Tag="Translation" Click="CopyHistory_Click" Margin="0,0,6,4" />
+                        <Button Style="{StaticResource DangerButton}" Content="清空" Click="ClearHistoryButton_Click" Margin="0,0,0,4" />
+                    </WrapPanel>
+                    <ListBox x:Name="HistoryList" Grid.Row="2" Background="{DynamicResource BgSubtlePanelBrush}"
+                             BorderBrush="{DynamicResource HairlineBrush}" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             VirtualizingPanel.VirtualizationMode="Recycling">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <DockPanel Margin="5,4">
+                                    <Border DockPanel.Dock="Left" Width="3" Background="{Binding ChannelBrush}" CornerRadius="1" Margin="0,0,9,0" />
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding Heading}" Style="{StaticResource MutedHint}" />
+                                        <TextBlock Text="{Binding Entry.Message.Body}" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding Entry.Message.TranslatedText}" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </DockPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
             </Grid>
 
             <!-- ==================== FLOATING AUTO-FADE TOAST (TOP-RIGHT) ==================== -->

@@ -6,12 +6,22 @@ namespace OwTranslator.Core.Translation;
 
 public sealed class GlossaryStore
 {
+    public const int MaxImportBytes = 2 * 1024 * 1024;
+    public const int MaxEntries = 20_000, MaxSourceLength = 128, MaxTranslationLength = 256;
+    internal string? FilePath => path;
+
+    private static readonly JsonSerializerOptions ImportOptions = new()
+    {
+        UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
+        AllowDuplicateProperties = false
+    };
     internal static readonly DetectedLanguage[] Languages =
         [DetectedLanguage.English, DetectedLanguage.Chinese, DetectedLanguage.Korean, DetectedLanguage.Japanese];
     private static readonly Lazy<GlossaryEngine> BuiltIn = new(LoadBuiltIn);
     private readonly object sync = new();
     private readonly string? path;
     private GlossaryEngine snapshot;
+    private sealed record SavedGlossary(GlossaryEntry[] Entries);
 
     /// <param name="path">Optional location for an edited dictionary. Omit for a session-only store.</param>
     public GlossaryStore(string? path = null)
@@ -23,7 +33,10 @@ public sealed class GlossaryStore
         try
         {
             original = File.ReadAllBytes(this.path);
-            var saved = JsonSerializer.Deserialize<GlossaryEntry[]>(original) ?? throw new JsonException("Invalid glossary.");
+            using var json = JsonDocument.Parse(original);
+            bool legacy = json.RootElement.ValueKind == JsonValueKind.Array;
+            var saved = (legacy ? json.RootElement.Deserialize<GlossaryEntry[]>() :
+                json.RootElement.Deserialize<SavedGlossary>()?.Entries) ?? throw new JsonException("Invalid glossary.");
             HashSet<GlossaryEngine.Key> keys = [];
             foreach (var entry in saved)
             {
@@ -31,11 +44,14 @@ public sealed class GlossaryStore
                 if (!keys.Add(GlossaryEngine.GetKey(entry.Source, entry.SourceLang, entry.TargetLang)))
                     throw new JsonException("Duplicate glossary entry.");
             }
-            snapshot = new GlossaryEngine(saved);
+            var newCallouts = legacy ? BuiltIn.Value.Entries.Where(entry =>
+                entry.SourceLang == DetectedLanguage.Chinese && AppConfig.DefaultQuickCallouts.Contains(entry.Source) &&
+                keys.Add(EntryKey(entry))) : [];
+            snapshot = BuildSnapshot(saved.Concat(newCallouts));
         }
         catch (FileNotFoundException) { }
         catch (DirectoryNotFoundException) { }
-        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidDataException)
         {
             string backup = AtomicJsonFile.Quarantine(this.path, original!);
             RecoveryNotice = $"自定义词典损坏，已备份为 {backup}，并恢复内置词典。";
@@ -72,11 +88,73 @@ public sealed class GlossaryStore
         }
     }
 
+    public int Import(string inputPath)
+    {
+        using var input = File.OpenRead(inputPath);
+        if (input.Length > MaxImportBytes) throw new InvalidDataException("Glossary import exceeds the size limit.");
+        byte[] bytes = new byte[(int)input.Length];
+        input.ReadExactly(bytes);
+        if (input.ReadByte() != -1) throw new InvalidDataException("Glossary import changed during reading.");
+        ReadOnlySpan<byte> json = bytes.AsSpan();
+        if (json.StartsWith<byte>([0xef, 0xbb, 0xbf])) json = json[3..];
+        var imported = JsonSerializer.Deserialize<GlossaryEntry[]>(json, ImportOptions) ??
+            throw new JsonException("Invalid glossary.");
+        Dictionary<GlossaryEngine.Key, GlossaryEntry> updates = [];
+        foreach (var entry in imported)
+        {
+            Validate(entry);
+            var trimmed = entry with { Source = entry.Source.Trim(), Translation = entry.Translation.Trim() };
+            if (!updates.TryAdd(EntryKey(trimmed), trimmed)) throw new JsonException("Duplicate glossary entry.");
+        }
+        if (updates.Count == 0) return 0;
+        lock (sync)
+            Publish(snapshot.Entries.Where(entry => !updates.ContainsKey(EntryKey(entry))).Concat(updates.Values));
+        return updates.Count;
+    }
+
+    public int Export(string outputPath, bool changesOnly)
+    {
+        outputPath = AtomicJsonFile.ValidateExportPath(outputPath, [path]);
+        var entries = Snapshot.Entries;
+        if (changesOnly)
+        {
+            var defaults = BuiltIn.Value.Entries.ToDictionary(EntryKey);
+            entries = entries.Where(entry => !defaults.TryGetValue(EntryKey(entry), out var original) ||
+                entry != original).ToArray();
+        }
+        AtomicJsonFile.Write(outputPath, entries);
+        return entries.Count;
+    }
+
+    public void RestoreDefaults()
+    {
+        lock (sync) Publish(BuiltIn.Value.Entries);
+    }
+
+    public bool RestoreDefaultEntry(string text, DetectedLanguage source, DetectedLanguage target)
+    {
+        var key = GlossaryEngine.GetKey(text, source, target);
+        var original = BuiltIn.Value.Entries.FirstOrDefault(entry => EntryKey(entry) == key);
+        if (original == null) return false;
+        Upsert(original);
+        return true;
+    }
+
+    private static GlossaryEngine.Key EntryKey(GlossaryEntry entry) =>
+        GlossaryEngine.GetKey(entry.Source, entry.SourceLang, entry.TargetLang);
+
     private void Publish(IEnumerable<GlossaryEntry> entries)
     {
-        var next = new GlossaryEngine(entries);
-        if (path is not null) AtomicJsonFile.Write(path, next.Entries);
+        var next = BuildSnapshot(entries);
+        if (path is not null) AtomicJsonFile.Write(path, new SavedGlossary([.. next.Entries]));
         Volatile.Write(ref snapshot, next);
+    }
+
+    private static GlossaryEngine BuildSnapshot(IEnumerable<GlossaryEntry> entries)
+    {
+        var bounded = entries.Take(MaxEntries + 1).ToArray();
+        if (bounded.Length > MaxEntries) throw new InvalidDataException("Glossary exceeds the entry limit.");
+        return new GlossaryEngine(bounded);
     }
 
     private static void Validate(GlossaryEntry entry)
@@ -84,6 +162,9 @@ public sealed class GlossaryStore
         ArgumentNullException.ThrowIfNull(entry);
         ArgumentException.ThrowIfNullOrWhiteSpace(entry.Source);
         ArgumentException.ThrowIfNullOrWhiteSpace(entry.Translation);
+        if (entry.Source.Length > MaxSourceLength || entry.Translation.Length > MaxTranslationLength ||
+            entry.Source.Any(char.IsControl) || entry.Translation.Any(char.IsControl))
+            throw new ArgumentException("Invalid glossary entry text.");
         if (entry.SourceLang == entry.TargetLang || !Languages.Contains(entry.SourceLang) || !Languages.Contains(entry.TargetLang))
             throw new ArgumentException("A glossary entry requires two distinct supported languages.");
     }

@@ -39,6 +39,21 @@ public sealed class GlobalHotkeyParserTests
     }
 
     [Fact]
+    public void ReplyAndRecorderChordsAreReservedBeforeAnyWin32Registration()
+    {
+        var api = new Registrar();
+        using var manager = new GlobalHotkeyManager(5, api);
+        IEnumerable<string> reserved = Enumerable.Range(1, 9).Select(n => $"Alt+{n}").Concat(
+            ["Ctrl+Tab", "Shift+Tab", "Tab", "Esc", "Escape", "Enter", "Return", "Backspace", "Delete"]);
+        foreach (string chord in reserved)
+        {
+            Assert.False(manager.TryRebind(new(Reply: chord), out string? error));
+            Assert.Contains("保留", error);
+        }
+        Assert.Equal(0, api.RegisterCalls);
+    }
+
+    [Fact]
     public void SwapsActionsWithoutReleasingKeysAndIgnoresRetiredMessageIds()
     {
         var api = new Registrar();

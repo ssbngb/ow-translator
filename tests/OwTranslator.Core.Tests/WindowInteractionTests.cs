@@ -24,10 +24,21 @@ public sealed class WindowInteractionTests
     [Fact]
     public async Task NativeClipboardAcceptanceAndRecoveryUseAnIsolatedWindowStation()
     {
+        await RunIsolatedClipboardFixture("--isolated-clipboard-fixture");
+    }
+
+    [Fact]
+    public async Task HistoryCopiesBothTextsWithPrivacyFormatsAndCannotCommitAfterResetOnPrivateOleClipboard()
+    {
+        await RunIsolatedClipboardFixture("--isolated-history-fixture");
+    }
+
+    private static async Task RunIsolatedClipboardFixture(string fixture)
+    {
         var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
             { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
         start.ArgumentList.Add(typeof(WindowInteractionTests).Assembly.Location);
-        start.ArgumentList.Add("--isolated-clipboard-fixture");
+        start.ArgumentList.Add(fixture);
         using var child = Process.Start(start)!;
         var stdout = child.StandardOutput.ReadToEndAsync();
         var stderr = child.StandardError.ReadToEndAsync();
@@ -39,7 +50,7 @@ public sealed class WindowInteractionTests
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args is not ["--isolated-clipboard-fixture"]) return 2;
+        if (args.Length != 1 || args[0] is not ("--isolated-clipboard-fixture" or "--isolated-history-fixture")) return 2;
         try
         {
             // Only the child switches window stations. Windows releases its private desktop and clipboard on exit.
@@ -48,7 +59,8 @@ public sealed class WindowInteractionTests
             Assert.NotEqual(0, station);
             Assert.True(SetProcessWindowStation(station), $"SetProcessWindowStation: {Marshal.GetLastWin32Error()}");
             Assert.NotEqual(0, CreateDesktop("Default", 0, 0, 0, maximumAllowed, 0));
-            CheckNativeClipboard();
+            if (args[0] == "--isolated-history-fixture") CheckNativeHistoryClipboard();
+            else CheckNativeClipboard();
             return 0;
         }
         catch (Exception error)
@@ -93,7 +105,7 @@ public sealed class WindowInteractionTests
                 TranslationMode = TranslationMode.LocalOnly,
                 Hotkeys = new("Ctrl+Alt+Shift+F6", "Ctrl+Alt+Shift+F7", "Ctrl+Alt+Shift+F8", "Ctrl+Alt+Shift+F9")
             });
-            var main = new MainWindow(host);
+            var main = new MainWindow(host, false, (_, _) => () => { });
             try
             {
                 Assert.Equal(Visibility.Visible, main.RecoveryNoticeBanner.Visibility);
@@ -116,6 +128,7 @@ public sealed class WindowInteractionTests
                 });
                 main.Show();
                 CheckHotkeyRollback(main, host, configPath);
+                CheckFocusedHotkeyMessages(main, host, application);
                 CheckCalibration(main, host, application);
                 host.StopMonitoring();
                 CheckReplyWindow(host, stagedTranslation, clipboard, main);
@@ -134,10 +147,53 @@ public sealed class WindowInteractionTests
         using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             main.SaveWithHotkeys(host.Config with { Hotkeys = next }, "Saved");
         Assert.Contains($"当前生效：{old.Reply}", main.HotkeyStatusText.Text);
+        Assert.Contains($"{old.Reply} 回话", main.HotkeySummaryText.Text);
+        Assert.DoesNotContain(next.Reply, main.HotkeySummaryText.Text);
         Assert.Equal(old, new ConfigStore(path).Load().Hotkeys);
         Assert.False(RegisterHotKey(0, 902, 7, 0x75));
         Assert.True(RegisterHotKey(0, 903, 7, 0x79));
         Assert.True(UnregisterHotKey(0, 903));
+        Assert.True(main.HkReplyBox.IsReadOnly);
+        main.RecordHotkey(main.HkReplyBox, Key.F10, ModifierKeys.Control | ModifierKeys.Alt | ModifierKeys.Shift);
+        Assert.Equal(next.Reply, main.HkReplyBox.Text);
+        Assert.Contains($"{old.Reply} 回话", main.HotkeySummaryText.Text);
+        main.RecordHotkey(main.HkReplyBox, Key.Back, ModifierKeys.None);
+        Assert.Equal(old.Reply, main.HkReplyBox.Text);
+        main.SaveWithHotkeys(host.Config with { Hotkeys = next }, "Saved");
+        Assert.Contains($"{next.Reply} 回话", main.HotkeySummaryText.Text);
+        Assert.Contains(next.Reply, main.TrayTooltip);
+        Assert.DoesNotContain(old.Reply, main.TrayTooltip);
+        Assert.Equal(next, new ConfigStore(path).Load().Hotkeys);
+        main.SaveWithHotkeys(host.Config with { Hotkeys = old }, "Restored");
+        Assert.Contains($"{old.Reply} 回话", main.HotkeySummaryText.Text);
+    }
+
+    private static void CheckFocusedHotkeyMessages(MainWindow main, AppRuntimeHost host, Application application)
+    {
+        main.NavOverlay.IsChecked = true;
+        main.UpdateLayout();
+        main.Activate();
+        main.HkReplyBox.BringIntoView();
+        main.HkReplyBox.Focus();
+        PumpUntil(main.Dispatcher, () => Keyboard.FocusedElement == main.HkReplyBox);
+        var handle = new WindowInteropHelper(main).Handle;
+        foreach (string binding in new[] { host.Config.Hotkeys.Reply, host.Config.Hotkeys.Calibrate })
+        {
+            Assert.True(GlobalHotkeyManager.TryParse(binding, out var chord, out _));
+            nint id = 0x2000 + (int)((chord.Modifiers << 8) | chord.VirtualKey);
+            SendMessage(handle, GlobalHotkeyManager.WmHotkey, id, (nint)((chord.VirtualKey << 16) | chord.Modifiers));
+            Assert.Equal(binding, main.HkReplyBox.Text);
+            Assert.False(host.ReplyBar.Snapshot.IsVisible);
+            Assert.Empty(application.Windows.OfType<CalibrationOverlayWindow>());
+            Assert.Equal(main.HkReplyBox, Keyboard.FocusedElement);
+        }
+        var revert = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(main), 0, Key.Delete)
+            { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+        main.HkReplyBox.RaiseEvent(revert);
+        Assert.True(revert.Handled);
+        Assert.Equal(host.Config.Hotkeys.Reply, main.HkReplyBox.Text);
+        main.NavDashboard.IsChecked = true;
+        main.NavDashboard.Focus();
     }
 
     private static void CheckCalibration(MainWindow main, AppRuntimeHost host, Application application)
@@ -196,7 +252,8 @@ public sealed class WindowInteractionTests
 
     private static void CheckReplyWindow(AppRuntimeHost host, StagedTranslation translation, WindowClipboard writer, Window main)
     {
-        var reply = new ReplyBarWindow(host, () => null);
+        ReplyBarLayoutResult? layout = null;
+        var reply = new ReplyBarWindow(host, () => layout);
         try
         {
             reply.OpenBar();
@@ -239,6 +296,118 @@ public sealed class WindowInteractionTests
             Assert.Equal(ReplyBarState.ClipboardFailed, host.ReplyBar.Snapshot.State);
             Assert.Equal("try copying", host.ReplyBar.Snapshot.Draft);
             Assert.Equal("previous fixture", writer.Text);
+
+            writer.Busy = false;
+            host.ReplyBar.CancelByEsc();
+            PumpUntil(reply.Dispatcher, () => !reply.IsVisible);
+            host.UpdateConfig(host.Config with { ReplyConfirmBeforeCopy = true });
+            reply.OpenBar();
+            Assert.Equal(6, reply.CalloutButtons.Children.Count);
+            Assert.Equal(ReplyBarWindow.HeightFor(host.Config), reply.Height);
+            reply.InputBox.Text = "要治疗";
+            var composition = new TextComposition(InputManager.Current, reply.InputBox, "");
+            reply.InputBox.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice, composition)
+                { RoutedEvent = TextCompositionManager.PreviewTextInputStartEvent });
+            Assert.False(RaiseReplyKey(reply, Key.Enter).Handled);
+            Assert.False(RaiseReplyKey(reply, Key.Escape).Handled);
+            Assert.Equal(ReplyBarState.Editing, host.ReplyBar.Snapshot.State);
+            reply.InputBox.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice, composition)
+                { RoutedEvent = TextCompositionManager.PreviewTextInputEvent });
+            Assert.True(RaiseReplyKey(reply, Key.Enter).Handled);
+            translation.Complete("first translation");
+            PumpUntil(reply.Dispatcher, () => reply.InputBox.Text == "first translation");
+            Assert.True(RaiseReplyKey(reply, Key.Enter, repeat: true).Handled);
+            // Even a second event accidentally marked non-repeat cannot pass without KeyUp.
+            Assert.True(RaiseReplyKey(reply, Key.Enter).Handled);
+            Assert.Equal(ReplyBarState.Preview, host.ReplyBar.Snapshot.State);
+            Assert.Equal(0, writer.AcceptedCount);
+            Assert.Equal("previous fixture", writer.Text);
+            RaiseReplyKey(reply, Key.Enter, keyUp: true);
+            reply.InputBox.SelectAll();
+            Assert.False(ApplicationCommands.Copy.CanExecute(null, reply.InputBox));
+            reply.InputBox.Text = "now edited before language change";
+            Assert.False(reply.CalloutButtons.IsEnabled);
+            Assert.IsType<Button>(reply.CalloutButtons.Children[0]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("now edited before language change", host.ReplyBar.Snapshot.RetryText);
+            reply.InputBox.Text = "edited result";
+            Assert.True(RaiseReplyKey(reply, Key.Enter).Handled);
+            PumpUntil(reply.Dispatcher, () => host.ReplyBar.Snapshot.State == ReplyBarState.CopiedToast &&
+                reply.InputBox.IsReadOnly);
+            Assert.Equal("edited result", writer.Text);
+            Assert.Equal(1, writer.AcceptedCount);
+            RaiseReplyKey(reply, Key.Enter, keyUp: true);
+
+            reply.OpenBar();
+            PumpUntil(reply.Dispatcher, () => host.ReplyBar.Snapshot.State == ReplyBarState.Editing && !reply.InputBox.IsReadOnly);
+            reply.InputBox.Text = "需要保留的手打草稿";
+            Assert.IsType<Button>(reply.CalloutButtons.Children[0]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(host.Config.QuickCallouts[0], translation.LastText);
+            translation.Complete("translated callout");
+            PumpUntil(reply.Dispatcher, () => reply.InputBox.Text == "translated callout");
+            Assert.Equal("需要保留的手打草稿", host.ReplyBar.Snapshot.Draft);
+            reply.InputBox.Text = "edited callout draft";
+            reply.SelectLanguage(2);
+            Assert.Equal(DetectedLanguage.Korean, translation.LastTarget);
+            Assert.Equal(host.Config.QuickCallouts[0], translation.LastText);
+            translation.Complete("translated in the new language");
+            PumpUntil(reply.Dispatcher, () => reply.InputBox.Text == "translated in the new language");
+            reply.OpenBar(); // F6 uses this same entry point.
+            PumpUntil(reply.Dispatcher, () => reply.InputBox.Text == "需要保留的手打草稿");
+            Assert.Null(host.ReplyBar.Snapshot.RetryText);
+            Assert.Equal(1, writer.AcceptedCount);
+
+            var keys = new byte[256];
+            Assert.True(GetKeyboardState(keys));
+            var altState = (byte[])keys.Clone();
+            altState[0x12] = altState[0xa4] = 0x80; // VK_MENU and VK_LMENU in this WPF test thread.
+            Assert.True(SetKeyboardState(altState));
+            try
+            {
+                Assert.Equal(ModifierKeys.Alt, Keyboard.Modifiers);
+                Assert.True(RaiseReplyKey(reply, Key.D5, system: true).Handled);
+            }
+            finally { Assert.True(SetKeyboardState(keys)); }
+            Assert.Equal(host.Config.QuickCallouts[0], translation.LastText);
+            translation.Complete("keyboard callout");
+            PumpUntil(reply.Dispatcher, () => reply.InputBox.Text == "keyboard callout");
+            reply.InputBox.Text = "edited before losing focus";
+            main.Activate();
+            Win32WindowStyles.TryActivateWindow(new WindowInteropHelper(main).Handle);
+            PumpUntil(reply.Dispatcher, () => !reply.IsVisible);
+            Assert.Equal(1, writer.AcceptedCount);
+            reply.OpenBar();
+            Assert.Equal("需要保留的手打草稿", reply.InputBox.Text);
+            Assert.Null(host.ReplyBar.Snapshot.RetryText);
+            RaiseEscape(reply);
+            PumpUntil(reply.Dispatcher, () => !reply.IsVisible);
+            Assert.Empty(host.ReplyBar.Snapshot.Draft);
+
+            host.UpdateConfig(host.Config with { QuickCallouts = [.. Enumerable.Range(1, 12).Select(i => $"战术短语 {i}")] });
+            const double narrowDip = 275;
+            var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(reply);
+            var narrow = new PhysicalRect(30, 30, (int)Math.Ceiling(narrowDip * dpi.DpiScaleX), 550);
+            layout = OverlayLayoutCalculator.Calculate(new(60, 50, 60, 18), narrow, dpi.DpiScaleX, dpi.DpiScaleY,
+                OverlayPosition.Above, 80, ReplyBarWindow.PreferredWidthDip, ReplyBarWindow.HeightFor(host.Config, narrowDip)).ReplyBar;
+            reply.OpenBar();
+            reply.UpdateLayout();
+            Assert.Equal(12, reply.CalloutButtons.Children.Count);
+            Assert.Equal(2, reply.CalloutButtons.Columns);
+            Assert.Equal(layout.WorkAreaBoundsDip.Height, reply.Height);
+            Assert.InRange(reply.Width, narrowDip, narrowDip + 1);
+            Assert.InRange(reply.Height, ReplyBarWindow.HeightFor(host.Config, narrowDip),
+                ReplyBarWindow.HeightFor(host.Config, narrowDip) + 1);
+            Assert.True(reply.CalloutScroll.ScrollableHeight > 0);
+            var last = Assert.IsType<Button>(reply.CalloutButtons.Children[11]);
+            last.BringIntoView();
+            PumpUntil(reply.Dispatcher, () => reply.CalloutScroll.VerticalOffset > 0);
+            host.UpdateConfig(host.Config with { ShowQuickCallouts = false });
+            layout = OverlayLayoutCalculator.Calculate(new(60, 50, 60, 18), narrow, dpi.DpiScaleX, dpi.DpiScaleY,
+                OverlayPosition.Above, 80, ReplyBarWindow.PreferredWidthDip, ReplyBarWindow.HeightFor(host.Config, narrowDip)).ReplyBar;
+            reply.RefreshCallouts();
+            reply.RefreshLayout();
+            Assert.Equal(Visibility.Collapsed, reply.CalloutScroll.Visibility);
+            Assert.Empty(reply.CalloutButtons.Children);
+            Assert.InRange(reply.Height, ReplyBarWindow.PreferredHeightDip, ReplyBarWindow.PreferredHeightDip + 1);
         }
         finally { reply.Close(); }
     }
@@ -248,6 +417,7 @@ public sealed class WindowInteractionTests
         private TaskCompletionSource? pause;
         internal volatile string Text = "previous fixture";
         internal volatile bool Waiting, Busy;
+        internal int AcceptedCount;
         internal void PauseNextCommit() => pause = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal void ResumeCommit() => pause!.SetResult();
         public ClipboardWriteResult TrySetText(nint owner, string text)
@@ -268,9 +438,38 @@ public sealed class WindowInteractionTests
             }
             if (!canCommit()) return ClipboardWriteResult.Cancelled;
             var result = TrySetText(owner, text);
-            if (result == ClipboardWriteResult.Success) onAccepted?.Invoke();
+            if (result == ClipboardWriteResult.Success && onAccepted != null)
+            {
+                onAccepted();
+                Interlocked.Increment(ref AcceptedCount);
+            }
             return result;
         }
+    }
+
+    private static void CheckNativeHistoryClipboard()
+    {
+        using var owner = new HwndSource(new HwndSourceParameters("OW Translator history fixture"));
+        var queued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int attempts = 0;
+        using var writer = new Win32ReplyClipboard(() => Task.CompletedTask, OleFlushClipboard, () =>
+        {
+            if (++attempts != 3) return Task.CompletedTask;
+            queued.SetResult();
+            return release.Task;
+        });
+        using var fixture = new AppRuntimeHostTests(writer);
+        var run = owner.Dispatcher.InvokeAsync(() => fixture.CheckHistoryClipboardAsync(text =>
+        {
+            Assert.Equal(text, Clipboard.GetText());
+            Assert.True(OpenClipboard(owner.Handle));
+            try { CheckClipboardPrivacyFormats(); }
+            finally { Assert.True(CloseClipboard()); }
+        }, GetClipboardSequenceNumber, queued, () => release.TrySetResult())).Task.Unwrap();
+        PumpUntil(owner.Dispatcher, () => run.IsCompleted);
+        run.GetAwaiter().GetResult();
+        Assert.Equal(3, attempts);
     }
 
     private static void CheckNativeClipboard()
@@ -298,17 +497,7 @@ public sealed class WindowInteractionTests
         Assert.True(OpenClipboard(owner.Handle));
         try
         {
-            foreach (string format in new[] { Win32ReplyClipboard.ExcludeFromMonitoring, Win32ReplyClipboard.IncludeInHistory,
-                Win32ReplyClipboard.UploadToCloud, Win32ReplyClipboard.AlternateCloudFormat })
-            {
-                nint handle = GetClipboardData(RegisterClipboardFormat(format));
-                Assert.NotEqual(0, handle);
-                Assert.Equal((nuint)4, GlobalSize(handle));
-                nint data = GlobalLock(handle);
-                Assert.NotEqual(0, data);
-                try { Assert.Equal(0, Marshal.ReadInt32(data)); }
-                finally { GlobalUnlock(handle); }
-            }
+            CheckClipboardPrivacyFormats();
             var busy = writer.TrySetTextAsync(owner.Handle, "busy fixture", () => true);
             PumpUntil(owner.Dispatcher, () => busy.IsCompleted);
             Assert.Equal(ClipboardWriteResult.Busy, busy.GetAwaiter().GetResult());
@@ -371,6 +560,50 @@ public sealed class WindowInteractionTests
             Assert.Equal((text, acceptedAt), Assert.Single(records));
         }
 
+        records.Clear();
+        using (var callouts = new ReplyBarController(new HybridTranslator(policy, new GlossaryStore(), clock), writer,
+            new Win32ForegroundWindowService(), () => policy.Snapshot.Generation,
+            (text, at) => { records.Add((text, at)); pipeline.RecordCopiedReply(text, at); }, () => pipeline.NowMs, clock))
+        {
+            callouts.SetWindowHandle(owner.Handle);
+            callouts.Open(0);
+            uint beforePreview = GetClipboardSequenceNumber();
+            callouts.SubmitAsync(AppConfig.DefaultQuickCallouts[0], DetectedLanguage.English, confirmBeforeCopy: true)
+                .GetAwaiter().GetResult();
+            Assert.Equal("Focus the backline", callouts.Snapshot.LastTranslation);
+            Assert.Equal(beforePreview, GetClipboardSequenceNumber());
+            Assert.Empty(records);
+            callouts.SetPreviewText("Focus their backline now");
+            writer.HoldAfterAcceptance();
+            var confirm = callouts.ConfirmPreviewAsync();
+            try
+            {
+                PumpUntil(owner.Dispatcher, () => writer.Accepted);
+                Assert.Equal(0, writer.FlushAttempts);
+                Assert.Equal(("Focus their backline now", pipeline.NowMs), Assert.Single(records));
+            }
+            finally
+            {
+                writer.AllowFlush();
+                writer.ResumeInitialFlush();
+            }
+            PumpUntil(owner.Dispatcher, () => confirm.IsCompleted);
+            confirm.GetAwaiter().GetResult();
+            Assert.Equal(ReplyBarState.CopiedToast, callouts.Snapshot.State);
+            Assert.Equal("Focus their backline now", Clipboard.GetText());
+            Assert.True(OpenClipboard(owner.Handle));
+            try { CheckClipboardPrivacyFormats(); }
+            finally { Assert.True(CloseClipboard()); }
+            pipeline.InvalidateCaptureGeneration();
+            clock.Advance(TimeSpan.FromSeconds(1));
+            Assert.Empty(ObserveEchoFrame(pipeline, engine, "Focus their backline now"));
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            Assert.Equal(MessageStatus.SuppressedSelfEcho,
+                Assert.Single(ObserveEchoFrame(pipeline, engine, "Focus their backline now")).Completion.GetAwaiter().GetResult().Status);
+            Assert.Single(records);
+            Assert.Equal(0, Volatile.Read(ref dispatches));
+        }
+
         writer.HoldAfterAcceptance();
         var replaced = writer.TrySetTextAsync(owner.Handle, "pending fixture", () => true);
         uint replacementSequence;
@@ -388,12 +621,44 @@ public sealed class WindowInteractionTests
         Assert.Equal("replacement from a different STA", Clipboard.GetText());
     }
 
+    private static void CheckClipboardPrivacyFormats()
+    {
+        foreach (string format in new[] { Win32ReplyClipboard.ExcludeFromMonitoring, Win32ReplyClipboard.IncludeInHistory,
+            Win32ReplyClipboard.UploadToCloud, Win32ReplyClipboard.AlternateCloudFormat })
+        {
+            nint handle = GetClipboardData(RegisterClipboardFormat(format));
+            Assert.NotEqual(0, handle);
+            Assert.Equal((nuint)4, GlobalSize(handle));
+            nint data = GlobalLock(handle);
+            Assert.NotEqual(0, data);
+            try { Assert.Equal(0, Marshal.ReadInt32(data)); }
+            finally { GlobalUnlock(handle); }
+        }
+    }
+
     private static IReadOnlyList<PipelineCommit> ObserveEchoFrame(PipelineCoordinator pipeline, object engine, string reply)
     {
         var permit = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));
         var frame = new CaptureFrame(2, 1, 8, new byte[8], pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
         Assert.True(pipeline.TryBeginOcr(permit, frame));
         return pipeline.CompleteOcr(permit, frame, [new($"[MyName]: {reply}", new(0, 0, 100, 20), ChatChannel.Team, 1)]);
+    }
+
+    private static KeyEventArgs RaiseReplyKey(ReplyBarWindow reply, Key key, bool repeat = false, bool keyUp = false, bool system = false)
+    {
+        var input = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(reply), 0, key)
+            { RoutedEvent = keyUp ? Keyboard.PreviewKeyUpEvent : Keyboard.PreviewKeyDownEvent };
+        if (repeat)
+        {
+            typeof(KeyEventArgs).GetMethod("SetRepeat", System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic)!.Invoke(input, [true]);
+            Assert.True(input.IsRepeat);
+        }
+        if (system)
+            typeof(KeyEventArgs).GetMethod("MarkSystem", System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic)!.Invoke(input, null);
+        reply.InputBox.RaiseEvent(input);
+        return input;
     }
 
     private static void RaiseEscape(ReplyBarWindow reply)
@@ -421,8 +686,12 @@ public sealed class WindowInteractionTests
     private sealed class StagedTranslation : ITranslator
     {
         private TaskCompletionSource<TranslationResult?>? response;
+        internal DetectedLanguage LastTarget;
+        internal string? LastText;
         public Task<TranslationResult?> TranslateAsync(TranslationRequest request, TimeSpan remaining, CancellationToken ct)
         {
+            LastTarget = request.TargetLang;
+            LastText = request.Text;
             response = new(TaskCreationOptions.RunContinuationsAsynchronously);
             return response.Task;
         }
@@ -502,6 +771,8 @@ public sealed class WindowInteractionTests
     [DllImport("kernel32.dll")] private static extern nint GlobalLock(nint handle);
     [DllImport("kernel32.dll")] private static extern nuint GlobalSize(nint handle);
     [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(nint handle);
+    [DllImport("user32.dll")] private static extern bool GetKeyboardState([Out] byte[] state);
+    [DllImport("user32.dll")] private static extern bool SetKeyboardState(byte[] state);
     [DllImport("user32.dll")] private static extern bool RegisterHotKey(nint hwnd, int id, uint modifiers, uint key);
     [DllImport("user32.dll")] private static extern bool UnregisterHotKey(nint hwnd, int id);
     [DllImport("user32.dll", EntryPoint = "SendMessageW")]
@@ -521,13 +792,21 @@ public sealed class WindowInteractionTests
         main.GlossaryDstLangCombo.SelectedIndex = 0; // Chinese
         main.SaveGlossaryEntryButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         var entry = Assert.Single(host.GetGlossaryEntries(), e => e.Source == "ui-smoke-term");
+        string oversized = Path.Combine(Path.GetDirectoryName(glossary)!, "oversized.json");
+        File.WriteAllBytes(oversized, new byte[GlossaryStore.MaxImportBytes + 1]);
+        var original = host.GetGlossaryEntries();
+        byte[] before = File.ReadAllBytes(glossary);
+        main.ImportGlossaryFile(oversized);
+        Assert.Contains("2 MiB", main.FeedbackBannerText.Text);
+        Assert.Same(original, host.GetGlossaryEntries());
+        Assert.Equal(before, File.ReadAllBytes(glossary));
         using var locked = File.Open(glossary, FileMode.Open, FileAccess.Read, FileShare.None);
         main.GlossaryGrid.SelectedItem = entry;
         main.DeleteGlossaryEntryButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Assert.Contains("删除失败", main.FeedbackBannerText.Text);
         main.GlossaryTargetBox.Text = "另一个译文";
         main.SaveGlossaryEntryButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        Assert.Contains("保存失败", main.FeedbackBannerText.Text);
+        Assert.Contains("词典操作失败", main.FeedbackBannerText.Text);
         Assert.Contains(entry, host.GetGlossaryEntries());
     }
 
@@ -572,6 +851,10 @@ public sealed class WindowInteractionTests
             Assert.Equal(layout.WorkAreaBoundsDip.Width, overlay.Width, 6);
             Assert.True(overlay.LinesScroll.ScrollableHeight > 0);
             Assert.Equal(overlay.LinesScroll.ScrollableHeight, overlay.LinesScroll.VerticalOffset, 3);
+            double translatedOnlyHeight = overlay.MeasureDesiredHeight(300);
+            overlay.UpdateConfig(new AppConfig { MaxVisibleLines = 2, ShowOriginalInOverlay = true });
+            Assert.Equal("msg", Assert.IsType<TranslationOverlayWindow.OverlayLineItem>(overlay.LinesList.Items[0]).OriginalBody);
+            Assert.True(overlay.MeasureDesiredHeight(300) > translatedOnlyHeight);
         }
         finally { overlay.Close(); }
     }

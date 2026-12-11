@@ -3,6 +3,8 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -11,6 +13,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using OwTranslator.App.Runtime;
+using OwTranslator.App.Reply;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Pipeline;
 using OwTranslator.Core.Translation;
@@ -24,6 +27,7 @@ public partial class MainWindow : Window
     private readonly TranslationOverlayWindow overlayWindow;
     private readonly ReplyBarWindow replyBarWindow;
     private readonly TrayIconService tray;
+    private readonly Func<bool, bool, Action> applyStartupRegistration;
     private readonly DispatcherTimer toastTimer;
     private readonly DispatcherTimer overlayAutoSaveTimer;
     private readonly ObservableCollection<GlossaryEntry> filteredGlossary = [];
@@ -38,10 +42,23 @@ public partial class MainWindow : Window
     private string? pendingSuggestedName;
     private IReadOnlyList<GlossaryEntry> allGlossary = [];
 
-    public MainWindow(AppRuntimeHost host)
+    private readonly bool startMinimized;
+    private bool startupComplete;
+
+    public MainWindow(AppRuntimeHost host, bool startMinimized = false)
+        : this(host, startMinimized, StartupRegistration.Apply) { }
+
+    internal MainWindow(AppRuntimeHost host, bool startMinimized, Func<bool, bool, Action> applyStartupRegistration)
     {
+        this.applyStartupRegistration = applyStartupRegistration;
         this.host = host;
+        this.startMinimized = startMinimized;
         InitializeComponent();
+        if (host.Config.HasAcceptedPrivacyNotice && (startMinimized || host.Config.StartMinimizedToTray))
+        {
+            ShowInTaskbar = false;
+            WindowState = WindowState.Minimized;
+        }
 
         GlossaryGrid.ItemsSource = filteredGlossary;
 
@@ -66,7 +83,8 @@ public partial class MainWindow : Window
                 NoSpaceWarningBanner.Visibility = suspended ? Visibility.Visible : Visibility.Collapsed;
             }));
 
-        replyBarWindow = new ReplyBarWindow(host, () => overlayWindow.ComputeLayout().ReplyBar);
+        replyBarWindow = new ReplyBarWindow(host, () =>
+            overlayWindow.ComputeLayout(replyHeight: width => ReplyBarWindow.HeightFor(host.Config, width)).ReplyBar);
 
         tray = new TrayIconService(
             onShowMain: () => QueueUi(RestoreFromTray),
@@ -77,6 +95,8 @@ public partial class MainWindow : Window
 
         host.StatusSnapshotChanged += OnStatusChanged;
         host.VisibleLinesChanged += OnVisibleLinesChanged;
+        host.HistoryChanged += OnHistoryChanged;
+        host.ReplyBar.StateChanged += OnReplyChanged;
         host.SuggestedDisplayNameChanged += OnSuggestedDisplayNameChanged;
 
         SourceInitialized += OnSourceInitialized;
@@ -84,6 +104,8 @@ public partial class MainWindow : Window
         Closing += OnWindowClosing;
 
         LoadConfigIntoControls(host.Config);
+        LoadExperienceControls(host.Config);
+        RefreshHotkeySummary();
         RefreshGlossary();
         RefreshWindowsOcrLanguages();
         ApplyStatus(host.Status);
@@ -92,6 +114,21 @@ public partial class MainWindow : Window
     private void OnStatusChanged(RuntimeStatusSnapshot status) => QueueUi(() => ApplyStatus(status));
     private void OnVisibleLinesChanged(IReadOnlyList<ChatMessage> lines) => QueueUi(() => overlayWindow.UpdateMessages(lines));
     private void OnSuggestedDisplayNameChanged(string name) => QueueUi(() => ShowSuggestedName(name));
+    private void OnHistoryChanged() => QueueUi(RefreshHistory);
+    private void OnReplyChanged(ReplyBarSnapshot snapshot)
+    {
+        if (snapshot.State != ReplyBarState.CopiedToast || string.IsNullOrWhiteSpace(snapshot.LastTranslation)) return;
+        QueueUi(() =>
+        {
+            if (IsVisible) ShowFeedback($"已复制：{ReplySummary(snapshot.LastTranslation)}");
+        });
+    }
+
+    private static string ReplySummary(string text)
+    {
+        string singleLine = text.Replace('\r', ' ').Replace('\n', ' ');
+        return singleLine.Length <= 72 ? singleLine : singleLine[..(char.IsHighSurrogate(singleLine[71]) ? 71 : 72)] + "…";
+    }
 
     private void QueueUi(Action action)
     {
@@ -113,22 +150,33 @@ public partial class MainWindow : Window
             HotkeyStatusText.Text = $"⚠ 部分热键注册失败：{error}";
             HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 214, 10));
         }
+        RefreshHotkeySummary();
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
+        if (startupComplete) return;
+        startupComplete = true;
         AnimatePageEnter(PageDashboardBody, PageDashboardSlide);
 
         if (!host.Config.HasAcceptedPrivacyNotice)
         {
             var notice = new PrivacyNoticeWindow { Owner = this };
-            if (HandlePrivacyDecision(notice.ShowDialog()) && notice.ShouldLaunchCalibration)
-                LaunchCalibration();
+            if (!HandlePrivacyDecision(notice.ShowDialog())) return;
+            if (notice.ShouldLaunchCalibration) LaunchCalibration();
         }
-        else if (HasActiveSelection(host.Config))
+        else if (host.Config.DemoMode && HasActiveSelection(host.Config))
         {
             host.StartMonitoring();
         }
+        host.ConfigureAutoMonitoring();
+        try { StartupRegistration.Reconcile(host.Config, applyStartupRegistration); }
+        catch (Exception error) when (IsStartupError(error))
+        {
+            ShowFeedback("无法更新当前用户的登录启动项。", isError: true);
+        }
+        if (startMinimized || host.Config.StartMinimizedToTray)
+            Dispatcher.BeginInvoke(() => { if (!isExiting) Hide(); });
     }
 
     internal bool HandlePrivacyDecision(bool? accepted)
@@ -149,6 +197,12 @@ public partial class MainWindow : Window
             hotkeys != null && hotkeys.TryGetAction(wParam, out var action))
         {
             handled = true;
+            if (Keyboard.FocusedElement is TextBox recorder && IsHotkeyRecorder(recorder))
+            {
+                long encoded = lParam.ToInt64();
+                RecordHotkey(recorder, new HotkeyChord((uint)encoded & 0xf, (uint)(encoded >> 16) & 0xffff));
+                return 0;
+            }
             switch (action)
             {
                 case HotkeyAction.Reply: OpenReplyAction(); break;
@@ -181,7 +235,7 @@ public partial class MainWindow : Window
             if (!shownTrayHint)
             {
                 shownTrayHint = true;
-                tray.ShowBalloon("OW Translator 已最小化到托盘", "快捷键 F6–F9 持续生效，双击托盘图标可重新打开。");
+                tray.ShowBalloon("OW Translator 已最小化到托盘", $"{HotkeySummaryText.Text}。双击托盘图标可重新打开。");
             }
             return;
         }
@@ -190,6 +244,9 @@ public partial class MainWindow : Window
         overlayAutoSaveTimer.Stop();
         host.StatusSnapshotChanged -= OnStatusChanged;
         host.VisibleLinesChanged -= OnVisibleLinesChanged;
+        host.HistoryChanged -= OnHistoryChanged;
+        host.ReplyBar.StateChanged -= OnReplyChanged;
+        HistoryList.ItemsSource = null;
         host.SuggestedDisplayNameChanged -= OnSuggestedDisplayNameChanged;
         hwndSource?.RemoveHook(WndProc);
         hotkeys?.Dispose();
@@ -201,6 +258,7 @@ public partial class MainWindow : Window
 
     private void RestoreFromTray()
     {
+        ShowInTaskbar = true;
         Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
@@ -223,6 +281,8 @@ public partial class MainWindow : Window
         PageTranslation.Visibility = Visibility.Collapsed;
         PageOverlay.Visibility = Visibility.Collapsed;
         PageGlossaryOcr.Visibility = Visibility.Collapsed;
+        PageHistory.Visibility = Visibility.Collapsed;
+        HistoryList.ItemsSource = null;
 
         if (NavDashboard.IsChecked == true)
         {
@@ -243,6 +303,11 @@ public partial class MainWindow : Window
         {
             PageGlossaryOcr.Visibility = Visibility.Visible;
             AnimatePageEnter(PageGlossaryOcrBody, PageGlossaryOcrSlide);
+        }
+        else if (NavHistory.IsChecked == true)
+        {
+            PageHistory.Visibility = Visibility.Visible;
+            RefreshHistory();
         }
     }
 
@@ -283,8 +348,13 @@ public partial class MainWindow : Window
         {
             DashPosAboveRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Above;
             DashPosBelowRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Below;
+            DashPosRightRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Right;
+            DashPosLeftRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Left;
             SetPosAboveRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Above;
             SetPosBelowRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Below;
+            SetPosRightRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Right;
+            SetPosLeftRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Left;
+            ShowOriginalCheck.IsChecked = cfg.ShowOriginalInOverlay;
 
             DashGameModeRadio.IsChecked = !cfg.DemoMode;
             DashDemoModeRadio.IsChecked = cfg.DemoMode;
@@ -306,6 +376,8 @@ public partial class MainWindow : Window
                 ? "API Key（DPAPI 加密保存 · 未设置）"
                 : "API Key（已加密保存 ✓ · 留空保持不变）";
             DisableThinkingCheck.IsChecked = cfg.DisableDeepSeekThinking;
+            AiTimeoutBox.Text = cfg.AiTimeoutMs.ToString(CultureInfo.InvariantCulture);
+            EnableAiContextCheck.IsChecked = cfg.EnableAiContext;
             AllowAiFallbackCheck.IsChecked = cfg.AllowAiFallback;
             EnableGoogleCheck.IsChecked = cfg.EnableGoogleFallback;
 
@@ -527,7 +599,125 @@ public partial class MainWindow : Window
             : null;
 
     private static bool HasActiveSelection(AppConfig cfg) =>
-        cfg.DemoMode ? cfg.DemoCaptureRect != null : cfg.CaptureAnchor != null;
+        cfg.DemoMode ? cfg.DemoCaptureRect != null : cfg.CaptureAnchor != null || cfg.CaptureAnchors.Count > 0;
+
+    private static OverlayPosition ReadPosition(RadioButton below, RadioButton right, RadioButton left) =>
+        below.IsChecked == true ? OverlayPosition.Below : right.IsChecked == true ? OverlayPosition.Right :
+        left.IsChecked == true ? OverlayPosition.Left : OverlayPosition.Above;
+
+    private void LoadExperienceControls(AppConfig cfg)
+    {
+        ReplyConfirmCheck.IsChecked = cfg.ReplyConfirmBeforeCopy;
+        ShowCalloutsCheck.IsChecked = cfg.ShowQuickCallouts;
+        CalloutsBox.Text = string.Join(Environment.NewLine, cfg.QuickCallouts);
+        LaunchAtStartupCheck.IsChecked = cfg.LaunchAtStartup;
+        StartInTrayCheck.IsChecked = cfg.StartMinimizedToTray;
+        AutoMonitorCheck.IsChecked = cfg.AutoMonitorOnGameLaunch;
+    }
+
+    private static bool IsStartupError(Exception error) => error is
+        ArgumentException or IOException or UnauthorizedAccessException or System.Security.SecurityException;
+
+    private void SaveExperienceSettings_Click(object sender, RoutedEventArgs e)
+    {
+        var previous = host.Config;
+        string[] phrases = CalloutsBox.Text.Split(['\r', '\n'],
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (phrases.Length > AppConfig.MaxQuickCallouts ||
+            phrases.Any(phrase => phrase.Length > AppConfig.MaxCalloutLength || phrase.Any(char.IsControl)) ||
+            phrases.Distinct(StringComparer.Ordinal).Count() != phrases.Length)
+        {
+            ShowFeedback("战术短语须不重复，最多 12 条且每条不超过 48 字符。", isError: true);
+            return;
+        }
+        var next = previous with
+        {
+            ReplyConfirmBeforeCopy = ReplyConfirmCheck.IsChecked == true,
+            ShowQuickCallouts = ShowCalloutsCheck.IsChecked == true,
+            QuickCallouts = [.. phrases],
+            LaunchAtStartup = LaunchAtStartupCheck.IsChecked == true,
+            StartMinimizedToTray = StartInTrayCheck.IsChecked == true,
+            AutoMonitorOnGameLaunch = AutoMonitorCheck.IsChecked == true
+        };
+        Action? rollback = null;
+        try
+        {
+            if (previous.LaunchAtStartup != next.LaunchAtStartup ||
+                next.LaunchAtStartup && previous.StartMinimizedToTray != next.StartMinimizedToTray)
+                rollback = applyStartupRegistration(next.LaunchAtStartup, next.StartMinimizedToTray);
+        }
+        catch (Exception error) when (IsStartupError(error))
+        {
+            ShowFeedback("无法更新当前用户的登录启动项。设置保留原值。", isError: true);
+            return;
+        }
+        if (!TryApplyConfig(next, "已保存回话与启动设置"))
+        {
+            try { rollback?.Invoke(); }
+            catch (Exception error) when (IsStartupError(error))
+            {
+                ShowFeedback("配置保存失败，登录启动项也无法恢复。", isError: true);
+            }
+            return;
+        }
+        host.ConfigureAutoMonitoring();
+        replyBarWindow.RefreshCallouts();
+        replyBarWindow.QueueLayout();
+        LoadExperienceControls(host.Config);
+    }
+
+    private bool IsHotkeyRecorder(TextBox box) =>
+        box == HkReplyBox || box == HkCalibrateBox || box == HkPauseBox || box == HkOverlayBox;
+
+    internal string TrayTooltip => tray.Tooltip;
+
+    private void RefreshHotkeySummary()
+    {
+        string Part(HotkeyAction action, string label) =>
+            hotkeys?.ActiveBinding(action) is { } active ? $"{active} {label}" : $"{label}未绑定";
+        HotkeySummaryText.Text = string.Join(" · ", Part(HotkeyAction.Reply, "回话"),
+            Part(HotkeyAction.Calibrate, "框选"), Part(HotkeyAction.Pause, "暂停"), Part(HotkeyAction.ToggleOverlay, "显隐"));
+        tray.SetHotkeys(hotkeys?.ActiveBinding(HotkeyAction.Reply), hotkeys?.ActiveBinding(HotkeyAction.Calibrate),
+            hotkeys?.ActiveBinding(HotkeyAction.Pause), hotkeys?.ActiveBinding(HotkeyAction.ToggleOverlay));
+    }
+
+    private void HotkeyRecorder_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        var box = (TextBox)sender;
+        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var modifiers = Keyboard.Modifiers;
+        if (key == Key.Tab && modifiers is ModifierKeys.None or ModifierKeys.Shift) return;
+        if (key is Key.ImeProcessed or Key.DeadCharProcessed) return;
+        e.Handled = true;
+        if (!e.IsRepeat) RecordHotkey(box, key, modifiers);
+    }
+
+    internal void RecordHotkey(TextBox box, Key key, ModifierKeys modifiers)
+    {
+        if (key is Key.LeftAlt or Key.RightAlt or Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or
+            Key.RightShift or Key.LWin or Key.RWin or Key.None) return;
+        RecordHotkey(box, new HotkeyChord((uint)modifiers, (uint)KeyInterop.VirtualKeyFromKey(key)));
+    }
+
+    private void RecordHotkey(TextBox box, HotkeyChord chord)
+    {
+        if (chord is { Modifiers: 0, VirtualKey: 0x08 or 0x2e })
+        {
+            var saved = host.Config.Hotkeys;
+            box.Text = box == HkReplyBox ? saved.Reply : box == HkCalibrateBox ? saved.Calibrate :
+                box == HkPauseBox ? saved.Pause : saved.ToggleOverlay;
+            HotkeyStatusText.Text = "已恢复为保存的快捷键。";
+            return;
+        }
+        string label = GlobalHotkeyManager.FormatChord(chord);
+        if (!GlobalHotkeyManager.TryParse(label, out _, out string? error))
+        {
+            HotkeyStatusText.Text = error;
+            return;
+        }
+        box.Text = label;
+        HotkeyStatusText.Text = "保存后应用新快捷键。";
+    }
 
     // ==================== QUICK & DOCK ACTIONS ====================
 
@@ -616,14 +806,58 @@ public partial class MainWindow : Window
     private void ClearHistoryButton_Click(object sender, RoutedEventArgs e)
     {
         host.ClearHistory();
+        HistorySearchBox.Clear();
+        RefreshHistory();
         ShowFeedback("已清空历史记录与悬浮窗");
+    }
+
+    private sealed record HistoryRow(TranslationHistoryEntry Entry, string Heading, Brush ChannelBrush);
+
+    private void HistoryFilter_Changed(object sender, RoutedEventArgs e) => RefreshHistory();
+
+    private void RefreshHistory()
+    {
+        if (HistoryList == null || HistorySearchBox == null || HistoryChannelCombo == null ||
+            PageHistory.Visibility != Visibility.Visible) return;
+        string query = HistorySearchBox.Text.Trim();
+        bool filterChannel = Enum.TryParse(GetSelectedTag(HistoryChannelCombo), out ChatChannel channel);
+        var selected = (HistoryList.SelectedItem as HistoryRow)?.Entry;
+        var rows = host.History.Reverse().Where(entry =>
+            (!filterChannel || entry.Message.Channel == channel) &&
+            (query.Length == 0 || entry.Message.Body.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                entry.Message.TranslatedText?.Contains(query, StringComparison.OrdinalIgnoreCase) == true ||
+                entry.Message.SenderName?.Contains(query, StringComparison.OrdinalIgnoreCase) == true))
+            .Select(entry => new HistoryRow(entry,
+                $"{entry.ObservedAt:HH:mm:ss}  {ChannelLabel(entry.Message.Channel)}  {entry.Message.SenderName ?? "未知发送者"}",
+                TranslationOverlayWindow.GetChannelBrushes(entry.Message.Channel).Channel)).ToArray();
+        HistoryList.ItemsSource = rows;
+        if (selected != null) HistoryList.SelectedItem = rows.FirstOrDefault(row => row.Entry == selected);
+    }
+
+    private static string ChannelLabel(ChatChannel channel) => channel switch
+    {
+        ChatChannel.Team => "队伍", ChatChannel.All => "全局", ChatChannel.Group => "小队",
+        ChatChannel.Whisper => "私聊", ChatChannel.SystemAlert => "系统", _ => "未知频道"
+    };
+
+    private async void CopyHistory_Click(object sender, RoutedEventArgs e)
+    {
+        if (HistoryList.SelectedItem is not HistoryRow selected)
+        {
+            ShowFeedback("请先选中一条记录。", isError: true);
+            return;
+        }
+        bool copied;
+        try { copied = await host.CopyHistoryAsync(selected.Entry, ((Button)sender).Tag is "Translation"); }
+        catch (Exception) { copied = false; }
+        ShowFeedback(copied ? "已复制所选内容" : "无法复制所选内容，请重试。", isError: !copied);
     }
 
     private void DashPosRadio_Checked(object sender, RoutedEventArgs e)
     {
-        if (loadingControls) return;
-        var pos = DashPosBelowRadio.IsChecked == true ? OverlayPosition.Below : OverlayPosition.Above;
-        TryApplyConfig(host.Config with { OverlayPosition = pos }, pos == OverlayPosition.Above ? "悬浮窗已设为聊天框上方" : "悬浮窗已设为聊天框下方");
+        if (loadingControls || !IsLoaded) return;
+        var pos = ReadPosition(DashPosBelowRadio, DashPosRightRadio, DashPosLeftRadio);
+        TryApplyConfig(host.Config with { OverlayPosition = pos }, "已更新悬浮窗首选位置");
     }
 
     private void DashRunModeRadio_Checked(object sender, RoutedEventArgs e)
@@ -743,10 +977,10 @@ public partial class MainWindow : Window
     private void PresetDeepSeek_Click(object sender, RoutedEventArgs e)
     {
         AiBaseUrlBox.Text = AppConfig.DefaultApiBaseUrl;
-        AiModelBox.Text = "deepseek-flash";
+        AiModelBox.Text = AppConfig.DefaultAiModel;
         DisableThinkingCheck.IsChecked = true;
         ModeAiRadio.IsChecked = true;
-        ShowFeedback("已填入 DeepSeek 预设（deepseek-flash）");
+        ShowFeedback("已填入 DeepSeek 预设");
     }
 
     private void PresetOpenAi_Click(object sender, RoutedEventArgs e)
@@ -848,6 +1082,12 @@ public partial class MainWindow : Window
         }
 
         var config = host.Config;
+        if (!int.TryParse(AiTimeoutBox.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int timeout) ||
+            timeout is < AppConfig.MinAiTimeoutMs or > AppConfig.MaxAiTimeoutMs)
+        {
+            error = "AI 超时须为 1500–8000 毫秒。";
+            return null;
+        }
         bool changesKey = clearApiKeyRequested || !string.IsNullOrEmpty(AiApiKeyBox.Password);
         if (changesKey)
             config = config.WithApiKey(clearApiKeyRequested ? "" : AiApiKeyBox.Password.Trim());
@@ -877,6 +1117,8 @@ public partial class MainWindow : Window
         {
             TranslationMode = mode,
             Model = AiModelBox.Text.Trim(),
+            AiTimeoutMs = timeout,
+            EnableAiContext = EnableAiContextCheck.IsChecked == true,
             DisableDeepSeekThinking = DisableThinkingCheck.IsChecked == true,
             AllowAiFallback = AllowAiFallbackCheck.IsChecked == true,
             EnableGoogleFallback = EnableGoogleCheck.IsChecked == true,
@@ -933,6 +1175,8 @@ public partial class MainWindow : Window
         {
             DashPosAboveRadio.IsChecked = live.OverlayPosition == OverlayPosition.Above;
             DashPosBelowRadio.IsChecked = live.OverlayPosition == OverlayPosition.Below;
+            DashPosRightRadio.IsChecked = live.OverlayPosition == OverlayPosition.Right;
+            DashPosLeftRadio.IsChecked = live.OverlayPosition == OverlayPosition.Left;
         }
         finally
         {
@@ -946,7 +1190,7 @@ public partial class MainWindow : Window
     private AppConfig BuildLiveOverlayAppearanceConfig()
     {
         var cfg = host.Config;
-        var pos = SetPosBelowRadio.IsChecked == true ? OverlayPosition.Below : OverlayPosition.Above;
+        var pos = ReadPosition(SetPosBelowRadio, SetPosRightRadio, SetPosLeftRadio);
         int maxLines = int.TryParse(MaxLinesBox.Text.Trim(), out int parsedLines) && parsedLines is >= 1 and <= 10
             ? parsedLines : cfg.MaxVisibleLines;
         double gap = double.TryParse(OverlayGapBox.Text.Trim(), CultureInfo.InvariantCulture, out double parsedGap) && parsedGap is >= 0 and <= 64
@@ -957,6 +1201,7 @@ public partial class MainWindow : Window
         return cfg with
         {
             OverlayPosition = pos,
+            ShowOriginalInOverlay = ShowOriginalCheck.IsChecked == true,
             MaxVisibleLines = maxLines,
             OverlayGapDip = gap,
             OverlayCompactWidth = WidthFitRadio.IsChecked != false,
@@ -1002,10 +1247,11 @@ public partial class MainWindow : Window
         { ShowFeedback("淡出秒数需在 0–300 之间（0 为常驻）", isError: true); return; }
 
         var nextHotkeys = new HotkeySettings(HkReplyBox.Text.Trim(), HkCalibrateBox.Text.Trim(), HkPauseBox.Text.Trim(), HkOverlayBox.Text.Trim());
-        var pos = SetPosBelowRadio.IsChecked == true ? OverlayPosition.Below : OverlayPosition.Above;
+        var pos = ReadPosition(SetPosBelowRadio, SetPosRightRadio, SetPosLeftRadio);
         var nextConfig = host.Config with
         {
             OverlayPosition = pos,
+            ShowOriginalInOverlay = ShowOriginalCheck.IsChecked == true,
             MaxVisibleLines = maxLines,
             OverlayGapDip = gap,
             OverlayCompactWidth = WidthFitRadio.IsChecked != false,
@@ -1050,6 +1296,7 @@ public partial class MainWindow : Window
         var nextConfig = host.Config with
         {
             OverlayPosition = defaults.OverlayPosition,
+            ShowOriginalInOverlay = defaults.ShowOriginalInOverlay,
             OverlayCompactWidth = defaults.OverlayCompactWidth,
             OverlayMaxWidthDip = defaults.OverlayMaxWidthDip,
             MaxVisibleLines = defaults.MaxVisibleLines,
@@ -1069,6 +1316,7 @@ public partial class MainWindow : Window
         if (hotkeys == null)
         {
             TryApplyConfig(next, message);
+            RefreshHotkeySummary();
             return;
         }
 
@@ -1084,6 +1332,7 @@ public partial class MainWindow : Window
         HotkeyStatusText.Foreground = new SolidColorBrush(error == null
             ? Color.FromRgb(48, 209, 88) : Color.FromRgb(255, 69, 58));
         HotkeyStatusText.Text = error ?? $"✓ 已绑定：{next.Hotkeys.Reply} · {next.Hotkeys.Calibrate} · {next.Hotkeys.Pause} · {next.Hotkeys.ToggleOverlay}";
+        RefreshHotkeySummary();
         ShowFeedback(error ?? message, isError: error != null);
     }
 
@@ -1222,14 +1471,11 @@ public partial class MainWindow : Window
         if (!Enum.TryParse<DetectedLanguage>(GetSelectedTag(GlossarySrcLangCombo), out var srcLang) ||
             !Enum.TryParse<DetectedLanguage>(GetSelectedTag(GlossaryDstLangCombo), out var dstLang) || srcLang == dstLang)
         { ShowFeedback("请选择两种不同的原文与目标语言", isError: true); return; }
-        try
+        RunGlossaryOperation(() =>
         {
             host.UpsertGlossaryEntry(new GlossaryEntry(src, dst, srcLang, dstLang, GlossaryProtectInlineCheck.IsChecked == true));
-        }
-        catch (Exception ex) when (ex is ArgumentException or System.IO.IOException or UnauthorizedAccessException)
-        { ShowFeedback($"词条保存失败：{ex.Message}", isError: true); return; }
-        RefreshGlossary();
-        ShowFeedback($"词条「{src} → {dst}」已热生效");
+            return "词条已保存并生效。";
+        });
     }
 
     private void DeleteGlossaryEntry_Click(object sender, RoutedEventArgs e)
@@ -1245,6 +1491,62 @@ public partial class MainWindow : Window
         { ShowFeedback($"词条删除失败：{ex.Message}", isError: true); return; }
         RefreshGlossary();
         ShowFeedback($"已删除词条「{entry.Source}」");
+    }
+
+    private void ImportGlossary_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "JSON 词典 (*.json)|*.json" };
+        if (dialog.ShowDialog(this) != true) return;
+        ImportGlossaryFile(dialog.FileName);
+    }
+
+    internal void ImportGlossaryFile(string path) =>
+        RunGlossaryOperation(() => $"已合并 {host.ImportGlossary(path)} 条词条。");
+
+    private void ExportGlossary_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Filter = "JSON 词典 (*.json)|*.json", DefaultExt = ".json", FileName = "OWTranslator-glossary.json"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        bool changesOnly = ((Button)sender).Tag is "Changes";
+        RunGlossaryOperation(() => $"已导出 {host.ExportGlossary(dialog.FileName, changesOnly)} 条词条。");
+    }
+
+    private void RestoreGlossary_Click(object sender, RoutedEventArgs e)
+    {
+        if (MessageBox.Show(this, "恢复内置词典会移除自定义和改写词条。确定继续？", "恢复内置词典",
+            MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        RunGlossaryOperation(() => { host.RestoreGlossary(); return "已恢复内置词典。"; });
+    }
+
+    private void RestoreGlossaryEntry_Click(object sender, RoutedEventArgs e)
+    {
+        if (GlossaryGrid.SelectedItem is not GlossaryEntry entry || !host.GetGlossaryEntries().Contains(entry))
+        {
+            ShowFeedback("请先选中要还原的词条。", isError: true);
+            return;
+        }
+        RunGlossaryOperation(() => host.RestoreGlossaryEntry(entry) ? "已还原所选内置词条。" : "所选词条为自定义项。");
+    }
+
+    private void RunGlossaryOperation(Func<string> operation)
+    {
+        try
+        {
+            string feedback = operation();
+            RefreshGlossary();
+            ShowFeedback(feedback);
+        }
+        catch (OwTranslator.Core.Storage.ManagedExportPathException)
+        {
+            ShowFeedback("不能导出到应用管理的配置或词典文件，请改选其他路径。", isError: true);
+        }
+        catch (Exception error) when (error is InvalidDataException or JsonException or IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            ShowFeedback("词典操作失败。请检查文件权限、2 MiB 上限和词条格式。", isError: true);
+        }
     }
 
     // ==================== HELPERS & ANIMATED TOAST ====================
@@ -1286,7 +1588,11 @@ public partial class MainWindow : Window
         var fade = new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease };
         fade.Completed += (_, _) =>
         {
-            if (FeedbackToast.Opacity <= 0.01) FeedbackToast.Visibility = Visibility.Collapsed;
+            if (FeedbackToast.Opacity <= 0.01)
+            {
+                FeedbackToast.Visibility = Visibility.Collapsed;
+                FeedbackBannerText.Text = "";
+            }
         };
         FeedbackToast.BeginAnimation(OpacityProperty, fade);
         ToastSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, -8, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });

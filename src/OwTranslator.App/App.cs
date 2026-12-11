@@ -6,7 +6,7 @@ namespace OwTranslator.App;
 
 internal sealed class App : Application
 {
-    internal static int RunMainWindow()
+    internal static int RunMainWindow(bool startMinimized)
     {
         var app = new App
         {
@@ -22,7 +22,7 @@ internal sealed class App : Application
         using var host = new AppRuntimeHost();
         ThemeManager.Initialize(app, host.Config.Theme);
 
-        var mainWindow = new MainWindow(host);
+        var mainWindow = new MainWindow(host, startMinimized);
         app.MainWindow = mainWindow;
         int result = app.Run(mainWindow);
         host.Dispose();

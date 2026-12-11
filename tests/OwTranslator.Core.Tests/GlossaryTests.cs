@@ -8,6 +8,93 @@ namespace OwTranslator.Core.Tests;
 public sealed class GlossaryTests
 {
     [Theory]
+    [InlineData("""[{"Source":"x","Translation":"y","SourceLang":0,"TargetLang":1}]""")]
+    [InlineData("""[{"Source":"x","Translation":" ","SourceLang":2,"TargetLang":1}]""")]
+    [InlineData("""[{"Source":"x","Translation":"译","SourceLang":2,"TargetLang":1},{"Source":"Ｘ","Translation":"另","SourceLang":2,"TargetLang":1}]""")]
+    [InlineData("""[{"Source":"x","Source":"z","Translation":"译","SourceLang":2,"TargetLang":1}]""")]
+    [InlineData("""[{"Source":"x","Translation":"译","SourceLang":2,"TargetLang":1,"Unexpected":true}]""")]
+    public void ImportRejectsMalformedOrDuplicateEntriesWithoutChangingMemoryOrDisk(string contents)
+    {
+        using var fixture = new GlossaryIoFixture();
+        var store = fixture.Store;
+        store.Upsert(new("track opponents", "盯住对手", DetectedLanguage.English, DetectedLanguage.Chinese));
+        var snapshot = store.Snapshot;
+        byte[] previous = File.ReadAllBytes(fixture.LivePath);
+        File.WriteAllText(fixture.ExternalPath, contents);
+        var error = Record.Exception(() => store.Import(fixture.ExternalPath));
+        Assert.True(error is ArgumentException or System.Text.Json.JsonException);
+        Assert.Same(snapshot, store.Snapshot);
+        Assert.Equal(previous, File.ReadAllBytes(fixture.LivePath));
+    }
+
+    [Fact]
+    public void GlossaryImportAndExportMergeAtomicallyAndRestoreSingleAndAllDefaults()
+    {
+        using var fixture = new GlossaryIoFixture();
+        var store = fixture.Store;
+        var english = DetectedLanguage.English;
+        var chinese = DetectedLanguage.Chinese;
+        int baseline = store.Snapshot.Entries.Count;
+        Assert.True(store.Snapshot.TryTranslate("gg", english, chinese, out var original));
+        File.WriteAllText(fixture.ExternalPath, """
+            [{"Source":" gg ","Translation":"胜负已定","SourceLang":2,"TargetLang":1},
+             {"Source":"watch their dive","Translation":"注意对面突进","SourceLang":2,"TargetLang":1,"ProtectInline":true}]
+            """);
+        Assert.Equal(2, store.Import(fixture.ExternalPath));
+        Assert.Equal(baseline + 1, store.Snapshot.Entries.Count);
+        Assert.True(new GlossaryStore(fixture.LivePath).Snapshot.TryTranslate("gg", english, chinese, out var overridden));
+        Assert.Equal("胜负已定", overridden);
+        Assert.Equal(2, store.Export(fixture.ExternalPath, changesOnly: true));
+        Assert.Equal(2, new GlossaryStore().Import(fixture.ExternalPath));
+        Assert.Equal(baseline + 1, store.Export(fixture.ExternalPath, changesOnly: false));
+        Assert.Equal(baseline + 1, new GlossaryStore().Import(fixture.ExternalPath));
+        Assert.True(store.RestoreDefaultEntry("gg", english, chinese));
+        Assert.False(store.RestoreDefaultEntry("watch their dive", english, chinese));
+        Assert.True(store.Snapshot.TryTranslate("gg", english, chinese, out var restored));
+        Assert.Equal(original, restored);
+        store.RestoreDefaults();
+        Assert.Equal(baseline, new GlossaryStore(fixture.LivePath).Snapshot.Entries.Count);
+        Assert.Equal(0, store.Export(fixture.ExternalPath, changesOnly: true));
+    }
+
+    [Fact]
+    public void OversizedGlossaryAndWriteFailurePreserveTheActiveSnapshot()
+    {
+        using var fixture = new GlossaryIoFixture();
+        fixture.Store.RestoreDefaults();
+        var snapshot = fixture.Store.Snapshot;
+        using (var input = File.Create(fixture.ExternalPath)) input.SetLength(GlossaryStore.MaxImportBytes + 1);
+        Assert.Throws<InvalidDataException>(() => fixture.Store.Import(fixture.ExternalPath));
+        File.WriteAllText(fixture.ExternalPath, """[{"Source":"gg","Translation":"替换","SourceLang":2,"TargetLang":1}]""");
+        using (File.Open(fixture.LivePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Assert.True(Record.Exception(() => fixture.Store.Import(fixture.ExternalPath)) is IOException or UnauthorizedAccessException);
+        Assert.Same(snapshot, fixture.Store.Snapshot);
+    }
+
+    [Fact]
+    public void DefaultCalloutsWorkOfflineInEachTargetIncludingWithLegacyEditedGlossary()
+    {
+        using var fixture = new GlossaryIoFixture();
+        File.WriteAllText(fixture.LivePath, """[{"Source":"gg","Translation":"旧配置保留","SourceLang":2,"TargetLang":1}]""");
+        var legacy = new GlossaryStore(fixture.LivePath);
+        foreach (var store in new[] { fixture.Store, legacy })
+        foreach (string callout in AppConfig.DefaultQuickCallouts)
+        foreach (var target in new[] { DetectedLanguage.English, DetectedLanguage.Korean, DetectedLanguage.Japanese })
+            Assert.True(store.Snapshot.TryTranslate(callout, DetectedLanguage.Chinese, target, out _), $"{callout} ({target})");
+        Assert.True(legacy.Snapshot.TryTranslate("gg", DetectedLanguage.English, DetectedLanguage.Chinese, out var custom));
+        Assert.Equal("旧配置保留", custom);
+    }
+
+    private sealed class GlossaryIoFixture : IDisposable
+    {
+        private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory();
+        public string LivePath => Path.Combine(directory.FullName, "glossary.json");
+        public string ExternalPath => Path.Combine(directory.FullName, "export.json");
+        public GlossaryStore Store => store ??= new(LivePath);
+        private GlossaryStore? store;
+        public void Dispose() => directory.Delete(recursive: true);
+    }
+    [Theory]
     [InlineData(" tank　DIFF ", English, Japanese, "タンク差")]
     [InlineData("탱차이", Korean, Chinese, "坦克差距")]
     [InlineData("タンク差", Japanese, English, "tank diff")]
@@ -228,6 +315,73 @@ public sealed class GlossaryTests
                 backup, null, System.Security.Cryptography.DataProtectionScope.CurrentUser)));
         }
         finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("source length")]
+    [InlineData("translation length")]
+    [InlineData("line break")]
+    [InlineData("carriage return")]
+    [InlineData("nul")]
+    public void ImportAndUpsertRejectInvalidTextWithoutChangingDiskOrSnapshot(string invalid)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = Path.Combine(directory.FullName, "glossary.json");
+            string import = Path.Combine(directory.FullName, "import.json");
+            var store = new GlossaryStore(path);
+            var valid = new GlossaryEntry("fixture valid term", "样例", English, Chinese);
+            store.Upsert(valid);
+            byte[] before = File.ReadAllBytes(path);
+            var snapshot = store.Snapshot;
+            GlossaryEntry bad = invalid switch
+            {
+                "source length" => valid with { Source = new string('s', GlossaryStore.MaxSourceLength + 1) },
+                "translation length" => valid with { Translation = new string('译', GlossaryStore.MaxTranslationLength + 1) },
+                "line break" => valid with { Translation = "换\n行" },
+                "carriage return" => valid with { Source = "source\r" },
+                _ => valid with { Source = "source\0" }
+            };
+            File.WriteAllText(import, System.Text.Json.JsonSerializer.Serialize(new[] { valid with { Translation = "更改" }, bad }));
+            Assert.ThrowsAny<ArgumentException>(() => store.Import(import));
+            Assert.ThrowsAny<ArgumentException>(() => store.Upsert(bad));
+            Assert.Same(snapshot, store.Snapshot);
+            Assert.Equal(before, File.ReadAllBytes(path));
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void TotalEntryLimitRejectsMergedImportAndAdditionalUpsertBeforePublication()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = Path.Combine(directory.FullName, "glossary.json");
+            string input = Path.Combine(directory.FullName, "import.json");
+            var store = new GlossaryStore(path);
+            store.RestoreDefaults();
+            byte[] before = File.ReadAllBytes(path);
+            int slots = GlossaryStore.MaxEntries - store.Snapshot.Entries.Count;
+            var fixture = Enumerable.Range(0, slots + 1).Select(i => new GlossaryEntry($"guard-fixture-{i}", "a", English, Chinese)).ToArray();
+            File.WriteAllText(input, System.Text.Json.JsonSerializer.Serialize(fixture));
+            Assert.True(new FileInfo(input).Length <= GlossaryStore.MaxImportBytes);
+            var snapshot = store.Snapshot;
+            Assert.Throws<InvalidDataException>(() => store.Import(input));
+            Assert.Same(snapshot, store.Snapshot);
+            Assert.Equal(before, File.ReadAllBytes(path));
+
+            File.WriteAllText(input, System.Text.Json.JsonSerializer.Serialize(fixture[..^1]));
+            Assert.Equal(slots, store.Import(input));
+            before = File.ReadAllBytes(path);
+            snapshot = store.Snapshot;
+            Assert.Equal(GlossaryStore.MaxEntries, snapshot.Entries.Count);
+            Assert.Throws<InvalidDataException>(() => store.Upsert(fixture[^1]));
+            Assert.Same(snapshot, store.Snapshot);
+            Assert.Equal(before, File.ReadAllBytes(path));
+        }
+        finally { directory.Delete(true); }
     }
 
     [Fact]

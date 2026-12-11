@@ -116,7 +116,8 @@ public sealed class TimelineAligner
         SelfEchoFilter echo, FilterSettings settings)
     {
         var message = new ChatMessage(++lastSeq, confirmed.SenderName, confirmed.Body, confirmed.Channel,
-            confirmed.SourceLang, observedAt, epoch, confirmed.Status, null);
+            confirmed.SourceLang, observedAt, epoch, confirmed.Status, null)
+            { IsAiContextEligible = confirmed.IsAiContextEligible };
         if (history.Count == Capacity)
             history.RemoveAt(0);
         history.Add(new Entry(message, firstSpelling));

@@ -36,6 +36,8 @@
                     <TextBlock Foreground="{DynamicResource TextPrimaryBrush}" FontWeight="SemiBold" FontSize="13.5" Text="远端翻译发送范围" />
                     <TextBlock Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"
                                Text="非离线模式下仅经 HTTPS 发送剥离前缀后的正文或回话输入（正文内手打提及的人名如 heal Kim99 会随正文外发）。" />
+                    <TextBlock Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,5,0,0"
+                               Text="AI 入站默认可附带近 60 秒内最多 3 条已过滤正文，可在「翻译引擎」关闭。本局记录只保留在内存。" />
                 </StackPanel>
                 <Border Style="{StaticResource FullDivider}" />
                 <StackPanel Margin="18,13,18,13">

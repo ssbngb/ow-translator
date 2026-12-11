@@ -15,6 +15,8 @@ public sealed class OneOcrRuntimeLocator
         "OWTranslator", "oneocr");
     private readonly string manualDirectory = Path.Combine(AppContext.BaseDirectory, "runtimes", "oneocr");
 
+    public string CacheDirectory => cache;
+
     public OneOcrRuntimeLocator() { }
 
     internal OneOcrRuntimeLocator(string manualDirectory, string cache)

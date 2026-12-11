@@ -18,11 +18,19 @@ public sealed record OcrNativeGeometry(float X1, float Y1, float X2, float Y2,
     float X3, float Y3, float X4, float Y4, int ImageWidth, int ImageHeight);
 
 public sealed record ParsedMessage(string? SenderName, string Body, ChatChannel Channel,
-    DetectedLanguage SourceLang, MessageStatus Status = MessageStatus.Pending);
+    DetectedLanguage SourceLang, MessageStatus Status = MessageStatus.Pending)
+{
+    internal bool IsAiContextEligible { get; init; }
+}
 
 public sealed record ChatMessage(long Seq, string? SenderName, string Body, ChatChannel Channel,
     DetectedLanguage SourceLang, long FirstObservedAtMs, long TimelineEpoch,
-    MessageStatus Status = MessageStatus.Pending, string? TranslatedText = null);
+    MessageStatus Status = MessageStatus.Pending, string? TranslatedText = null)
+{
+    internal bool IsAiContextEligible { get; init; }
+}
+
+public sealed record TranslationHistoryEntry(ChatMessage Message, DateTimeOffset ObservedAt);
 
 public sealed record CommitResult(ChatMessage Message, bool SuppressAutoTargetLangUpdate = false,
     string? SuggestedDisplayName = null);

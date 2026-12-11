@@ -25,7 +25,7 @@
 
 ## 2. 并发策略门控与网络安全（`PolicyGate`）
 
-- **写锁变更**：凡影响外发接收方或传输路径的变更（`TranslationMode`、`AllowAiFallback`、Google 开关、`ApiBaseUrl`/`Model`/`ApiKey`/`ProxyConfig`），必须在 **`PolicyGate` 写锁内**原子执行：① 递增 `PolicyGeneration`；② 替换策略快照与新 `ActivePolicyCts` 并取出 `oldPolicyCts`；③ **释放写锁后再在锁外调用 `oldPolicyCts.Cancel()`**（防止同步取消回调重入死锁）。
+- **写锁变更**：外发目标、翻译模式、降级、代理、AI 超时、有效思考配置或上下文策略有变更时，`PolicyGate` 在写锁内递增 `PolicyGeneration`、替换策略快照与 `ActivePolicyCts`，再于锁外取消旧代际。启用 AI 上下文时，过滤设置变更也使旧代际失效。上下文随策略变更与 `TimelineEpoch` 重置清空。
 - **读锁派发**：每次远端 HTTP 请求（含 L2 翻译、Bing 网页会话获取/刷新、AI 降级重试、「测试连通性」）必须在 **`PolicyGate` 读锁内**完成三步：① 校验 `request.PolicyGeneration == current.PolicyGeneration`、`request.TimelineEpoch == currentTimelineEpoch`（对局翻译任务）及目标主机在当前允许集合内；② 链接请求 CT 至 `current.ActivePolicyCts.Token`；③ **在读锁内调用 `sendTask = client.SendAsync(..., linkedCt)`**，立即释放读锁并在锁外 `await sendTask`。校验失败直接中止；已入传输层请求靠 `oldPolicyCts.Cancel()` 尽力取消，过期返回一律丢弃。
 - **传输硬规则**：
   - 自定义 `ApiBaseUrl` 强制 `https://`；仅放行 `http://localhost` / `http://127.0.0.1` / `http://[::1]`（UI 明示）且**强制 `UseProxy = false`**（绕过系统代理与自定义 HTTP/SOCKS5 代理）；
@@ -54,7 +54,7 @@
    - **状态 2（3D 动态空闲）**：每 150ms 亮文字带启发式（`< 0.2ms`），命中切状态 3；每 750ms 低频盲检 OCR。
    - **状态 3（活跃突发 4s）**：每 250ms OCR；4s 无变化回落状态 2。
 3. **前后双检抓屏（`IScreenCapturer`）**：
-   - **游戏模式**：选区相对 `Overwatch.exe` 客户区物理像素偏移保存，随窗口拖动。最小化期间停止抓屏，同尺寸还原后自动续跑。客户区分辨率变化、`WM_DISPLAYCHANGE` 或选区越界时暂停并提示重校准。桌面暂不可用时按原抓屏门禁低频重试。
+   - **游戏模式**：选区按 `ClientWidth x ClientHeight` 保存，坐标是相对游戏客户区的物理像素。旧版单锚点加载时迁入尺寸表。窗口移动、显示器变化或最小化还原后，当前尺寸有合法锚点时自动复用，未命中或越界时暂停并提示重新框选。桌面暂不可用时按原抓屏门禁低频重试。
    - **抓前 + 抓后双检**：`BitBlt` 前后均校验前台合法、未最小化、客户区未变、且 `GetWindow` 向上遍历 `Overwatch.exe` 之上的可见非透明顶层窗（仅排除不重叠的 `TranslationOverlayWindow`；`ReplyBarWindow` 相交视为遮挡）无覆盖 `CaptureRect`。抓前失败跳过，抓后变化丢帧。*(显式边界：桌面 `BitBlt` 无法与 DWM 绝对原子互斥，非内核级采集。)*
    - **尺寸护栏**：校准校验 `Width <= MaxImageDimension && Height <= MaxImageDimension` 且 `Stride * Height <= 16 MB (16,777,216 B)`。
    - **帧不变量**：Top-Down 32-bit `BGRA8888`，`Stride >= Width * 4`，**强制写入 `A = 255`**，记录单调时钟 `long CapturedAt`。
@@ -87,21 +87,23 @@
    - **严格时钟**：仅当 `Candidate.FirstObservedAt >= RecentReply.CopiedAt` 且差值 `<= 10.0s` 时允许匹配（同一单调时钟；复制前极短瞬间上屏但复制后首次采到属已知观测边界）。
    - **跳过规则**：`SenderName` 为空/`null`、未配置「我的游戏内显示名称」、关闭自译屏蔽、或主播模式匿名名不匹配 → **跳过抑制一律保留**。
    - **双重联合条件**（配置 `Name#1234` 自动去 `#` 后缀）：(1) 非空 `SenderName` 去首尾空白与括号后与配置名完整精确匹配（`OrdinalIgnoreCase`，禁模糊/前缀）；(2) 正文经固定四步规范化（`Unicode NFKC` → `Trim` → 连续空白折为单 ASCII 空格 → `OrdinalIgnoreCase`，禁去标点/近似）后，按 FIFO 命中近期已成功复制队列（最多 5 条、规范化长度 `>= 4`、满足 10s 时钟窗）最早未消耗条目 → 消耗并标 `SuppressedSelfEcho`。
-   - **显式取舍**：长度 `< 4` 短句（如 `힐좀`/`gg`/`c9`）不抑制；同名不同标签或主播匿名名恰撞配置名且 10s 内同句属已知极端碰撞例外。
-   - **候选绑定提示**：未配置显示名 + 新 `Seq` 具**非空 `SenderName`** + 满足 10s 窗与长度 `>= 4` 规范化正文匹配 → 不丢弃消息，不覆盖回话自动目标语，在仪表盘提示一键绑定。
+   - **显式取舍**：绑定显示名后，正文至少含两个非空白字符和一个字母才可匹配。`gg`、`c9` 继续保留；同名不同标签或主播匿名名恰撞配置名且 10s 内同句属已知极端碰撞例外。
+   - **候选绑定提示**：未配置显示名 + 新 `Seq` 具**非空 `SenderName`** + 满足 10s 窗与长度 `>= 4` 规范化正文匹配 → 保留消息和回话自动目标语，在仪表盘提示一键绑定，并排除该消息作为后续 AI 上下文。
 9. **分层翻译与独立截止（`HybridTranslator` + `PipelineCoordinator`）**：
    - 有界队列 `maxQueue = 16`（队满淘汰最旧未翻项标 `DroppedBackpressure`），并发 `maxConcurrency = 3`；
-   - **独立过期截止 `MaxMessageAge = 4.0s`**（自 `FirstObservedAt` 起算）：创建任务即绑定 `FirstObservedAt + 4.0s` 定时 CTS（链接 `ActiveEpochCts`），排队或远端在途到点均转 `Expired`；出队校验 `TimelineEpoch` 且 `remaining > 0.3s` 才派发；
+   - **独立过期截止**从 `FirstObservedAt` 起算。免费及离线为 4.0s。AI 使用 4.0s 和「AI 超时 + 已启用的免费链 3.0s + 管线 1.0s」中的较大值。排队和在途处理共用该截止，且仅在剩余超过 0.3s 时出队派发。
    - **L0**：本地 OW 术语直译（`< 1ms`）；**离线模式严格止步 L0**。
-   - **L1**：会话级 LRU 缓存，键 `(Direction, SourceLang, PrimarySourceLang, TargetLang, ActualServingProviderId, ModelOrEndpoint, EffectiveThinking, GlossaryVersionHash, NormalizedText)`。AI 提供商身份包含实际是否发送禁用 thinking 的参数。AI 降级至 Bing 的结果只记在 `EdgeFree` 下。词典热修改立即变更 `GlossaryVersionHash`。
-   - **L2**：总预算 `Min(3.0s, remaining)`，经 `PolicyGate` 读锁派发：
+   - **L1**：会话级 LRU 缓存，键 `(Direction, SourceLang, PrimarySourceLang, TargetLang, ActualServingProviderId, ModelOrEndpoint, EffectiveThinking, GlossaryVersionHash, NormalizedText)`。携带上下文的 AI 结果跳过读取和写入。AI 降级至 Bing 的结果只记在 `EdgeFree` 下。词典热修改立即变更 `GlossaryVersionHash`。
+   - **L2**：免费链上限 3.0s。AI 在配置的 AI 超时之外可为可选降级保留最多 3.0s，两者都受调用方剩余截止时间限制，并经 `PolicyGate` 读锁派发。
      - 免费链（每个请求生成独立占位符前缀，保护句内含义明确的内置术语和显式勾选句内保护的自定义词条；占位符破损时在当前通道剩余预算内用原文重试一次，空译文算失败）：Bing 网页翻译（保留提供方 ID `EdgeFree`，`https://cn.bing.com:443` 同源 GET `/translator` 与表单 POST `/ttranslatev3` 共用 `2.2s`，受整链剩余预算限制）→ MyMemory（`1.2s`，`UTF-8 <= 500B`、显式 `langpair={src}|{dst}`、429 / `MYMEMORY WARNING` 触发熔断）→ Google Web（仅配代理或显式启用，`1.2s`）。统一熔断：网络/超时/429/5xx/配额/空译文连败 3 次冷却 60s。若 429/5xx 给出有效 Retry-After，则立即冷却至少 60s；期满只允许一个半开探测，主动取消不计失败。
      - Bing 会话按策略代际和页面 TTL 在内存中复用。保持全局 `UseCookies=false`，仅在固定同源 POST 附上适用 Cookie。遇重定向、验证码、字段缺失或空译文即判失败。占位符损坏时只允许上述一次原文重试。401/403 最多刷新一次，200 响应含验证码视为失败。会话锁内已经排队的请求共享最近一次获取失败。诊断记录仅含 `Host / Path / StatusCode / LatencyMs`，提供方与传输结果枚举仅供内存健康面板路由。
-     - AI 引擎：DeepSeek 预设 `ApiBaseUrl = "https://api.deepseek.com"`（自动拼 `/v1/chat/completions`，兼容已含完整路径）、模型 `deepseek-flash`、默认发送 `"thinking": { "type": "disabled" }`（非 DeepSeek 服务默认关）；AI 主请求限时 `Min(2.2s, 预算)`，失败且允许降级时免费链仅用扣除已耗时后的余额。
+     - AI 引擎：预设端点 `https://api.deepseek.com`，默认模型 `deepseek-flash`，DeepSeek 官方端点默认发送 `"thinking": { "type": "disabled" }`。AI 超时可设 1500–8000ms，默认 3500ms。提示要求只输出自然简短的单行游戏译文。
+     - 新安装在接受新版隐私声明后默认开启 AI 入站上下文。缺少该字段且已同意旧版声明的配置升级时继续使用单句外发。只使用同代际中确认过的玩家消息正文，最多 3 条，每条最多 512 字符，发送时须在 60 秒内。源行须有可信的已剥离玩家前缀，且通过频道及自译回声过滤；系统和语音轮盘正文、带歧义前缀的续行及已匹配的自译回声不进入上下文。HTTP 请求构建前再次检查正文的单调时间戳。历史作为独立参考轮次，当前正文是最后一个用户轮次。模型回显历史、拼接多行或返回超长结果时，在同一 AI 预算内做一次单句重试，失败后遵循原降级策略。免费通道、离线、回话和探测不携带上下文。入站目标仍为简体中文。
 10. **非阻塞有序回填（`TranslationOverlayWindow`）**：
     - 每次插入/更新后可见列表严格 `visible[i].Seq < visible[i+1].Seq`（`outOfOrder = 0`）；
-    - 最多保留 `MaxVisibleLines`（默认 5）条最高 `Seq` 已译消息：允许 `Seq 2` 先展示，随后 `Seq 1` 在 4.0s 内完成且可见未满（或 `Seq 1 > 最旧可见 Seq`）时按 `Seq` 插入上方；已有 5 条更新 `Seq` 时，晚到更旧 `Seq` 直接忽略**绝不挤掉新消息**；
-    - 任意非译文终态（`SkippedLocal`/`SuppressedSelfEcho`/`Failed`/`Cancelled`/`Expired`/`DroppedBackpressure`）绝不阻塞后续 `Seq`；超 4.0s 或 `TimelineEpoch`/`PolicyGeneration` 过期回调一律丢弃。
+    - 最多保留 `MaxVisibleLines`（默认 5）条最高 `Seq` 已译消息。截止前返回的译文按 `Seq` 插入，旧译文不会挤掉更新的行。
+    - 非译文终态不阻塞后续 `Seq`。超过请求截止时间或代际失效的回调一律丢弃。
+    - 「本局记录」单独保留最近 100 条已译消息，包含时间、频道、发送者、正文和译文。记录只驻内存，清空、重置代际、退出时释放。复制所选正文或译文走同一个排除剪贴板历史与云同步的写入器，不登记回话回声。
 
 ---
 
@@ -130,15 +132,18 @@
 
 ## 5. GUI、悬浮窗与安全回话条规格（`OwTranslator.App`）
 
-- **译文悬浮窗**：`[原始玩家名] 译文`（3px 频道色条：队伍 `#38BDF8`、全局 `#F97316`、小队 `#4ADE80`、私聊 `#F472B6`；未知发送者仅色条 + 译文）。`Gap = 8 DIPs`，`MinOverlayHeight = 48 DIPs`，严格限定在 `CaptureRect` 中心所在屏 `WorkArea`（支持多屏混合 DPI/负坐标）：首选侧不足 48 DIPs 自动翻侧，两侧均不足则钳制 `MaxHeight` 绝不侵入 `CaptureRect`；四侧均不足 48 DIPs 则暂停悬浮窗并提示重校准。空闲可配秒数淡出（默认 12s，0 常驻）。
+- **译文悬浮窗**：`[原始玩家名] 译文`，保留频道色条。支持上、下、右、左优先，在同屏工作区内换侧或临时隐藏，始终避开原选区。可选缩小一行原文，使用已剥离前缀的正文，纳入实际测量和滚动高度。空闲可配秒数淡出（默认 12s，0 常驻）。
 - **回话条（`ReplyBarWindow`）**：
   - 前台状态机：`GameForeground` / `ReplyBarForeground` / `ExternalForeground`。`F6` 呼出记录 `previousHwnd`（优先放远离 `CaptureRect` 外缘，其次侧方 `WorkArea`；极端相交时触发遮挡门禁暂停抓屏）。
-  - 每次打开/提交递增 `replySessionId` + 独立 CTS；翻译中按 `Esc`/外部切屏/新提交立即取消；未提交草稿或剪贴板失败重试文本在外部切屏时隐藏窗口并保留于内存草稿槽；仅剪贴板写入成功才入近期复制队列（记 `CopiedAt`），显示「已复制」**1.0s** 后收起；收起时仅当仍持有前台焦点且 `previousHwnd` 有效才尽力 `SetForegroundWindow`。
-- **主控窗（暗色主题，关闭最小化托盘，4 标签页）**：
-  1. **仪表盘**：启停、OCR 状态（含 `OcrEngineStalled`/`OcrUnavailable` 恢复指引）、翻译状态、框选选区、上方/下方切换、前台/演示模式开关（演示+远端常驻外发警示徽章）、候选显示名一键绑定、本地沙盒试译框；
+  - 每次打开或提交分配独立会话和取消信号。默认翻译后复制并回显 1.0s。可选预览确认允许编辑译文或选择其他语种重译，键盘提交时需要松开首次 Enter，并在预览显示后再按一次。OLE 接受时登记自译回声，Flush 完成后报告复制成功。回到游戏后由玩家手动粘贴。
+  - Ctrl+Tab 循环回话语种，Alt+1–4 选择自动、英、韩、日。设置最多 12 条战术短语，点击后走相同回复链路，Alt+5–9 选择前五条，独立保留手打草稿。预览态暂停短语提交。切语种由本次提交原文重译，放弃预览编辑。外部失焦或再次打开时保留草稿并放弃未确认译文，Esc 清除草稿。短语区按宽度换行，限高滚动，实际窗口高度计入选区相交检测。
+- **主控窗（简体中文，关闭时收起至托盘）**：
+  1. **仪表盘**：启停、OCR 与翻译状态、框选选区、四向悬浮选择、游戏或演示模式、显示名绑定与试译。
   2. **翻译与网络**：免费 / AI / 仅本地词典三模式、外发清单（含自由正文人名与 MyMemory 5,000 字/天提示）、DeepSeek/OpenAI/自定义配置、关闭思考开关、测试连通性、AI 降级开关、代理（直连默认/系统/HTTP/SOCKS5）；
-  3. **悬浮窗、热键与过滤**：位置/间距/最大条数/字号/透明度/淡出、`F6–F9` 热键、4 玩家频道开关、系统消息过滤开关、自译抑制开关与「我的游戏内显示名称」；
-  4. **词典与 OCR**：OW 术语表增删改查热更新、OCR 引擎模式（自动/强制 OneOCR/强制 Windows OCR）、重新检测 OneOCR、WinOCR 语言包状态/优先级排序/安装引导。
+  3. **悬浮窗、热键与过滤**：实际生效热键在侧栏显示，设置页支持按键录入及 Backspace/Delete 撤回。回话设置与三项可选启动行为也在此页。
+  4. **词典与 OCR**：在本地热更新术语、合并导入 2 MiB 以内的 UTF-8 JSON、导出全部或改动词条、恢复单项或整套内置词典。导入先校验整份文件，再原子更新磁盘和内存快照。
+  5. **本局记录**：按关键词或频道查看最近译文，按需安全复制或清空。
+- **启动**：登录自启写入当前用户的 HKCU Run 项，无需管理员权限。启动缩到托盘须等待隐私确认。游戏自动监控约每 2.5s 轮询，只有匹配合法锚点才开始，手动停止抑制当前游戏进程的自动启动。三项默认关闭。
 
 ---
 
@@ -168,11 +173,11 @@ OVERWATCH-TRANSLATOR/
 - **几何与预处理**：`501×251 -> 752×377` 缩放与 Stride、`A=0` 帧处理、`RectD` 求交裁剪、`ChannelColorSampler` 离散取整、`gap = 8.0 / 9.0 / 10.0 px` 边界、跨倍率 `1.0x/1.5x/2.0x` BBox 误差 `<= 1.0px`。
 - **解析与过滤**：共享前缀（系统事件与轮盘不被 `LineMerger` 吞并）、`EnableSystemFilter = ON/OFF` 全部 7 行分支（含 `[Kim]: I switched to Ana`、`[Kim] (Ana): I need healing`、`[System]: ...`、玩家前缀采成 `SystemAlert` 仍保留、强残留/裸冒号/无前缀边界）。
 - **Timeline / 共识 / 代际**：健康回放集 `missing=0, duplicates=0, outOfOrder=0`；晚到旧 `Seq` 不挤掉已满槽位更新消息；`CaptureGeneration`（F8/Alt-Tab/弹窗恢复 `duplicates=0`）；`TimelineEpoch`（清历史时在途确认帧不提交、改选区时排队旧消息取消不外发）；演示模式下回话条相交同样暂停。
-- **自译回声**：非碰撞集 `falseDropTeammate=0`；`1.000s` 采旧帧 → `1.050s` 复制 → `1.100s` 返回不误消耗；旧留屏不消耗；新回声持久抑制；后续新同句正常翻；双次复制 FIFO；剪贴板重试；`SenderName=null` 不触发绑定；同名不同标签（OCR 仅 `Name`）、相似 ID、主播匿名名、NFKC 等价 vs `!/?`、`<4` 字符不抑制及两类已知碰撞行为。
-- **翻译与 PolicyGate**：读锁内 `SendAsync` + 锁外 `Cancel`；回环绕过代理；禁止重定向；独立 `4.0s` 过期；AI 降级缓存按提供方隔离；词典热失效；占位符破损后的原文重试与总预算；MyMemory 500B/配额熔断；日志零明文 URL/Key。
+- **自译回声**：非碰撞集 `falseDropTeammate=0`；`1.000s` 采旧帧 → `1.050s` 复制 → `1.100s` 返回不误消耗；旧留屏不消耗；新回声持久抑制；后续新同句正常翻；双次复制 FIFO；剪贴板重试；`SenderName=null` 不触发绑定；同名不同标签（OCR 仅 `Name`）、相似 ID、主播匿名名、NFKC 等价 vs `!/?`、绑定显示名后的短外语回声抑制、`gg`/`c9` 保留及两类已知碰撞行为。
+- **翻译与 PolicyGate**：读锁内 `SendAsync` + 锁外 `Cancel`；回环绕过代理；禁止重定向；按翻译模式计算独立总截止；AI 降级缓存按提供方隔离；词典热失效；占位符破损后的原文重试与总预算；MyMemory 500B/配额熔断；日志零明文 URL/Key。
 - **OCR 恢复与隔离**：管道半请求/半响应重连、主动取消后卡死 500ms 看门狗关闭 Job，两次实际强制回收触发会话降级、迟到响应丢弃、全部混合故障转换与 `OcrUnavailable`、模拟忽略取消的 WinOCR 零重叠并发并进入 `OcrEngineStalled` + 切 OneOCR 恢复。
 
 ### 实机与发布门槛（待实测签收）
-- **性能与延迟**（固定 Win11 6–8 核基线、60s 增量 CPU 含主进程+Worker）：非游戏/暂停/静态 CPU `< 0.5%`；动态空闲 CPU `<= 2.5%`；OW2 平均 FPS 与 1% Low 波动 `< 2%`；内存 WinOCR ~60–110MB / OneOCR 合计 ~175–250MB；IPC P95 `<= 2ms`；不变量 `FirstObservedAt -> 终态/接纳 <= 4.0s`；L0/L1（空闲基线自 `t0`）启发式 OneOCR `<= 550ms` / WinOCR `<= 700ms`；L2 OneOCR P50 `<= 1.6s` / P95 `<= 2.6s`；恢复里程碑（门禁放行）`t_fault <= 1.5s`, `t_ready <= 6.5s`, `t_next_sent <= 6.75s`, `t_next_returned <= 8.25s`, `t_fallback_ready <= 8.5s`。
+- **性能与延迟**（固定 Win11 6–8 核基线、60s 增量 CPU 含主进程+Worker）：非游戏/暂停/静态 CPU `< 0.5%`，动态空闲 CPU `<= 2.5%`，OW2 平均 FPS 与 1% Low 波动 `< 2%`，内存 WinOCR ~60–110MB / OneOCR 合计 ~175–250MB，IPC P95 `<= 2ms`。`FirstObservedAt` 到终态遵守 §3.2 的模式截止。L0/L1 启发式目标 OneOCR `<= 550ms` / WinOCR `<= 700ms`，L2 OneOCR P50 `<= 1.6s` / P95 `<= 2.6s`。恢复目标为 `t_fault <= 1.5s`、`t_ready <= 6.5s`、`t_next_sent <= 6.75s`、`t_next_returned <= 8.25s`、`t_fallback_ready <= 8.5s`。
 - **双后端标注回放（>= 50 条）**：OneOCR（BBox P95 `<= 1.5px`、漏/拆行 `<= 2%`、频道 `>= 98%`、最终解析 `>= 95%`）；WinOCR（`<= 2.0px` / `<= 5%` / `>= 96%` / `>= 90%`，含 `タンク差`/`回復`/中日汉字/韩英混排）。
 - **实机合规**：Win11 `--oneocr-worker` 冒烟 + Job Object 强杀 + 版本化缓存 + 故障注入；**目标 Win10 便携 exe 下 `Windows.Media.Ocr` 实机通过**；窗口拖拽/多屏负坐标/`F6/Esc/外切` 焦点与草稿；DeepSeek `deepseek-flash` 与免代理免费链实测；发布审计脚本确认源码与便携压缩包零 `oneocr*`/`onnxruntime*` 文件。

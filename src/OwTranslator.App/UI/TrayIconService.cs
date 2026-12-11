@@ -9,6 +9,10 @@ internal sealed class TrayIconService : IDisposable
     private readonly Icon appIcon;
     private readonly ToolStripMenuItem pauseItem;
     private readonly ToolStripMenuItem overlayItem;
+    private readonly ToolStripMenuItem replyItem;
+    private string? replyHotkey, calibrateHotkey, pauseHotkey, overlayHotkey;
+    private bool paused, overlayVisible;
+    private string summary = "";
     private bool disposed;
 
     public TrayIconService(
@@ -23,9 +27,9 @@ internal sealed class TrayIconService : IDisposable
 
         var showItem = new ToolStripMenuItem("显示主控面板", null, (_, _) => onShowMain());
         showItem.Font = new Font(showItem.Font, FontStyle.Bold);
-        pauseItem = new ToolStripMenuItem("暂停 / 继续监控 (F8)", null, (_, _) => onTogglePause());
-        overlayItem = new ToolStripMenuItem("显示 / 隐藏悬浮窗 (F9)", null, (_, _) => onToggleOverlay());
-        var replyItem = new ToolStripMenuItem("打开安全回话条 (F6)", null, (_, _) => onOpenReply());
+        pauseItem = new ToolStripMenuItem("暂停 / 继续监控", null, (_, _) => onTogglePause());
+        overlayItem = new ToolStripMenuItem("显示 / 隐藏悬浮窗", null, (_, _) => onToggleOverlay());
+        replyItem = new ToolStripMenuItem("打开安全回话条", null, (_, _) => onOpenReply());
         var exitItem = new ToolStripMenuItem("退出 OW Translator", null, (_, _) => onExit());
 
         menu.Items.Add(showItem);
@@ -46,14 +50,35 @@ internal sealed class TrayIconService : IDisposable
         notifyIcon.DoubleClick += (_, _) => onShowMain();
     }
 
+    internal string Tooltip => notifyIcon.Text;
+
     public void UpdateLabels(bool isPaused, bool overlayVisible, string statusSummary)
     {
         if (disposed) return;
-        pauseItem.Text = isPaused ? "继续监控 (F8)" : "暂停监控 (F8)";
-        overlayItem.Text = overlayVisible ? "隐藏悬浮窗 (F9)" : "显示悬浮窗 (F9)";
-        string tip = $"OW Translator · {statusSummary}";
+        paused = isPaused;
+        this.overlayVisible = overlayVisible;
+        summary = statusSummary;
+        RefreshLabels();
+    }
+
+    internal void SetHotkeys(string? reply, string? calibrate, string? pause, string? overlay)
+    {
+        if (disposed) return;
+        (replyHotkey, calibrateHotkey, pauseHotkey, overlayHotkey) = (reply, calibrate, pause, overlay);
+        RefreshLabels();
+    }
+
+    private void RefreshLabels()
+    {
+        pauseItem.Text = WithHotkey(paused ? "继续监控" : "暂停监控", pauseHotkey);
+        overlayItem.Text = WithHotkey(overlayVisible ? "隐藏悬浮窗" : "显示悬浮窗", overlayHotkey);
+        replyItem.Text = WithHotkey("打开安全回话条", replyHotkey);
+        string keys = string.Join(" / ", new[] { replyHotkey, calibrateHotkey, pauseHotkey, overlayHotkey }.OfType<string>());
+        string tip = keys.Length == 0 ? $"OW Translator · {summary}" : $"{keys} · {summary}";
         notifyIcon.Text = tip.Length > 63 ? tip[..63] : tip;
     }
+
+    private static string WithHotkey(string label, string? key) => key == null ? label : $"{label} ({key})";
 
     public void ShowBalloon(string title, string text)
     {

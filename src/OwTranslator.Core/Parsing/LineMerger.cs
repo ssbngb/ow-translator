@@ -4,6 +4,7 @@ namespace OwTranslator.Core.Parsing;
 
 public sealed record MergedChatLine(OcrLine Line, bool HadSameColorAdjacentPrev = false)
 {
+    internal bool HasUncertainContinuation { get; init; }
     internal ChatLinePrefix Prefix { get; init; } = ChatLinePrefixRecognizer.Recognize(Line.Text);
 }
 
@@ -39,6 +40,7 @@ public static class LineMerger
                 result[^1] = block with
                 {
                     Line = block.Line with { Text = joined, BBox = extendedBounds },
+                    HasUncertainContinuation = block.HasUncertainContinuation || row.Prefix.Kind != ChatLinePrefixKind.None,
                     Prefix = prefix
                 };
             }

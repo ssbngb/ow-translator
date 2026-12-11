@@ -9,6 +9,7 @@ internal abstract class RemoteTranslator(PolicyGate gate, ProviderId id, TimeSpa
     protected PolicyGate Gate => gate;
     public ProviderId Id => id;
     public TimeSpan Timeout => timeout;
+    public virtual TimeSpan TimeoutFor(AppConfig config) => Timeout;
     public abstract string CacheIdentity(AppConfig config);
     public abstract Task<string?> TranslateAsync(TranslationRequest request, AppConfig config, TranslationBudget budget);
 

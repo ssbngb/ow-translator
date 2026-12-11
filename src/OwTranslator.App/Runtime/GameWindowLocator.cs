@@ -6,11 +6,18 @@ using OwTranslator.Ocr.Capture;
 
 namespace OwTranslator.App.Runtime;
 
-public sealed record GameWindowInfo(nint Handle, uint ProcessId, PhysicalRect ClientRect, bool IsMinimized);
+public sealed record GameWindowInfo(nint Handle, uint ProcessId, PhysicalRect ClientRect, bool IsMinimized)
+{
+    public long ProcessStartedAtUtcTicks { get; init; }
+    internal (uint Pid, long StartTime) ProcessIdentity => (ProcessId, ProcessStartedAtUtcTicks);
+}
 
 public interface IGameWindowLocator
 {
     GameWindowInfo? Find();
+    GameWindowInfo? Find(Func<GameWindowInfo, bool> accept) =>
+        Find() is { } game && accept(game) ? game : null;
+    bool HasExited(uint pid, long startTimeUtcTicks) => false;
     ForegroundState GetForegroundState(nint gameHwnd, nint replyBarHwnd);
 }
 
@@ -21,14 +28,17 @@ public sealed class GameWindowLocator(TimeProvider? clock = null) : IGameWindowL
     private GameWindowInfo? cached;
     private long? lastSearch;
 
-    public GameWindowInfo? Find()
+    public GameWindowInfo? Find() => Find(static _ => true);
+
+    public GameWindowInfo? Find(Func<GameWindowInfo, bool> accept)
     {
         lock (sync)
         {
             if (cached != null)
             {
-                cached = ReadClient(cached.Handle, cached.ProcessId);
-                if (cached != null) return cached;
+                cached = ReadClient(cached.Handle, cached.ProcessId, cached.ProcessStartedAtUtcTicks);
+                if (cached != null && accept(cached)) return cached;
+                cached = null;
                 lastSearch = null;
             }
             long now = clock.GetTimestamp();
@@ -45,8 +55,10 @@ public sealed class GameWindowLocator(TimeProvider? clock = null) : IGameWindowL
                 {
                     try
                     {
-                        var candidate = ReadClient(process.MainWindowHandle, (uint)process.Id);
-                        if (candidate == null) continue;
+                        nint window = process.MainWindowHandle;
+                        if (window == 0) continue;
+                        var candidate = ReadClient(window, (uint)process.Id, ReadStartTime(process));
+                        if (candidate == null || !accept(candidate)) continue;
                         cached ??= candidate;
                         if (candidate.Handle == foreground) return cached = candidate;
                     }
@@ -64,6 +76,19 @@ public sealed class GameWindowLocator(TimeProvider? clock = null) : IGameWindowL
         }
     }
 
+    public bool HasExited(uint pid, long startTimeUtcTicks)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(checked((int)pid));
+            if (process.HasExited) return true;
+            long currentStart = ReadStartTime(process);
+            return startTimeUtcTicks != 0 && currentStart != 0 && currentStart != startTimeUtcTicks;
+        }
+        catch (ArgumentException) { return true; }
+        catch (Exception error) when (error is Win32Exception or InvalidOperationException) { return false; }
+    }
+
     public ForegroundState GetForegroundState(nint gameHwnd, nint replyBarHwnd) =>
         ClassifyForeground(GetForegroundWindow(), gameHwnd, replyBarHwnd);
 
@@ -72,15 +97,22 @@ public sealed class GameWindowLocator(TimeProvider? clock = null) : IGameWindowL
         foreground == reply ? ForegroundState.ReplyBarForeground :
         foreground == game ? ForegroundState.GameForeground : ForegroundState.ExternalForeground;
 
-    private static GameWindowInfo? ReadClient(nint hwnd, uint pid)
+    private static long ReadStartTime(Process process)
+    {
+        try { return process.StartTime.ToUniversalTime().Ticks; }
+        catch (Win32Exception) { return 0; }
+    }
+
+    private static GameWindowInfo? ReadClient(nint hwnd, uint pid, long startTime)
     {
         if (hwnd == 0 || GetWindowThreadProcessId(hwnd, out var actualPid) == 0 || actualPid != pid ||
             !IsWindowVisible(hwnd)) return null;
-        if (IsIconic(hwnd)) return new(hwnd, pid, default, true);
+        if (IsIconic(hwnd)) return new(hwnd, pid, default, true) { ProcessStartedAtUtcTicks = startTime };
         if (!GetClientRect(hwnd, out var rect)) return null;
         Point origin = default;
         if (!ClientToScreen(hwnd, ref origin)) return null;
-        return new(hwnd, pid, new(origin.X, origin.Y, rect.Right - rect.Left, rect.Bottom - rect.Top), false);
+        return new(hwnd, pid, new(origin.X, origin.Y, rect.Right - rect.Left, rect.Bottom - rect.Top), false)
+            { ProcessStartedAtUtcTicks = startTime };
     }
 
     [StructLayout(LayoutKind.Sequential)]

@@ -12,6 +12,136 @@ namespace OwTranslator.Core.Tests;
 public sealed class ConfigStoreTests
 {
     [Fact]
+    public void V013ConfigKeepsSavedModelAndMigratesAnchorAndSafeDefaults()
+    {
+        var folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = Path.Combine(folder.FullName, "config.json");
+            File.WriteAllText(path, """
+                {"Model":"gateway-custom-v013","CaptureAnchor":{"X":10,"Y":20,"Width":160,"Height":80,"ClientWidth":1920,"ClientHeight":1080}}
+                """);
+            var store = new ConfigStore(path);
+            var config = store.Load();
+            Assert.Equal("gateway-custom-v013", config.Model);
+            Assert.Equal(3500, config.AiTimeoutMs);
+            Assert.True(config.EnableAiContext);
+            Assert.False(config.ReplyConfirmBeforeCopy);
+            Assert.False(config.ShowOriginalInOverlay);
+            Assert.False(config.LaunchAtStartup);
+            Assert.False(config.StartMinimizedToTray);
+            Assert.False(config.AutoMonitorOnGameLaunch);
+            Assert.Equal(6, config.QuickCallouts.Length);
+            Assert.Equal(config.CaptureAnchor, config.CaptureAnchors["1920x1080"]);
+            Assert.Contains("CaptureAnchors", File.ReadAllText(path));
+
+            var second = new CaptureAnchor(30, 40, 180, 90, 2560, 1440);
+            store.Save(config.WithCaptureAnchor(second) with
+            {
+                AiTimeoutMs = 8000, ShowOriginalInOverlay = true, OverlayPosition = OverlayPosition.Right,
+                QuickCallouts = ["等大招一起进", "集合"]
+            });
+            var persisted = store.Load();
+            Assert.Equal(config.CaptureAnchor, persisted.FindCaptureAnchor(1920, 1080));
+            Assert.Equal(second, persisted.FindCaptureAnchor(2560, 1440));
+            Assert.Null(persisted.FindCaptureAnchor(1280, 720));
+            Assert.Equal(OverlayPosition.Right, persisted.OverlayPosition);
+            Assert.True(persisted.ShowOriginalInOverlay);
+            Assert.Equal(["等大招一起进", "集合"], persisted.QuickCallouts.ToArray());
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(-1, 160)]
+    [InlineData(0, 0)]
+    public void InvalidLegacyAnchorIsRemovedAcrossTwoLoadsWithoutLosingDpapiOrHotkeys(int x, int width)
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        var store = new ConfigStore(path);
+        var hotkeys = new HotkeySettings("Ctrl+F6", "Ctrl+F7", "Ctrl+F8", "Ctrl+F9");
+        store.Save(new AppConfig { Hotkeys = hotkeys }.WithApiKey("synthetic-dpapi-fixture"));
+        var root = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        string protectedKey = root["ProtectedApiKey"]!.GetValue<string>();
+        root["CaptureAnchor"] = System.Text.Json.JsonSerializer.SerializeToNode(new CaptureAnchor(x, 12, width, 50, 1920, 1080));
+        File.WriteAllText(path, root.ToJsonString());
+        for (int load = 0; load < 2; load++)
+        {
+            var loaded = store.Load();
+            Assert.Null(loaded.CaptureAnchor);
+            Assert.Empty(loaded.CaptureAnchors);
+            Assert.Equal(hotkeys, loaded.Hotkeys);
+            Assert.Equal("synthetic-dpapi-fixture", loaded.ApiKey);
+            if (load == 0) Assert.Contains("旧选区已失效，请重新框选", store.RecoveryNotice);
+            Assert.Equal(protectedKey, JsonNode.Parse(File.ReadAllText(path))!["ProtectedApiKey"]!.GetValue<string>());
+            Assert.Empty(Directory.GetFiles(folder.Path, "*.dpapi-backup-*"));
+        }
+    }
+
+    [Fact]
+    public void AcceptedLegacyConfigKeepsSingleMessageDefaultButFreshInstallCanOptInViaNotice()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        var store = new ConfigStore(path);
+        Assert.True(store.Load().EnableAiContext);
+        File.WriteAllText(path, """{"HasAcceptedPrivacyNotice":true,"TranslationMode":1,"Model":"legacy-fixture"}""");
+        var upgraded = store.Load();
+        Assert.True(upgraded.HasAcceptedPrivacyNotice);
+        Assert.False(upgraded.EnableAiContext);
+        Assert.Contains("手动开启短上下文", store.RecoveryNotice);
+        Assert.False(store.Load().EnableAiContext);
+        store.Save(upgraded with { EnableAiContext = true });
+        Assert.True(store.Load().EnableAiContext);
+    }
+
+    [Fact]
+    public void ConfigByteLimitAndResolutionCapApplyOnLoadAndAtomicSave()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        var store = new ConfigStore(path);
+        File.WriteAllBytes(path, new byte[ConfigStore.MaxConfigBytes + 1]);
+        Assert.Equal(ConfigStore.MaxConfigBytes + 1L, new FileInfo(path).Length);
+        Assert.Equal(AppConfig.DefaultAiModel, store.Load().Model);
+        Assert.Contains("超过 1 MiB", store.RecoveryNotice);
+        Assert.Equal(ConfigStore.MaxConfigBytes + 1L, new FileInfo(path).Length);
+
+        var anchors = Enumerable.Range(2000, 20).Select(w => new CaptureAnchor(10, 12, 160, 50, w, 1080)).ToArray();
+        var config = new AppConfig
+        {
+            CaptureAnchor = anchors[^1],
+            CaptureAnchors = System.Collections.Immutable.ImmutableDictionary.CreateRange(anchors.Select(a => KeyValuePair.Create(a.Key, a)))
+        };
+        var expected = anchors.Take(15).Append(anchors[^1]).Select(a => a.Key).Order();
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(config));
+        Assert.Equal(expected, store.Load().CaptureAnchors.Keys.Order());
+        Assert.Equal(expected, store.Load().CaptureAnchors.Keys.Order());
+        store.Save(config);
+        Assert.Equal(expected, store.Load().CaptureAnchors.Keys.Order());
+
+        byte[] before = File.ReadAllBytes(path);
+        Assert.Throws<InvalidDataException>(() => store.Save(config with { Model = new string('m', ConfigStore.MaxConfigBytes) }));
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
+    [Theory]
+    [InlineData(1499)]
+    [InlineData(8001)]
+    public void InvalidAiTimeoutDoesNotReplacePersistedSettings(int invalid)
+    {
+        var folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            var store = new ConfigStore(Path.Combine(folder.FullName, "config.json"));
+            store.Save(new AppConfig { AiTimeoutMs = 1500 });
+            Assert.Throws<ArgumentOutOfRangeException>(() => store.Save(new AppConfig { AiTimeoutMs = invalid }));
+            Assert.Equal(1500, store.Load().AiTimeoutMs);
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+    [Fact]
     public void LegacyGatewayIsMigratedAndOnlyWhitelistedFieldsSurvive()
     {
         using var folder = new TempConfigDirectory();

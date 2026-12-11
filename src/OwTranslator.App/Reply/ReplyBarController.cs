@@ -5,17 +5,19 @@ using OwTranslator.Core.Translation;
 
 namespace OwTranslator.App.Reply;
 
-public enum ReplyBarState { Hidden, Editing, Translating, TranslationFailed, Copying, ClipboardFailed, CopiedToast }
+public enum ReplyBarState { Hidden, Editing, Translating, TranslationFailed, Preview, Copying, ClipboardFailed, CopiedToast }
 
 public sealed record ReplyBarSnapshot(long SessionId, ReplyBarState State, ForegroundState ForegroundState,
     string Draft, string? RetryText, DetectedLanguage AutoTarget)
 {
     public bool IsVisible => State != ReplyBarState.Hidden;
+    public string? LastTranslation { get; init; }
+    internal string? SubmittedText { get; init; }
 }
 
 public sealed class ReplyBarController(ITranslator translator, IReplyClipboard clipboard, IForegroundWindowService foreground,
     Func<long> policyGeneration, Action<string, long> recordCopiedReply, Func<long> nowMs, TimeProvider clock,
-    Action<Action>? dispatchNotification = null) : IDisposable
+    Action<Action>? dispatchNotification = null, Func<TimeSpan>? translationBudget = null) : IDisposable
 {
     private readonly object sync = new();
     private readonly SemaphoreSlim clipboardSlot = new(1);
@@ -25,7 +27,10 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
     private DetectedLanguage autoTarget = DetectedLanguage.English;
     private nint previousHwnd, window;
     private string draft = "";
+    private string? submittedText;
+    private bool submittingCallout;
     private string? retryText;
+    private string? lastTranslation;
     private long session;
     private CancellationTokenSource? sessionCts;
     private ITimer? toast;
@@ -34,7 +39,8 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
     public event Action<ReplyBarSnapshot>? StateChanged;
     public ReplyBarSnapshot Snapshot
     {
-        get { lock (sync) return new(session, state, foregroundState, draft, retryText, autoTarget); }
+        get { lock (sync) return new(session, state, foregroundState, draft, retryText, autoTarget)
+            { LastTranslation = lastTranslation, SubmittedText = submittedText }; }
     }
 
     public void SetWindowHandle(nint hwnd) { lock (sync) window = hwnd; }
@@ -66,6 +72,8 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
         lock (sync)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            if (state == ReplyBarState.Preview) retryText = null;
+            if (retryText == null) submittedText = null;
             old = RenewSession(open: true);
             if (previousHwnd != window || this.previousHwnd == 0)
             {
@@ -87,15 +95,24 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
             if (state is not (ReplyBarState.Editing or ReplyBarState.TranslationFailed or ReplyBarState.ClipboardFailed)
                 || draft == text) return;
             draft = text;
+            submittedText = null;
             retryText = null;
             state = ReplyBarState.Editing;
         }
         Publish();
     }
 
-    public async Task SubmitAsync(string inputText, DetectedLanguage? explicitTarget = null)
+    public Task SubmitAsync(string inputText, DetectedLanguage? explicitTarget = null, bool confirmBeforeCopy = false) =>
+        TranslateAsync(inputText, explicitTarget, confirmBeforeCopy, callout: false);
+
+    internal Task SubmitCalloutAsync(string text, DetectedLanguage? target, bool confirmBeforeCopy) =>
+        TranslateAsync(text, target, confirmBeforeCopy, callout: true);
+
+    internal Task RetranslatePreviewAsync(DetectedLanguage? target) =>
+        TranslateAsync(null, target, confirmBeforeCopy: true, callout: false);
+
+    private async Task TranslateAsync(string? inputText, DetectedLanguage? explicitTarget, bool confirmBeforeCopy, bool callout)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(inputText);
         if (explicitTarget is DetectedLanguage.Mixed or DetectedLanguage.Unknown)
             throw new ArgumentOutOfRangeException(nameof(explicitTarget));
         CancellationTokenSource? old;
@@ -105,12 +122,24 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
         lock (sync)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            bool retranslating = inputText == null;
+            if (retranslating)
+            {
+                if (state != ReplyBarState.Preview || submittedText == null) return;
+                inputText = submittedText;
+                callout = submittingCallout;
+            }
             if (state == ReplyBarState.Hidden) throw new InvalidOperationException("Open the reply bar before submitting.");
+            if (state is ReplyBarState.Copying or ReplyBarState.CopiedToast || callout && state == ReplyBarState.Preview && !retranslating)
+                return;
+            ArgumentException.ThrowIfNullOrWhiteSpace(inputText);
             old = RenewSession(open: true);
             token = sessionCts!.Token;
             id = session;
             state = ReplyBarState.Translating;
-            draft = inputText;
+            submittingCallout = callout;
+            submittedText = inputText;
+            if (!callout) draft = inputText;
             retryText = null;
             target = explicitTarget ?? autoTarget;
         }
@@ -121,15 +150,18 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
             token.ThrowIfCancellationRequested();
             var request = new TranslationRequest(inputText, LanguageDetector.Analyze(inputText).Language, target,
                 TranslationDirection.Outgoing, policyGeneration());
-            var result = await translator.TranslateAsync(request, TimeSpan.FromSeconds(3), token).ConfigureAwait(false);
+            var result = await translator.TranslateAsync(request, translationBudget?.Invoke() ?? TimeSpan.FromSeconds(3), token)
+                .ConfigureAwait(false);
             lock (sync)
             {
                 if (!IsCurrent(id)) return;
                 retryText = string.IsNullOrWhiteSpace(result?.Text) ? null : result.Text;
-                state = retryText == null ? ReplyBarState.TranslationFailed : ReplyBarState.Copying;
+                if (retryText != null) lastTranslation = retryText;
+                state = retryText == null ? ReplyBarState.TranslationFailed :
+                    confirmBeforeCopy ? ReplyBarState.Preview : ReplyBarState.Copying;
             }
             Publish();
-            if (result != null && !string.IsNullOrWhiteSpace(result.Text))
+            if (!confirmBeforeCopy && result != null && !string.IsNullOrWhiteSpace(result.Text))
                 await CopyAsync(id, result.Text, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -144,14 +176,28 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
         }
     }
 
-    public Task RetryCopy()
+    public void SetPreviewText(string text)
+    {
+        lock (sync)
+        {
+            if (state != ReplyBarState.Preview || retryText == text) return;
+            retryText = text;
+        }
+        Publish();
+    }
+
+    public Task ConfirmPreviewAsync() => CopyPendingText(ReplyBarState.Preview);
+
+    public Task RetryCopy() => CopyPendingText(ReplyBarState.ClipboardFailed);
+
+    private Task CopyPendingText(ReplyBarState expectedState)
     {
         string text;
         long id;
         CancellationToken token;
         lock (sync)
         {
-            if (state != ReplyBarState.ClipboardFailed || retryText == null) return Task.CompletedTask;
+            if (state != expectedState || string.IsNullOrWhiteSpace(retryText)) return Task.CompletedTask;
             state = ReplyBarState.Copying;
             text = retryText;
             id = session;
@@ -193,8 +239,10 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
                 if (!IsCurrent(id) || state != ReplyBarState.Copying) return;
                 if (write == ClipboardWriteResult.Success)
                 {
-                    draft = "";
+                    if (!submittingCallout) draft = "";
+                    submittedText = null;
                     retryText = null;
+                    lastTranslation = text;
                     state = ReplyBarState.CopiedToast;
                     toast = clock.CreateTimer(_ => Close(id, external: false), null,
                         TimeSpan.FromSeconds(1), Timeout.InfiniteTimeSpan);
@@ -220,12 +268,18 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
         {
             if (disposed || expectedSession.HasValue && session != expectedSession || state == ReplyBarState.Hidden ||
                 (toastSession.HasValue && (session != toastSession || state != ReplyBarState.CopiedToast))) return;
+            if (state == ReplyBarState.Preview)
+            {
+                retryText = null;
+                submittedText = null;
+            }
             old = RenewSession(open: false);
             state = ReplyBarState.Hidden;
             if (external) foregroundState = ForegroundState.ExternalForeground;
             else
             {
-                draft = "";
+                if (!toastSession.HasValue) draft = "";
+                submittedText = null;
                 retryText = null;
                 if (window != 0 && previousHwnd != 0 && foreground.GetForegroundWindow() == window)
                     foreground.TrySetForegroundWindow(previousHwnd);
@@ -276,6 +330,8 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
             state = ReplyBarState.Hidden;
             draft = "";
             retryText = null;
+            lastTranslation = null;
+            submittedText = null;
         }
         Cancel(old);
     }

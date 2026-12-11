@@ -20,6 +20,12 @@ public interface IReplyClipboard
         if (result == ClipboardWriteResult.Success) onAccepted?.Invoke();
         return Task.FromResult(result);
     }
+
+    Task<ClipboardWriteResult> TrySetTextOrderedAsync(nint owner, string text, object commitLock, Func<bool> canCommit)
+    {
+        lock (commitLock)
+            return Task.FromResult(canCommit() ? TrySetText(owner, text) : ClipboardWriteResult.Cancelled);
+    }
 }
 
 public sealed class Win32ReplyClipboard : IReplyClipboard, IDisposable
@@ -31,7 +37,7 @@ public sealed class Win32ReplyClipboard : IReplyClipboard, IDisposable
     internal const string AlternateCloudFormat = "CanUploadClipboardDataToCloud";
     private readonly Lazy<Task<Dispatcher>> dispatcher;
     private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly Func<Task>? afterAccepted;
+    private readonly Func<Task>? afterAccepted, beforeCommit;
     private readonly Func<int> flush = OleFlushClipboard;
     private int disposed;
     // Accessed only on the clipboard STA.
@@ -41,10 +47,11 @@ public sealed class Win32ReplyClipboard : IReplyClipboard, IDisposable
 
     public Win32ReplyClipboard() => dispatcher = new(StartDispatcher);
 
-    internal Win32ReplyClipboard(Func<Task> afterAccepted, Func<int> flush) : this()
+    internal Win32ReplyClipboard(Func<Task> afterAccepted, Func<int> flush, Func<Task>? beforeCommit = null) : this()
     {
         this.afterAccepted = afterAccepted;
         this.flush = flush;
+        this.beforeCommit = beforeCommit;
     }
 
     public ClipboardWriteResult TrySetText(nint owner, string text) =>
@@ -52,11 +59,17 @@ public sealed class Win32ReplyClipboard : IReplyClipboard, IDisposable
 
     internal Task ShutdownCompletion => dispatcher.IsValueCreated ? stopped.Task : Task.CompletedTask;
 
-    public async Task<ClipboardWriteResult> TrySetTextAsync(nint owner, string text, Func<bool> canCommit, Action? onAccepted = null)
+    public Task<ClipboardWriteResult> TrySetTextAsync(nint owner, string text, Func<bool> canCommit, Action? onAccepted = null)
+        => QueueWrite(text, canCommit, onAccepted, null);
+
+    public Task<ClipboardWriteResult> TrySetTextOrderedAsync(nint owner, string text, object commitLock, Func<bool> canCommit)
+        => QueueWrite(text, canCommit, null, commitLock);
+
+    private async Task<ClipboardWriteResult> QueueWrite(string text, Func<bool> canCommit, Action? onAccepted, object? commitLock)
     {
         if (Volatile.Read(ref disposed) != 0) return ClipboardWriteResult.Cancelled;
         var sta = await dispatcher.Value.ConfigureAwait(false);
-        return await sta.InvokeAsync(() => SetTextAsync(owner, text, canCommit, onAccepted)).Task.Unwrap().ConfigureAwait(false);
+        return await sta.InvokeAsync(() => SetTextAsync(text, canCommit, onAccepted, commitLock)).Task.Unwrap().ConfigureAwait(false);
     }
 
     private Task<Dispatcher> StartDispatcher()
@@ -87,14 +100,14 @@ public sealed class Win32ReplyClipboard : IReplyClipboard, IDisposable
         return completion.Task;
     }
 
-    private async Task<ClipboardWriteResult> SetTextAsync(nint owner, string text, Func<bool> canCommit, Action? onAccepted)
+    private async Task<ClipboardWriteResult> SetTextAsync(string text, Func<bool> canCommit, Action? onAccepted, object? commitLock)
     {
         if (Volatile.Read(ref disposed) != 0)
         {
             MaybeShutdown();
             return ClipboardWriteResult.Cancelled;
         }
-        if (owner == 0 || text.Contains('\0')) return ClipboardWriteResult.Failed;
+        if (text.Contains('\0')) return ClipboardWriteResult.Failed;
         var data = new DataObject();
         foreach (string format in new[] { ExcludeFromMonitoring, IncludeInHistory, UploadToCloud, AlternateCloudFormat })
         {
@@ -102,10 +115,22 @@ public sealed class Win32ReplyClipboard : IReplyClipboard, IDisposable
             data.SetData(format, false, new MemoryStream(new byte[sizeof(uint)], writable: false));
         }
         data.SetData(DataFormats.UnicodeText, false, text);
-        if (!canCommit() || Volatile.Read(ref disposed) != 0) return ClipboardWriteResult.Cancelled;
-        int result = OleSetClipboard((IDataObject)data);
-        if (result != 0)
-            return result == ClipboardCannotOpen ? ClipboardWriteResult.Busy : ClipboardWriteResult.Failed;
+        if (beforeCommit != null) await beforeCommit();
+        ClipboardWriteResult Commit()
+        {
+            if (!canCommit() || Volatile.Read(ref disposed) != 0) return ClipboardWriteResult.Cancelled;
+            return OleSetClipboard((IDataObject)data) switch
+            {
+                0 => ClipboardWriteResult.Success,
+                ClipboardCannotOpen => ClipboardWriteResult.Busy,
+                _ => ClipboardWriteResult.Failed
+            };
+        }
+
+        ClipboardWriteResult accepted;
+        if (commitLock == null) accepted = Commit();
+        else lock (commitLock) accepted = Commit();
+        if (accepted != ClipboardWriteResult.Success) return accepted;
 
         // OLE accepted the object. Esc can close the session, but persistence now
         // belongs to the message-pumping STA that owns the delayed-render object.

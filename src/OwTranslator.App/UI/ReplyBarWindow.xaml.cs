@@ -21,12 +21,34 @@ public partial class ReplyBarWindow : Window
     private bool isShowingIntersects;
     private volatile bool closed;
     private int layoutQueued;
+    private bool enterHeld, composingText;
+    private long displayedPreviewSession = -1;
+    private const double CalloutColumnWidth = 108;
+    private const int MaxCalloutRowsVisible = 4;
+    private const double CalloutRowHeight = 29;
+
+    private static int CalloutColumnsFor(double widthDip) =>
+        Math.Clamp((int)((widthDip - 44) / CalloutColumnWidth), 1, 4);
+
+    internal static double HeightFor(AppConfig config, double widthDip = PreferredWidthDip)
+    {
+        if (!config.ShowQuickCallouts || config.QuickCallouts.Length == 0) return PreferredHeightDip;
+        int columns = CalloutColumnsFor(widthDip);
+        int rows = (config.QuickCallouts.Length + columns - 1) / columns;
+        return PreferredHeightDip + 6 + CalloutRowHeight * Math.Min(MaxCalloutRowsVisible, rows);
+    }
 
     public ReplyBarWindow(AppRuntimeHost host, Func<ReplyBarLayoutResult?> layoutProvider)
     {
         this.host = host;
         this.layoutProvider = layoutProvider;
         InitializeComponent();
+        TextCompositionManager.AddPreviewTextInputStartHandler(InputBox, (_, _) => composingText = true);
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(InputBox, (_, _) => composingText = true);
+        TextCompositionManager.AddPreviewTextInputHandler(InputBox, (_, _) => composingText = false);
+        InputBox.LostKeyboardFocus += (_, _) => composingText = false;
+        InputBox.CommandBindings.Add(new CommandBinding(ApplicationCommands.Copy, BlockDirectClipboard, BlockDirectClipboard));
+        InputBox.CommandBindings.Add(new CommandBinding(ApplicationCommands.Cut, BlockDirectClipboard, BlockDirectClipboard));
 
         SourceInitialized += (_, _) =>
         {
@@ -37,6 +59,7 @@ public partial class ReplyBarWindow : Window
 
         Deactivated += (_, _) =>
         {
+            enterHeld = composingText = false;
             if (!closed && IsVisible && host.ReplyBar.Snapshot.IsVisible)
                 host.ReplyBar.OnExternalDeactivate();
         };
@@ -56,6 +79,8 @@ public partial class ReplyBarWindow : Window
         Closed += (_, _) => host.SetReplyBarState(0, false, false);
     }
 
+    private static void BlockDirectClipboard(object sender, RoutedEventArgs e) => e.Handled = true;
+
     private void OnStateChanged(ReplyBarSnapshot snapshot)
     {
         if (closed || Dispatcher.HasShutdownStarted) return;
@@ -67,6 +92,8 @@ public partial class ReplyBarWindow : Window
 
     public void OpenBar()
     {
+        if (!IsVisible) enterHeld = composingText = false;
+        RefreshCallouts();
         nint previousHwnd = Win32WindowStyles.GetCurrentForegroundWindow();
         hwnd = new WindowInteropHelper(this).EnsureHandle();
         host.SetReplyBarState(hwnd, true, host.CurrentCaptureRect.HasValue);
@@ -79,6 +106,7 @@ public partial class ReplyBarWindow : Window
         if (Win32WindowStyles.GetCurrentForegroundWindow() == hwnd)
             host.ReplyBar.SetForegroundState(ForegroundState.ReplyBarForeground);
         PlayOpenAnimation();
+        ApplySnapshot(host.ReplyBar.Snapshot);
 
         InputBox.Focus();
         InputBox.CaretIndex = InputBox.Text.Length;
@@ -120,12 +148,13 @@ public partial class ReplyBarWindow : Window
         else
         {
             var work = SystemParameters.WorkArea;
-            Width = PreferredWidthDip;
-            Height = PreferredHeightDip;
+            Width = Math.Min(PreferredWidthDip, work.Width);
+            Height = Math.Min(HeightFor(host.Config, Width), work.Height);
             Left = work.Left + (work.Width - Width) / 2;
-            Top = work.Bottom - Height - 84;
+            Top = Math.Max(work.Top, work.Bottom - Height - 84);
         }
 
+        CalloutButtons.Columns = CalloutColumnsFor(Width);
         bool intersects = host.CurrentCaptureRect is { } capture &&
             (Win32WindowStyles.GetPhysicalBounds(hwnd)?.Intersects(capture) ?? true);
         host.SetReplyBarState(hwnd, true, intersects);
@@ -144,6 +173,7 @@ public partial class ReplyBarWindow : Window
 
     private void ApplySnapshot(ReplyBarSnapshot snapshot)
     {
+        displayedPreviewSession = snapshot.State == ReplyBarState.Preview ? snapshot.SessionId : -1;
         LangAutoRadio.Content = $"自动 ({ShortLang(snapshot.AutoTarget)})";
 
         if (!snapshot.IsVisible)
@@ -154,11 +184,15 @@ public partial class ReplyBarWindow : Window
             return;
         }
 
-        if (InputBox.Text != snapshot.Draft && snapshot.State is ReplyBarState.Editing or ReplyBarState.ClipboardFailed or ReplyBarState.TranslationFailed)
+        bool preview = snapshot.State == ReplyBarState.Preview;
+        bool copied = snapshot.State == ReplyBarState.CopiedToast;
+        string display = preview ? snapshot.RetryText ?? "" : copied ? snapshot.LastTranslation ?? "" : snapshot.Draft;
+        if (InputBox.Text != display)
         {
             suppressingTextEvent = true;
-            InputBox.Text = snapshot.Draft;
-            InputBox.CaretIndex = InputBox.Text.Length;
+            InputBox.Text = display;
+            InputBox.CaretIndex = copied ? 0 : InputBox.Text.Length;
+            if (copied) InputBox.ScrollToHorizontalOffset(0);
             suppressingTextEvent = false;
         }
 
@@ -166,16 +200,19 @@ public partial class ReplyBarWindow : Window
         bool busy = snapshot.State is ReplyBarState.Translating or ReplyBarState.Copying;
         if (busy && (InputBox.IsKeyboardFocusWithin || SendButton.IsKeyboardFocusWithin))
             LangAutoRadio.Focus();
-        SendButton.IsEnabled = !busy;
+        SendButton.IsEnabled = !busy && !copied;
+        SendButton.Content = preview ? "确认复制" : host.Config.ReplyConfirmBeforeCopy ? "翻译" : "译并复制";
         InputBox.IsEnabled = !busy;
+        InputBox.IsReadOnly = copied;
+        CalloutButtons.IsEnabled = !busy && !copied && !preview;
 
         switch (snapshot.State)
         {
             case ReplyBarState.Editing:
                 StatusText.Foreground = (Brush)FindResource("TextSecondaryBrush");
                 StatusText.Text = isShowingIntersects
-                    ? "空间受限已暂缓抓屏 · Enter 译并复制"
-                    : "Enter 译并复制 · Esc 关闭";
+                    ? "空间受限已暂缓抓屏"
+                    : host.Config.ReplyConfirmBeforeCopy ? "Enter 翻译 · Ctrl+Tab 切语种" : "Enter 译并复制 · Ctrl+Tab 切语种";
                 break;
             case ReplyBarState.Translating:
                 StatusText.Foreground = (Brush)FindResource("AccentCyanTextBrush");
@@ -188,6 +225,11 @@ public partial class ReplyBarWindow : Window
             case ReplyBarState.CopiedToast:
                 StatusText.Foreground = (Brush)FindResource("AccentGreenTextBrush");
                 StatusText.Text = "✓ 已复制！请在游戏中 Ctrl+V 粘贴";
+                break;
+            case ReplyBarState.Preview:
+                StatusText.Foreground = (Brush)FindResource("AccentCyanTextBrush");
+                StatusText.Text = "Enter 确认 · 切语种会重新翻译";
+                if (!InputBox.IsKeyboardFocusWithin) InputBox.Focus();
                 break;
             case ReplyBarState.TranslationFailed:
                 StatusText.Foreground = (Brush)FindResource("DangerBtnTextBrush");
@@ -204,25 +246,50 @@ public partial class ReplyBarWindow : Window
     private void InputBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (suppressingTextEvent) return;
-        host.ReplyBar.SetDraft(InputBox.Text);
+        if (host.ReplyBar.Snapshot.State == ReplyBarState.Preview) host.ReplyBar.SetPreviewText(InputBox.Text);
+        else host.ReplyBar.SetDraft(InputBox.Text);
     }
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape)
+        if (e.Key is Key.ImeProcessed or Key.DeadCharProcessed || composingText) return;
+        var modifiers = Keyboard.Modifiers;
+        if (e.Key == Key.Enter && modifiers == ModifierKeys.None && (enterHeld || InputBox.IsKeyboardFocusWithin || e.OriginalSource == InputBox))
+        {
+            e.Handled = true;
+            if (e.IsRepeat || enterHeld) return;
+            enterHeld = true;
+            SubmitCurrentText();
+            return;
+        }
+        if (e.Key == Key.Escape && modifiers == ModifierKeys.None)
         {
             e.Handled = true;
             host.ReplyBar.CancelByEsc();
+            return;
+        }
+        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key == Key.Tab && modifiers == ModifierKeys.Control)
+        {
+            e.Handled = true;
+            SelectLanguage((LanguageIndex + 1) % 4);
+        }
+        else if (modifiers == ModifierKeys.Alt && key is >= Key.D1 and <= Key.D4)
+        {
+            e.Handled = true;
+            SelectLanguage(key - Key.D1);
+        }
+        else if (modifiers == ModifierKeys.Alt && key is >= Key.D5 and <= Key.D9 &&
+            host.Config is { ShowQuickCallouts: true } config && key - Key.D5 < config.QuickCallouts.Length)
+        {
+            e.Handled = true;
+            if (!e.IsRepeat) SubmitCallout(config.QuickCallouts[key - Key.D5]);
         }
     }
 
-    private void InputBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    private void Window_PreviewKeyUp(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter)
-        {
-            e.Handled = true;
-            SubmitCurrentText();
-        }
+        if (e.Key == Key.Enter || e.Key == Key.ImeProcessed && e.ImeProcessedKey == Key.Enter) enterHeld = false;
     }
 
     private void SendButton_Click(object sender, RoutedEventArgs e) => SubmitCurrentText();
@@ -231,19 +298,68 @@ public partial class ReplyBarWindow : Window
 
     private void LangPill_Checked(object sender, RoutedEventArgs e)
     {
-        if (IsLoaded && InputBox.IsEnabled) InputBox.Focus();
+        if (!IsLoaded || !IsVisible) return;
+        if (InputBox.IsEnabled) InputBox.Focus();
+        if (host.ReplyBar.Snapshot.State == ReplyBarState.Preview)
+            _ = host.ReplyBar.RetranslatePreviewAsync(ExplicitTarget);
     }
 
     private void SubmitCurrentText()
     {
-        string text = InputBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(text)) return;
+        var snapshot = host.ReplyBar.Snapshot;
+        if (snapshot.State == ReplyBarState.Preview)
+        {
+            if (displayedPreviewSession == snapshot.SessionId) _ = host.ReplyBar.ConfirmPreviewAsync();
+        }
+        else Submit(InputBox.Text.Trim());
+    }
 
-        DetectedLanguage? explicitTarget = LangEnRadio.IsChecked == true ? DetectedLanguage.English
-            : LangKoRadio.IsChecked == true ? DetectedLanguage.Korean
-            : LangJaRadio.IsChecked == true ? DetectedLanguage.Japanese
-            : null;
-        _ = host.ReplyBar.SubmitAsync(text, explicitTarget);
+    private void Submit(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || host.ReplyBar.Snapshot.State is
+            ReplyBarState.Hidden or ReplyBarState.Translating or ReplyBarState.Copying or ReplyBarState.CopiedToast) return;
+        _ = host.ReplyBar.SubmitAsync(text, ExplicitTarget, host.Config.ReplyConfirmBeforeCopy);
+    }
+
+    private void SubmitCallout(string text)
+    {
+        if (host.ReplyBar.Snapshot.State is ReplyBarState.Editing or ReplyBarState.TranslationFailed or ReplyBarState.ClipboardFailed)
+            _ = host.ReplyBar.SubmitCalloutAsync(text, ExplicitTarget, host.Config.ReplyConfirmBeforeCopy);
+    }
+
+    private DetectedLanguage? ExplicitTarget => LangEnRadio.IsChecked == true ? DetectedLanguage.English
+        : LangKoRadio.IsChecked == true ? DetectedLanguage.Korean
+        : LangJaRadio.IsChecked == true ? DetectedLanguage.Japanese : null;
+
+    private int LanguageIndex => LangEnRadio.IsChecked == true ? 1 : LangKoRadio.IsChecked == true ? 2 :
+        LangJaRadio.IsChecked == true ? 3 : 0;
+
+    internal void SelectLanguage(int index)
+    {
+        if (index == LanguageIndex || host.ReplyBar.Snapshot.State is
+            ReplyBarState.Translating or ReplyBarState.Copying or ReplyBarState.CopiedToast) return;
+        RadioButton[] choices = [LangAutoRadio, LangEnRadio, LangKoRadio, LangJaRadio];
+        choices[index].IsChecked = true;
+    }
+
+    internal void RefreshCallouts()
+    {
+        var config = host.Config;
+        CalloutButtons.Children.Clear();
+        CalloutScroll.Visibility = config.ShowQuickCallouts && config.QuickCallouts.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        if (CalloutScroll.Visibility != Visibility.Visible) return;
+        foreach (string callout in config.QuickCallouts)
+        {
+            var button = new Button
+            {
+                Style = (Style)FindResource("SecondaryButton"), Margin = new Thickness(2, 1, 2, 1),
+                Height = CalloutRowHeight - 2, Padding = new Thickness(8, 2, 8, 2), FontSize = 11.5,
+                ToolTip = callout, Content = new TextBlock { Text = callout, TextTrimming = TextTrimming.CharacterEllipsis }
+            };
+            button.Click += (_, _) => SubmitCallout(callout);
+            CalloutButtons.Children.Add(button);
+        }
     }
 
     private static string ShortLang(DetectedLanguage lang) => lang switch

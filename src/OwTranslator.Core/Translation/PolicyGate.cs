@@ -56,6 +56,8 @@ public sealed class PolicyGate : IDisposable
                 previous.EnableGoogleFallback == config.EnableGoogleFallback && previous.ApiBaseUrl == config.ApiBaseUrl &&
                 previous.HasUnreadableApiBaseUrl == config.HasUnreadableApiBaseUrl &&
                 previous.Model == config.Model && previous.ApiKey == config.ApiKey && previous.Proxy == config.Proxy &&
+                previous.AiTimeoutMs == config.AiTimeoutMs && previous.EnableAiContext == config.EnableAiContext &&
+                (config.TranslationMode != TranslationMode.Ai || !config.EnableAiContext || previous.Filters == config.Filters) &&
                 OpenAiCompatibleTranslator.DisablesThinking(previous) == OpenAiCompatibleTranslator.DisablesThinking(config))
             {
                 old.RefreshSnapshot(config);
@@ -71,6 +73,8 @@ public sealed class PolicyGate : IDisposable
     {
         ProxyHttpClientFactory.ValidateApiBase(config.ApiBaseUrl);
         ProxyHttpClientFactory.ValidateProxy(config.Proxy);
+        if (config.AiTimeoutMs is < AppConfig.MinAiTimeoutMs or > AppConfig.MaxAiTimeoutMs)
+            throw new ArgumentOutOfRangeException(nameof(config), "AI timeout must be between 1500 and 8000 milliseconds.");
     }
 
     public void SetTimelineEpoch(long epoch)

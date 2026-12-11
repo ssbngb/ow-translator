@@ -33,18 +33,22 @@ public static class OverlayLayoutCalculator
         int minSideWidth = Pixels(minOverlayHeightDip, dpiScaleX);
         int desiredHeight = Math.Max(minHeight, Pixels(desiredContentHeightDip, dpiScaleY));
         var slots = new FreeSpace(captureRect, workArea, Pixels(gapDip, dpiScaleX), Pixels(gapDip, dpiScaleY));
-        var preferred = preferredPosition == OverlayPosition.Above ? LayoutSide.Above : LayoutSide.Below;
-        var opposite = preferred == LayoutSide.Above ? LayoutSide.Below : LayoutSide.Above;
+        var preferred = preferredPosition switch
+        {
+            OverlayPosition.Below => LayoutSide.Below,
+            OverlayPosition.Right => LayoutSide.Right,
+            OverlayPosition.Left => LayoutSide.Left,
+            _ => LayoutSide.Above
+        };
+        int targetWidth = preferredWidthDip is double w && double.IsFinite(w) && w > 0
+            ? Pixels(w, dpiScaleX) : captureRect.Width;
 
         OverlayLayoutResult overlay = new(default, default, null, 0, true);
-        var side = ChooseOverlaySide(slots, preferred, opposite, desiredHeight, minHeight, minSideWidth);
+        var side = ChooseOverlaySide(slots, preferred, desiredHeight, minHeight, minSideWidth, targetWidth);
         if (side.HasValue)
         {
             var space = slots.Area(side.Value);
             int height = Math.Min(desiredHeight, space.Height);
-            int targetWidth = preferredWidthDip is double w && double.IsFinite(w) && w > 0
-                ? Pixels(w, dpiScaleX)
-                : captureRect.Width;
             int width = Math.Min(targetWidth, space.Width);
             var bounds = slots.Place(side.Value, width, height, outerEdge: false);
             overlay = new(bounds, ToDip(bounds, workArea, dpiScaleX, dpiScaleY), side,
@@ -59,7 +63,7 @@ public static class OverlayLayoutCalculator
         {
             LayoutSide.Above => LayoutSide.Below,
             LayoutSide.Below => LayoutSide.Above,
-            _ => opposite
+            _ => preferred == LayoutSide.Below ? LayoutSide.Above : LayoutSide.Below
         };
         int above = slots.Area(LayoutSide.Above).Height, below = slots.Area(LayoutSide.Below).Height;
         if (above != below) first = above > below ? LayoutSide.Above : LayoutSide.Below;
@@ -70,9 +74,21 @@ public static class OverlayLayoutCalculator
             captureRect.Intersects(replyBounds)));
     }
 
-    private static LayoutSide? ChooseOverlaySide(FreeSpace slots, LayoutSide preferred, LayoutSide opposite,
-        int desired, int minHeight, int minWidth)
+    private static LayoutSide? ChooseOverlaySide(FreeSpace slots, LayoutSide preferred,
+        int desired, int minHeight, int minWidth, int desiredWidth)
     {
+        bool lateral = preferred is LayoutSide.Right or LayoutSide.Left;
+        if (lateral && slots.WorkArea.Height >= minHeight)
+        {
+            var other = preferred == LayoutSide.Right ? LayoutSide.Left : LayoutSide.Right;
+            int preferredWidth = slots.Area(preferred).Width, otherWidth = slots.Area(other).Width;
+            if (preferredWidth >= desiredWidth) return preferred;
+            if (otherWidth >= desiredWidth) return other;
+            if (Math.Max(preferredWidth, otherWidth) >= Math.Min(minWidth, desiredWidth))
+                return preferredWidth >= otherWidth ? preferred : other;
+        }
+        if (lateral) preferred = LayoutSide.Above;
+        var opposite = preferred == LayoutSide.Above ? LayoutSide.Below : LayoutSide.Above;
         int primary = slots.Area(preferred).Height, second = slots.Area(opposite).Height;
         if (primary >= desired) return preferred;
         if (second >= desired) return opposite;

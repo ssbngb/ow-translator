@@ -1,8 +1,11 @@
+using System.Collections.Immutable;
+using System.Globalization;
+
 namespace OwTranslator.Core.Models;
 
 public enum TranslationMode { Free, Ai, LocalOnly }
 public enum OcrEngineMode { Auto, OneOcr, WindowsOcr }
-public enum OverlayPosition { Above, Below }
+public enum OverlayPosition { Above, Below, Right, Left }
 public enum ForegroundState { GameForeground, ReplyBarForeground, ExternalForeground }
 public enum ProxyMode { Direct, System, Http, Socks5 }
 public enum AppTheme { Dark, Light }
@@ -36,6 +39,12 @@ public sealed record FilterSettings
 public sealed record AppConfig
 {
     public const string DefaultApiBaseUrl = "https://api.deepseek.com";
+    public const string DefaultAiModel = "deepseek-flash";
+    public const int MinAiTimeoutMs = 1500, MaxAiTimeoutMs = 8000, DefaultAiTimeoutMs = 3500;
+    public const int MaxCaptureAnchors = 16;
+    public const int MaxQuickCallouts = 12, MaxCalloutLength = 48;
+    public static ImmutableArray<string> DefaultQuickCallouts { get; } =
+        ["集火后排", "需要治疗", "等大招一起进", "注意绕后", "抱歉我的", "打得好"];
     public FilterSettings Filters { get; init; } = new();
     public TranslationMode TranslationMode { get; init; } = TranslationMode.Free;
     public OcrEngineMode OcrEngineMode { get; init; } = OcrEngineMode.Auto;
@@ -45,7 +54,9 @@ public sealed record AppConfig
     public bool EnableGoogleFallback { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public string ApiBaseUrl { get; init; } = DefaultApiBaseUrl;
-    public string Model { get; init; } = "deepseek-flash";
+    public string Model { get; init; } = DefaultAiModel;
+    public int AiTimeoutMs { get; init; } = DefaultAiTimeoutMs;
+    public bool EnableAiContext { get; init; } = true;
     [System.Text.Json.Serialization.JsonIgnore]
     public string ApiKey { get; init; } = "";
     internal string? UnreadableApiKey { get; init; }
@@ -65,15 +76,42 @@ public sealed record AppConfig
     public double OverlayOpacity { get; init; } = 0.9;
     public bool OverlayCompactWidth { get; init; } = true;
     public double OverlayMaxWidthDip { get; init; } = 420;
+    public bool ShowOriginalInOverlay { get; init; }
     public int IdleFadeSeconds { get; init; } = 12;
     public HotkeySettings Hotkeys { get; init; } = new();
     public CaptureAnchor? CaptureAnchor { get; init; }
+    public ImmutableDictionary<string, CaptureAnchor> CaptureAnchors { get; init; } =
+        ImmutableDictionary<string, CaptureAnchor>.Empty;
+    public bool ReplyConfirmBeforeCopy { get; init; }
+    public bool ShowQuickCallouts { get; init; } = true;
+    public ImmutableArray<string> QuickCallouts { get; init; } = DefaultQuickCallouts;
+    public bool LaunchAtStartup { get; init; }
+    public bool StartMinimizedToTray { get; init; }
+    public bool AutoMonitorOnGameLaunch { get; init; }
     public RectI? DemoCaptureRect { get; init; }
     public bool HasAcceptedPrivacyNotice { get; init; }
     public bool DemoMode { get; init; }
     public AppTheme Theme { get; init; } = AppTheme.Dark;
-    public System.Collections.Immutable.ImmutableArray<string> OcrLanguagePriority { get; init; } =
+    public ImmutableArray<string> OcrLanguagePriority { get; init; } =
         ["en-US", "ko-KR", "ja-JP", "zh-Hans-CN"];
+
+    public CaptureAnchor? FindCaptureAnchor(int width, int height) =>
+        CaptureAnchors.GetValueOrDefault(OwTranslator.Core.Models.CaptureAnchor.SizeKey(width, height)) ??
+        (CaptureAnchor is { } legacy && legacy.ClientWidth == width && legacy.ClientHeight == height ? legacy : null);
+
+    public AppConfig WithCaptureAnchor(CaptureAnchor anchor) => this with
+    {
+        CaptureAnchor = anchor,
+        CaptureAnchors = LimitCaptureAnchors(CaptureAnchors.SetItem(anchor.Key, anchor), anchor.Key)
+    };
+
+    internal static ImmutableDictionary<string, CaptureAnchor> LimitCaptureAnchors(
+        ImmutableDictionary<string, CaptureAnchor> anchors, string? preferredKey)
+    {
+        if (anchors.Count <= MaxCaptureAnchors) return anchors;
+        return anchors.OrderByDescending(entry => entry.Key == preferredKey)
+            .ThenBy(entry => entry.Key, StringComparer.Ordinal).Take(MaxCaptureAnchors).ToImmutableDictionary();
+    }
 
     public override string ToString() => $"OW Translator configuration ({TranslationMode})";
 }
@@ -82,7 +120,13 @@ public sealed record HotkeySettings(string Reply = "F6", string Calibrate = "F7"
     string Pause = "F8", string ToggleOverlay = "F9");
 
 /// <summary>Physical pixels relative to the client area at calibration time.</summary>
-public sealed record CaptureAnchor(int X, int Y, int Width, int Height, int ClientWidth, int ClientHeight);
+public sealed record CaptureAnchor(int X, int Y, int Width, int Height, int ClientWidth, int ClientHeight)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string Key => SizeKey(ClientWidth, ClientHeight);
+
+    public static string SizeKey(int width, int height) => string.Create(CultureInfo.InvariantCulture, $"{width}x{height}");
+}
 
 /// <summary>Absolute physical desktop pixels. Origins can be negative.</summary>
 public sealed record RectI(int X, int Y, int Width, int Height);

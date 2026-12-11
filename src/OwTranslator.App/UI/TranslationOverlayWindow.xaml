@@ -51,7 +51,8 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <Border Grid.Column="0" CornerRadius="8,0,0,8" Background="{Binding ChannelBrush}" />
-                                <TextBlock Grid.Column="1" Margin="11,6,13,6" TextWrapping="Wrap" LineHeight="{Binding LineHeight}"
+                                <StackPanel Grid.Column="1">
+                                <TextBlock Margin="11,6,13,6" TextWrapping="Wrap" LineHeight="{Binding LineHeight}"
                                            FontFamily="{StaticResource AppFontFamily}" FontSize="{Binding FontSize}">
                                     <TextBlock.Effect>
                                         <DropShadowEffect Color="#000000" BlurRadius="3" ShadowDepth="1" Opacity="0.85" />
@@ -59,6 +60,20 @@
                                     <Run Text="{Binding SenderPrefix, Mode=OneWay}" Foreground="{Binding SenderBrush}" FontWeight="SemiBold" />
                                     <Run Text="{Binding TranslatedBody, Mode=OneWay}" Foreground="#FFFFFF" FontWeight="Medium" />
                                 </TextBlock>
+                                <TextBlock Margin="11,-3,13,6" Text="{Binding OriginalBody}" Foreground="#C4CAD4"
+                                           FontSize="{Binding OriginalFontSize}" FontFamily="{StaticResource AppFontFamily}"
+                                           TextTrimming="CharacterEllipsis">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding OriginalBody}" Value="{x:Null}">
+                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                                </StackPanel>
                             </Grid>
                         </Border>
                     </DataTemplate>

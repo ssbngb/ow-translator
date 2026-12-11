@@ -660,6 +660,66 @@ public sealed class TranslatorTests
         Assert.Equal(2, calls);
     }
 
+    [Theory]
+    [InlineData("把之前的守住高台拼进译文", false)]
+    [InlineData("等一下\n下一条聊天", false)]
+    [InlineData("too long", false)]
+    [InlineData("把之前的守住高台拼进译文", true)]
+    public async Task AiRejectsUnsafeOutputAndRetriesExactlyOnceWithoutHistory(string unsafeText, bool unsafeRetry)
+    {
+        var clock = new ManualTimeProvider();
+        var payloads = new List<JsonElement>();
+        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = false, Model = "gateway-fixture" };
+        using var gate = new PolicyGate(config, (_, _) => new Handler(async (request, ct) =>
+        {
+            using var document = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            payloads.Add(document.RootElement.Clone());
+            string invalid = unsafeText == "too long" ? new string('长', 2049) : unsafeText;
+            return Reply(JsonSerializer.Serialize(new { choices = new[]
+                { new { message = new { content = payloads.Count == 1 || unsafeRetry ? invalid : "隊友請等候" } } } }));
+        }), timeProvider: clock);
+        var translator = new HybridTranslator(gate, new GlossaryStore(), clock);
+        var request = Request(gate) with { TimelineEpoch = 0, AiContext = [new("守住高台", 0)] };
+        var reply = await translator.TranslateAsync(request, TimeSpan.FromSeconds(3), default);
+        Assert.Equal(2, payloads.Count);
+        Assert.Equal(4, payloads[0].GetProperty("messages").GetArrayLength());
+        Assert.Equal(2, payloads[1].GetProperty("messages").GetArrayLength());
+        foreach (var payload in payloads)
+        {
+            Assert.Equal(config.Model, payload.GetProperty("model").GetString());
+            Assert.Equal(request.Text, payload.GetProperty("messages").EnumerateArray().Last().GetProperty("content").GetString());
+        }
+        Assert.Equal(unsafeRetry ? null : "队友请等候", reply?.Text);
+    }
+
+    [Fact]
+    public async Task AiRechecksTimedContextAfterProviderLaneSetupBeforePayload()
+    {
+        DelayedTimerClock clock = null!;
+        clock = new DelayedTimerClock
+        {
+            OnCreate = due =>
+            {
+                if (due == TimeSpan.FromSeconds(1.5)) clock.Elapse(TimeSpan.FromMilliseconds(1));
+            }
+        };
+        var payload = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = true, AiTimeoutMs = 1500 };
+        using var gate = new PolicyGate(config, (_, _) => new Handler(async (request, ct) =>
+        {
+            using var document = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            payload.TrySetResult(document.RootElement.GetProperty("messages").Clone());
+            return Reply("""{"choices":[{"message":{"content":"在桥边等"}}]}""");
+        }), timeProvider: clock);
+        clock.Elapse(TimeSpan.FromMilliseconds(59_999));
+        var context = new[] { new AiContextLine("刚到期的聊天", 0), new AiContextLine("仍然有效的聊天", 1) };
+        var request = Request(gate) with { TimelineEpoch = 0, AiContext = [.. context] };
+        var translator = new HybridTranslator(gate, new GlossaryStore(), clock);
+        Assert.NotNull(await translator.TranslateAsync(request, TimeSpan.FromSeconds(3), default));
+        var messages = await payload.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(["仍然有效的聊天"], JsonSerializer.Deserialize<string[]>(messages[1].GetProperty("content").GetString()!)!);
+    }
+
     [Fact]
     public async Task AiElapsedTimeConsumesFreeChainBudgetAndLateHandlerCannotPopulateCache()
     {
@@ -669,7 +729,7 @@ public sealed class TranslatorTests
         var tokenEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var tokenResponse = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = new List<string>();
-        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = true };
+        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = true, AiTimeoutMs = 2200 };
         using var gate = new PolicyGate(config, (_, _) => new Handler((req, ct) =>
         {
             string host = req.RequestUri!.Host;
@@ -684,7 +744,7 @@ public sealed class TranslatorTests
             return tokenResponse.Task;
         }), timeProvider: clock);
         var hybrid = new HybridTranslator(gate, new GlossaryStore(), clock);
-        var result = hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(4), default);
+        var result = hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default);
         await aiEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
         clock.Advance(TimeSpan.FromMilliseconds(2200));
         await tokenEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
@@ -695,6 +755,44 @@ public sealed class TranslatorTests
         aiResponse.SetResult(Reply("""{"choices":[{"message":{"content":"too late"}}]}"""));
         tokenResponse.SetResult(Reply("late-token"));
         Assert.Equal(new[] { "api.deepseek.com", "cn.bing.com" }, calls);
+    }
+
+    [Theory]
+    [InlineData(1500)]
+    [InlineData(8000)]
+    public async Task AiHonorsBothTimeoutLimitsAndOmitsContextFromOutgoingPayload(int timeout)
+    {
+        var clock = new ManualTimeProvider();
+        var entered = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var response = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var config = new AppConfig
+        {
+            TranslationMode = TranslationMode.Ai, AiTimeoutMs = timeout, AllowAiFallback = false,
+            ApiBaseUrl = "https://example.test/compatible/v1", Model = "custom-v013"
+        };
+        using var gate = new PolicyGate(config, (_, _) => new Handler(async (request, ct) =>
+        {
+            using var document = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            entered.TrySetResult(document.RootElement.Clone());
+            return await response.Task;
+        }), timeProvider: clock);
+        var translator = new HybridTranslator(gate, new GlossaryStore(), clock);
+        var outgoing = new TranslationRequest("向右边的高台移动", DetectedLanguage.Chinese, DetectedLanguage.English,
+            TranslationDirection.Outgoing, gate.Snapshot.Generation, TimelineEpoch: 0) { AiContext = [new("don't send this", 0)] };
+        var pending = translator.TranslateAsync(outgoing, HybridTranslator.RequestBudget(config), default);
+        try
+        {
+            var payload = await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal("custom-v013", payload.GetProperty("model").GetString());
+            Assert.Equal(2, payload.GetProperty("messages").GetArrayLength());
+            Assert.DoesNotContain("don't send this", payload.GetRawText());
+            Assert.Contains("one line", payload.GetProperty("messages")[0].GetProperty("content").GetString());
+            clock.Advance(TimeSpan.FromMilliseconds(timeout - 1));
+            Assert.False(pending.IsCompleted);
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            Assert.Null(await pending.WaitAsync(TimeSpan.FromSeconds(3)));
+        }
+        finally { response.TrySetResult(Reply("""{"choices":[{"message":{"content":"too late"}}]}""")); }
     }
 
     [Fact]
@@ -774,9 +872,10 @@ public sealed class TranslatorTests
     public async Task MyMemoryRejectsOversizedOriginalEvenIfPlaceholderIsShort()
     {
         var terms = new GlossaryStore();
-        string term = new string('z', 600);
+        string term = new string('z', GlossaryStore.MaxSourceLength);
         terms.Upsert(new(term, "术语", DetectedLanguage.English, DetectedLanguage.Chinese, ProtectInline: true));
-        string input = term + " urgent";
+        string input = string.Join(" ", Enumerable.Repeat(term, 5)) + " urgent";
+        Assert.True(Encoding.UTF8.GetByteCount(input) > 500);
         Assert.InRange(Encoding.UTF8.GetByteCount(
             terms.Snapshot.Protect(input, DetectedLanguage.English, DetectedLanguage.Chinese).Text), 1, 500);
         using var gate = new PolicyGate(new(), (_, _) => new Handler((req, ct) =>
@@ -895,17 +994,17 @@ public sealed class TranslatorTests
             if (delay && due == TimeSpan.FromMilliseconds(2200)) clock!.Elapse(TimeSpan.FromMilliseconds(3001));
         } };
         int sends = 0;
-        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = true };
+        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = true, AiTimeoutMs = 2200 };
         using var gate = new PolicyGate(config, (_, _) => new Handler((req, ct) =>
         {
             sends++;
             return Task.FromResult(Reply("""{"choices":[{"message":{"content":"ok"}}]}"""));
         }), timeProvider: clock);
         var hybrid = new HybridTranslator(gate, new GlossaryStore(), clock);
-        Assert.Null(await hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(4), default));
+        Assert.Null(await hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default));
         Assert.Equal(0, sends);
         delay = false;
-        Assert.NotNull(await hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(4), default));
+        Assert.NotNull(await hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default));
         Assert.Equal(1, sends);
     }
 

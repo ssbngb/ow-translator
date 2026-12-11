@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Pipeline;
+using OwTranslator.Core.Storage;
 using OwTranslator.Core.Translation;
 using Xunit;
 
@@ -138,11 +139,280 @@ public sealed class PipelineCoordinatorTests : IDisposable
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
-            bodies.TryWrite(json.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!);
+            bodies.TryWrite(json.RootElement.GetProperty("messages").EnumerateArray().Last().GetProperty("content").GetString()!);
             return new(HttpStatusCode.OK)
             {
                 Content = new StringContent("""{"choices":[{"finish_reason":"stop","message":{"content":"等下波团战"}}]}""")
             };
+        }
+    }
+
+    [Fact]
+    public async Task AiContextContainsOnlyThreeEligibleBodiesAndDoesNotSurviveEpochOrPolicyChanges()
+    {
+        var recordings = Channel.CreateUnbounded<JsonElement>();
+        var config = new AppConfig
+        {
+            TranslationMode = TranslationMode.Ai, AllowAiFallback = false,
+            Filters = new() { EnableSystemFilter = false, EnableWhisper = false }
+        };
+        using var policy = new PolicyGate(config, (_, _) => new AiPayloadRecorder(recordings.Writer), timeProvider: clock);
+        using var subject = new PipelineCoordinator(policy, new HybridTranslator(policy, new GlossaryStore(), clock), clock);
+
+        async Task<IReadOnlyList<ChatMessage>> Rows(params (string Text, ChatChannel Channel)[] entries)
+        {
+            subject.InvalidateCaptureGeneration();
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            var rows = entries.Select((row, i) => new OcrLine(row.Text, new(0, i * 24, 180, i * 24 + 16), row.Channel, 1)).ToArray();
+            Assert.Empty(ObserveRows(rows, subject));
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            var commits = ObserveRows(rows, subject);
+            return await Task.WhenAll(commits.Select(item => item.Completion)).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        async Task<JsonElement> Current(string expectedText = "watch left from the high ground")
+        {
+            JsonElement messages;
+            do { messages = await recordings.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)); }
+            while (messages.EnumerateArray().Last().GetProperty("content").GetString() != expectedText);
+            return messages;
+        }
+
+        await Rows(("[OldNick]: 第一条过多应淘汰", ChatChannel.Team), ("[PrivateOne]: 向后退", ChatChannel.Team),
+            ("[PrivateTwo]: 守在墙边", ChatChannel.Team), ("[PrivateThree]: 等治疗", ChatChannel.Group),
+            ("[System]: the lobby is closing", ChatChannel.SystemAlert), ("[SecretWhisper]: 保密内容", ChatChannel.Whisper),
+            ("HiddenWheel (Ana)：集合", ChatChannel.Team), ("[VoiceUser] (Ana)：need health", ChatChannel.Team),
+            ("[CurrentNick]: watch left from the high ground", ChatChannel.Team));
+        var messages = await Current();
+        Assert.Equal(4, messages.GetArrayLength());
+        Assert.Equal("user", messages[3].GetProperty("role").GetString());
+        Assert.Equal(new[] { "向后退", "守在墙边", "等治疗" },
+            JsonSerializer.Deserialize<string[]>(messages[1].GetProperty("content").GetString()!));
+        Assert.DoesNotContain("Nick", messages.GetRawText());
+        Assert.DoesNotContain("Private", messages.GetRawText());
+        Assert.DoesNotContain("HiddenWheel", messages.GetRawText());
+        Assert.DoesNotContain("lobby", messages.GetRawText());
+        Assert.DoesNotContain("need health", messages.GetRawText());
+
+        await Rows(("[PolicyOld]: 旧策略正文", ChatChannel.Team));
+        policy.UpdatePolicy(config with { Model = "changed-model" });
+        await Rows(("[CurrentNick]: watch left from the high ground", ChatChannel.Team));
+        Assert.Equal(2, (await Current()).GetArrayLength());
+        await Rows(("[EpochOld]: 旧对局正文", ChatChannel.Team));
+        subject.ResetEpoch();
+        const string firstAfterReset = "hold the new corner after regrouping";
+        await Rows(($"[CurrentNick]: {firstAfterReset}", ChatChannel.Team));
+        Assert.Equal(2, (await Current(firstAfterReset)).GetArrayLength());
+
+        await Rows(("[FreshNick]: 守在右边", ChatChannel.Team));
+        clock.Advance(TimeSpan.FromSeconds(60));
+        const string firstAfterExpiry = "push through the river entrance";
+        await Rows(($"[CurrentNick]: {firstAfterExpiry}", ChatChannel.Team));
+        Assert.Equal(2, (await Current(firstAfterExpiry)).GetArrayLength());
+    }
+
+    [Theory]
+    [InlineData(TranslationMode.Free, true, false)]
+    [InlineData(TranslationMode.LocalOnly, true, false)]
+    [InlineData(TranslationMode.Ai, false, false)]
+    [InlineData(TranslationMode.Ai, true, true)]
+    public async Task InboundContextAndDeadlineFollowConfiguredPolicy(TranslationMode mode, bool enableContext, bool expected)
+    {
+        using var policy = new PolicyGate(new AppConfig
+        {
+            TranslationMode = mode, EnableAiContext = enableContext, AiTimeoutMs = 8000, AllowAiFallback = false
+        });
+        using var subject = new PipelineCoordinator(policy, translator, clock);
+        OcrLine[] rows =
+        [
+            new("[Alpha]: 先撤退", new(0, 0, 140, 16), ChatChannel.Team, 1),
+            new("[Beta]: protect the high ground", new(0, 24, 140, 40), ChatChannel.Team, 1)
+        ];
+        Assert.Empty(ObserveRows(rows, subject));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var commits = ObserveRows(rows, subject);
+        var call = await Next();
+        Assert.Equal(expected ? ["先撤退"] : Array.Empty<string>(), call.Request.AiContext.Select(line => line.Body).ToArray());
+        Assert.Equal(TimeSpan.FromMilliseconds(mode == TranslationMode.Ai ? 8750 : 3750), call.Remaining);
+        call.Reply.SetResult(new("守高台", ProviderId.LocalGlossary));
+        await Task.WhenAll(commits.Select(item => item.Completion));
+    }
+
+    [Fact]
+    public async Task HistoryKeepsLatestHundredTranslatedRowsAndClearsOnEpochChange()
+    {
+        using var policy = new PolicyGate(new AppConfig());
+        using var subject = new PipelineCoordinator(policy, new InstantTranslator(), clock);
+        for (int i = 0; i < 103; i++)
+        {
+            subject.InvalidateCaptureGeneration();
+            var rows = new[] { new OcrLine($"[Kim]: defend the tower at sector {i}", new(0, 0, 140, 16), ChatChannel.Team, 1) };
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            Assert.Empty(ObserveRows(rows, subject));
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            var commit = Assert.Single(ObserveRows(rows, subject));
+            Assert.Equal(MessageStatus.Translated, (await commit.Completion.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        }
+        var history = subject.History;
+        Assert.Equal(100, history.Count);
+        Assert.EndsWith("sector 3", history[0].Message.Body);
+        Assert.EndsWith("sector 102", history[^1].Message.Body);
+        Assert.True(history[0].ObservedAt < history[^1].ObservedAt);
+        subject.ResetEpoch();
+        Assert.Empty(subject.History);
+        Assert.Empty(subject.Visible);
+    }
+
+    private sealed class InstantTranslator : ITranslator
+    {
+        public Task<TranslationResult?> TranslateAsync(TranslationRequest request, TimeSpan remaining, CancellationToken ct) =>
+            Task.FromResult<TranslationResult?>(new("守住塔楼", ProviderId.LocalGlossary));
+    }
+
+    [Theory]
+    [InlineData("candidate-echo")]
+    [InlineData("ambiguous-wrap")]
+    [InlineData("bound-short-echo")]
+    [InlineData("upgraded-config")]
+    public async Task ContextPrivacySurvivesRealConsensusAndRecordedHttp(string scenario)
+    {
+        var recordings = Channel.CreateUnbounded<JsonElement>();
+        var config = new AppConfig
+        {
+            TranslationMode = TranslationMode.Ai, AllowAiFallback = false,
+            Filters = new() { DisplayName = scenario == "bound-short-echo" ? "LocalPlayer" : null }
+        };
+        if (scenario == "upgraded-config")
+        {
+            var folder = Directory.CreateTempSubdirectory();
+            try
+            {
+                string path = Path.Combine(folder.FullName, "config.json");
+                File.WriteAllText(path, """{"HasAcceptedPrivacyNotice":true,"TranslationMode":1,"AllowAiFallback":false}""");
+                config = new ConfigStore(path).Load();
+                Assert.False(config.EnableAiContext);
+            }
+            finally { folder.Delete(true); }
+        }
+        using var policy = new PolicyGate(config, (_, _) => new AiPayloadRecorder(recordings.Writer), timeProvider: clock);
+        var hybrid = new HybridTranslator(policy, new GlossaryStore(), clock);
+        using var subject = new PipelineCoordinator(policy, hybrid, clock);
+        string priorBody = scenario switch
+        {
+            "candidate-echo" => "staged reply with unique words",
+            "ambiguous-wrap" => "hold their bridge : incoming second row",
+            "bound-short-echo" => "ごめん",
+            _ => "先等一下"
+        };
+        if (scenario == "bound-short-echo")
+        {
+            var reply = await hybrid.TranslateAsync(new("抱歉我的", DetectedLanguage.Chinese, DetectedLanguage.Japanese,
+                TranslationDirection.Outgoing, policy.Snapshot.Generation), TimeSpan.FromSeconds(3), default);
+            Assert.Equal(new TranslationResult(priorBody, ProviderId.LocalGlossary), reply);
+            subject.RecordCopiedReply(reply!.Text, subject.NowMs);
+        }
+        if (scenario == "candidate-echo") subject.RecordCopiedReply(priorBody, subject.NowMs);
+        OcrLine[] earlier = scenario == "ambiguous-wrap"
+            ? [new("[LocalPlayer]: hold their bridge", new(0, 0, 180, 16), ChatChannel.Team, 1),
+                new(": incoming second row", new(0, 18, 180, 34), ChatChannel.Team, 1)]
+            : [new($"[LocalPlayer]: {priorBody}", new(0, 0, 180, 16), ChatChannel.Team, 1)];
+        OcrLine trusted = new("[Trusted]: 我先撤退", new(0, 85, 180, 101), ChatChannel.Team, 1);
+        var first = await CommitRows([.. earlier, trusted]);
+        var commit = first[0].Commit;
+        Assert.Equal(priorBody, commit.Message.Body);
+        if (scenario == "candidate-echo")
+        {
+            Assert.Equal("LocalPlayer", commit.SuggestedDisplayName);
+            Assert.True(commit.SuppressAutoTargetLangUpdate);
+        }
+        if (scenario == "bound-short-echo") Assert.Equal(MessageStatus.SuppressedSelfEcho, commit.Message.Status);
+        if (scenario is "candidate-echo" or "ambiguous-wrap")
+            Assert.Equal(priorBody, Assert.Single(Drain()).EnumerateArray().Last().GetProperty("content").GetString());
+        else Assert.Empty(Drain());
+
+        subject.InvalidateCaptureGeneration();
+        const string currentText = "take the right stairs after they rotate";
+        var next = Assert.Single(await CommitRows([new($"[Peer]: {currentText}", new(0, 0, 180, 16), ChatChannel.Team, 1)]));
+        Assert.Equal(MessageStatus.Translated, (await next.Completion).Status);
+        var messages = Assert.Single(Drain());
+        Assert.Equal(currentText, messages.EnumerateArray().Last().GetProperty("content").GetString());
+        if (scenario == "upgraded-config") Assert.Equal(2, messages.GetArrayLength());
+        else
+        {
+            Assert.Equal(4, messages.GetArrayLength());
+            Assert.Equal(["我先撤退"], JsonSerializer.Deserialize<string[]>(messages[1].GetProperty("content").GetString()!)!);
+        }
+
+        async Task<IReadOnlyList<PipelineCommit>> CommitRows(OcrLine[] rows)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            Assert.Empty(ObserveRows(rows, subject));
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            var commits = ObserveRows(rows, subject);
+            await Task.WhenAll(commits.Select(item => item.Completion)).WaitAsync(TimeSpan.FromSeconds(5));
+            return commits;
+        }
+
+        List<JsonElement> Drain()
+        {
+            List<JsonElement> messages = [];
+            while (recordings.Reader.TryRead(out var request)) messages.Add(request);
+            return messages;
+        }
+    }
+
+    [Fact]
+    public async Task SlowAiPassesControlToTheActualFreeChainWithinPipelineDeadline()
+    {
+        var aiStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ai = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var dispatches = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AiTimeoutMs = 6000, AllowAiFallback = true };
+        using var policy = new PolicyGate(config, (_, _) => new DispatchRecorder(async (request, token) =>
+        {
+            var uri = request.RequestUri!;
+            dispatches.Enqueue(uri.Host);
+            if (uri.Host == "api.deepseek.com")
+            {
+                aiStarted.TrySetResult();
+                return await ai.Task.WaitAsync(token);
+            }
+            if (uri.Host == "cn.bing.com") return new(HttpStatusCode.ServiceUnavailable);
+            Assert.Equal("api.mymemory.translated.net", uri.Host);
+            Assert.Equal("wait at the upper passage", System.Web.HttpUtility.ParseQueryString(uri.Query)["q"]);
+            return new(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"responseStatus":200,"responseData":{"translatedText":"在上层通道等候"}}""")
+            };
+        }), timeProvider: clock);
+        using var subject = new PipelineCoordinator(policy, new HybridTranslator(policy, new GlossaryStore(), clock), clock);
+        OcrLine[] rows = [new("[Peer]: wait at the upper passage", new(0, 0, 180, 16), ChatChannel.Team, 1)];
+        Assert.Empty(ObserveRows(rows, subject));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var commit = Assert.Single(ObserveRows(rows, subject));
+        await aiStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromMilliseconds(5999));
+        Assert.False(commit.Completion.IsCompleted);
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        var result = await commit.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(MessageStatus.Translated, result.Status);
+        Assert.Equal("在上层通道等候", result.TranslatedText);
+        Assert.Equal(["api.deepseek.com", "cn.bing.com", "api.mymemory.translated.net"], dispatches.ToArray());
+    }
+
+    private sealed class DispatchRecorder(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) => send(request, token);
+    }
+
+    private sealed class AiPayloadRecorder(ChannelWriter<JsonElement> recordings) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            recordings.TryWrite(json.RootElement.GetProperty("messages").Clone());
+            return new(HttpStatusCode.OK) { Content = new StringContent("""{"choices":[{"message":{"content":"注意左边高台"}}]}""") };
         }
     }
 

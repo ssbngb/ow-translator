@@ -10,6 +10,23 @@ public sealed class OverlayLayoutCalculatorTests
     private static readonly PhysicalRect Work = new(0, 0, 800, 600);
 
     [Theory]
+    [InlineData(OverlayPosition.Right, 200, LayoutSide.Right)]
+    [InlineData(OverlayPosition.Left, 300, LayoutSide.Left)]
+    [InlineData(OverlayPosition.Right, 550, LayoutSide.Left)]
+    [InlineData(OverlayPosition.Right, 630, LayoutSide.Left)]
+    [InlineData(OverlayPosition.Left, 5, LayoutSide.Right)]
+    public void LateralPreferenceFlipsWithoutCoveringTheSource(OverlayPosition preference, int x, LayoutSide expected)
+    {
+        var capture = new PhysicalRect(x, 175, 150, 150);
+        var (overlay, reply) = OverlayLayoutCalculator.Calculate(capture, Work, 1.25, 1.5,
+            preference, 110, 200, 135, preferredWidthDip: 180);
+        Assert.Equal(expected, overlay.ActualPosition);
+        Assert.False(capture.Intersects(overlay.PhysicalBounds));
+        Assert.True(Work.Contains(overlay.PhysicalBounds));
+        Assert.Equal(capture.Intersects(reply.PhysicalBounds), reply.IntersectsCaptureRect);
+    }
+
+    [Theory]
     [InlineData(OverlayPosition.Above, LayoutSide.Above, 132)]
     [InlineData(OverlayPosition.Below, LayoutSide.Below, 308)]
     public void PreferredSideFitsWithExactGap(OverlayPosition preference, LayoutSide side, int y)

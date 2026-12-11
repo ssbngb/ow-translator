@@ -33,6 +33,10 @@ public static class OwChatParser
         if (!keep) return null;
         var status = prefix.Kind != ChatLinePrefixKind.Ambiguous && language.HasSubstantiveForeignText
             ? MessageStatus.Pending : MessageStatus.SkippedLocal;
-        return new(prefix.SenderName, prefix.Body, row.Channel, language.Language, status);
+        return new(prefix.SenderName, prefix.Body, row.Channel, language.Language, status)
+        {
+            IsAiContextEligible = !line.HasUncertainContinuation && prefix.Kind == ChatLinePrefixKind.Player && playerChannel &&
+                ChatLinePrefixRecognizer.Recognize(prefix.Body).Kind == ChatLinePrefixKind.None
+        };
     }
 }

@@ -7,7 +7,7 @@ namespace OwTranslator.Core.Parsing;
 public sealed partial class SelfEchoFilter
 {
     private const int MaxEntries = 5;
-    private const int MinimumLength = 4;
+    private const int CandidateMinimumLength = 4;
     private const long WindowMs = 10_000;
     private readonly object sync = new();
     private readonly List<CopiedReply> recent = new(MaxEntries);
@@ -21,7 +21,10 @@ public sealed partial class SelfEchoFilter
     public void RecordCopiedReply(string text, long copiedAtMs)
     {
         string normalized = NormalizeBody(text);
-        if (normalized.EnumerateRunes().Count() < MinimumLength)
+        if (normalized.EnumerateRunes().Count(rune => !Rune.IsWhiteSpace(rune)) < 2 ||
+            !normalized.EnumerateRunes().Any(Rune.IsLetter) ||
+            normalized.Equals("gg", StringComparison.OrdinalIgnoreCase) ||
+            normalized.Equals("c9", StringComparison.OrdinalIgnoreCase))
             return;
 
         lock (sync)
@@ -45,11 +48,12 @@ public sealed partial class SelfEchoFilter
             configured = TrimName(configured[..tag]);
 
         bool suggestBinding = configured.Length == 0;
-        if (!suggestBinding && (!settings.EnableSelfEchoFilter ||
-            !string.Equals(configured, sender, StringComparison.OrdinalIgnoreCase)))
+        if (!suggestBinding && !string.Equals(configured, sender, StringComparison.OrdinalIgnoreCase))
             return new(message);
 
         string normalized = NormalizeBody(message.Body);
+        if (suggestBinding && normalized.EnumerateRunes().Count(rune => !Rune.IsWhiteSpace(rune)) < CandidateMinimumLength)
+            return new(message);
         lock (sync)
         {
             int index = recent.FindIndex(entry =>
@@ -59,10 +63,12 @@ public sealed partial class SelfEchoFilter
             if (index < 0)
                 return new(message);
             if (suggestBinding)
-                return new(message, true, sender);
+                return new(message with { IsAiContextEligible = false }, true, sender);
+
+            if (!settings.EnableSelfEchoFilter) return new(message with { IsAiContextEligible = false });
 
             recent.RemoveAt(index);
-            return new(message with { Status = MessageStatus.SuppressedSelfEcho });
+            return new(message with { Status = MessageStatus.SuppressedSelfEcho, IsAiContextEligible = false });
         }
     }
 

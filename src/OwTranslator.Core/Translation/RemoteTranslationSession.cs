@@ -29,6 +29,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         GlossaryEngine glossary, TranslationBudget budget, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (service.Id == ProviderId.OpenAiCompatible && !request.AiContext.IsDefaultOrEmpty) return null;
         var key = Key(service, request, config, glossary);
         TranslationResult? result = null;
         if (!gate.TryAccept(request.PolicyGeneration, request.TimelineEpoch, () =>
@@ -61,7 +62,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         if (!gate.IsCurrent(original.PolicyGeneration, original.TimelineEpoch))
             throw new OperationCanceledException("Translation policy or timeline changed.");
         if (!budget.IsOpen) return null;
-        using var lane = budget.ForProvider(service.Timeout);
+        using var lane = budget.ForProvider(service.TimeoutFor(config));
         var request = protectedPhrase is null ? original : original with { Text = protectedPhrase.Text };
         if (service.Id == ProviderId.MyMemory)
         {
@@ -113,7 +114,8 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                         {
                             timely = lane.IsOpen;
                             if (!timely || probe) return;
-                            cache.Set(key, translated);
+                            if (service.Id != ProviderId.OpenAiCompatible || original.AiContext.IsDefaultOrEmpty)
+                                cache.Set(key, translated);
                             breaker.Record(ticket, true);
                         }))
                         throw new OperationCanceledException("Translation policy or timeline changed.");

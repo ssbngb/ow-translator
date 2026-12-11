@@ -10,6 +10,9 @@ namespace OwTranslator.Core.Storage;
 
 public sealed class ConfigStore(string? path = null)
 {
+    public const int MaxConfigBytes = 1024 * 1024;
+    internal string FilePath => filePath;
+
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private static ReadOnlySpan<byte> DpapiHeader =>
         [1, 0, 0, 0, 0xd0, 0x8c, 0x9d, 0xdf, 0x01, 0x15, 0xd1, 0x11, 0x8c, 0x7a, 0, 0xc0, 0x4f, 0xc2, 0x97, 0xeb];
@@ -29,19 +32,59 @@ public sealed class ConfigStore(string? path = null)
         ProtectLegacyBackups();
         RecoverMigration();
         byte[] original;
-        try { original = File.ReadAllBytes(filePath); }
+        try { original = ReadBounded(filePath); }
         catch (FileNotFoundException) { return new(); }
         catch (DirectoryNotFoundException) { return new(); }
+        catch (InvalidDataException)
+        {
+            AddFileRecoveryNotice("配置文件超过 1 MiB，未读取原文件。当前使用默认设置。");
+            return new();
+        }
 
         try
         {
             JsonObject root = ReadObject(original);
-            bool migrated = SanitizeProxy(root);
-            var config = ReadConfig(root);
+            bool sanitize = SanitizeProxy(root);
+            bool migrated = false;
+            var config = ReadConfig(root, validate: false);
+            if (config.HasAcceptedPrivacyNotice && !root.ContainsKey(nameof(AppConfig.EnableAiContext)))
+            {
+                config = config with { EnableAiContext = false };
+                AddFileRecoveryNotice("旧版配置继续使用单句翻译。可在「翻译与网络」中手动开启短上下文。");
+                migrated = true;
+            }
+            if (config.CaptureAnchor is { } anchor && !ValidAnchor(anchor))
+            {
+                config = config with { CaptureAnchor = null };
+                AddFileRecoveryNotice("旧选区已失效，请重新框选。");
+                migrated = true;
+            }
+            var checkedAnchors = NormalizeAnchors(config);
+            if (checkedAnchors.CaptureAnchors != config.CaptureAnchors)
+            {
+                config = checkedAnchors;
+                migrated = true;
+            }
+            if (config.CaptureAnchor is { } legacy && !config.CaptureAnchors.ContainsKey(legacy.Key))
+            {
+                config = config.WithCaptureAnchor(legacy);
+                migrated = true;
+            }
+            Validate(config);
             var knownFields = JsonSerializer.SerializeToNode(config)!.AsObject();
-            if ((migrated || HasUnknownFields(root, knownFields, allowProtected: true)) &&
-                !AtomicJsonFile.Migrate(filePath, original, SerializeProtected(config, knownFields)))
-                return LoadLocked();
+            // Compare the dictionary as a field. Pruning resolution keys is an ordinary preference migration.
+            bool needsProtectedBackup = sanitize || HasUnknownFields(root, knownFields, allowProtected: true);
+            if (migrated || needsProtectedBackup)
+            {
+                var updated = SerializeProtected(config, knownFields);
+                foreach (string field in new[] { "ProtectedApiKey", "ProtectedApiBaseUrl" })
+                    if (root[field] is { } existing) updated[field] = existing.DeepClone();
+                if (needsProtectedBackup)
+                {
+                    if (!AtomicJsonFile.Migrate(filePath, original, updated, MaxConfigBytes)) return LoadLocked();
+                }
+                else AtomicJsonFile.Write(filePath, updated, MaxConfigBytes);
+            }
             UpdateCredentialRecoveryNotice(config);
             return config;
         }
@@ -68,7 +111,13 @@ public sealed class ConfigStore(string? path = null)
             return;
         }
 
-        byte[] staged = File.ReadAllBytes(path);
+        byte[] staged;
+        try { staged = ReadBounded(path); }
+        catch (InvalidDataException)
+        {
+            AddFileRecoveryNotice("未完成的配置迁移文件超过 1 MiB，未发布。");
+            return;
+        }
         try
         {
             var root = ReadObject(staged);
@@ -87,10 +136,19 @@ public sealed class ConfigStore(string? path = null)
         if (AtomicJsonFile.PublishMigration(filePath)) AddFileRecoveryNotice("已恢复上次中断的配置迁移。");
     }
 
+    private static byte[] ReadBounded(string path)
+    {
+        using var input = File.OpenRead(path);
+        if (input.Length > MaxConfigBytes) throw new InvalidDataException("Configuration exceeds the size limit.");
+        byte[] bytes = new byte[(int)input.Length];
+        input.ReadExactly(bytes);
+        return bytes;
+    }
+
     private static JsonObject ReadObject(byte[] data) => JsonNode.Parse(data) as JsonObject ??
         throw new JsonException("Expected a configuration object.");
 
-    private static AppConfig ReadConfig(JsonObject root)
+    private static AppConfig ReadConfig(JsonObject root, bool validate = true)
     {
         var config = root.Deserialize<AppConfig>() ?? throw new JsonException("Invalid configuration.");
         var encryptedKey = ReadProtected(root, "ProtectedApiKey");
@@ -104,7 +162,7 @@ public sealed class ConfigStore(string? path = null)
                 : AppConfig.DefaultApiBaseUrl),
             UnreadableApiBaseUrl = encryptedBase.Unreadable
         };
-        Validate(config);
+        if (validate) Validate(config);
         return config;
     }
 
@@ -120,12 +178,12 @@ public sealed class ConfigStore(string? path = null)
             {
                 try
                 {
-                    byte[] original = File.ReadAllBytes(path);
+                    byte[] original = ReadBounded(path);
                     try { AtomicJsonFile.Quarantine(path, original, filePath); }
                     finally { CryptographicOperations.ZeroMemory(original); }
                     protectedCount++;
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or InvalidDataException)
                 {
                     pendingCount++;
                 }
@@ -155,6 +213,12 @@ public sealed class ConfigStore(string? path = null)
         foreach (var (name, value) in actual)
         {
             if (allowProtected && name is "ProtectedApiKey" or "ProtectedApiBaseUrl") continue;
+            if (allowProtected && name == nameof(AppConfig.CaptureAnchors) && value is JsonObject anchors)
+            {
+                var shape = JsonSerializer.SerializeToNode(new CaptureAnchor(0, 0, 1, 1, 1, 1))!.AsObject();
+                if (anchors.Any(entry => entry.Value is JsonObject anchor && HasUnknownFields(anchor, shape))) return true;
+                continue;
+            }
             if (!known.TryGetPropertyValue(name, out var model)) return true;
             if (value is JsonObject child && model is JsonObject modelChild && HasUnknownFields(child, modelChild))
                 return true;
@@ -242,6 +306,14 @@ public sealed class ConfigStore(string? path = null)
             config.Filters is null || config.Hotkeys is null || string.IsNullOrWhiteSpace(config.Model) ||
             config.Hotkeys.Reply is null || config.Hotkeys.Calibrate is null ||
             config.Hotkeys.Pause is null || config.Hotkeys.ToggleOverlay is null ||
+            (config.CaptureAnchor is { } anchor && !ValidAnchor(anchor)) ||
+            config.CaptureAnchors is null || config.CaptureAnchors.Count > AppConfig.MaxCaptureAnchors ||
+            config.CaptureAnchors.Any(entry => entry.Value == null ||
+                entry.Key != entry.Value.Key || !ValidAnchor(entry.Value)) ||
+            config.QuickCallouts.IsDefault || config.QuickCallouts.Length > AppConfig.MaxQuickCallouts ||
+            config.QuickCallouts.Any(text => string.IsNullOrWhiteSpace(text) ||
+                text.Length > AppConfig.MaxCalloutLength || text.Any(char.IsControl)) ||
+            config.QuickCallouts.Distinct(StringComparer.Ordinal).Count() != config.QuickCallouts.Length ||
             config.OcrLanguagePriority.IsDefault || config.OcrLanguagePriority.Any(string.IsNullOrWhiteSpace) ||
             config.MaxVisibleLines < 1 || !double.IsFinite(config.OverlayGapDip) ||
             !double.IsFinite(config.FontSizeDip) || !double.IsFinite(config.OverlayOpacity) ||
@@ -249,12 +321,26 @@ public sealed class ConfigStore(string? path = null)
             throw new ArgumentException("Invalid configuration values.");
     }
 
+    private static bool ValidAnchor(CaptureAnchor anchor) =>
+        anchor.X >= 0 && anchor.Y >= 0 && anchor.Width > 0 && anchor.Height > 0 &&
+        (long)anchor.X + anchor.Width <= anchor.ClientWidth &&
+        (long)anchor.Y + anchor.Height <= anchor.ClientHeight;
+
+    internal static AppConfig NormalizeAnchors(AppConfig config)
+    {
+        if (config.CaptureAnchors is not { Count: > AppConfig.MaxCaptureAnchors } anchors) return config;
+        if (anchors.Any(entry => entry.Value == null || entry.Key != entry.Value.Key || !ValidAnchor(entry.Value)))
+            throw new ArgumentException("Invalid capture anchors.");
+        return config with { CaptureAnchors = AppConfig.LimitCaptureAnchors(anchors, config.CaptureAnchor?.Key) };
+    }
+
     public void Save(AppConfig config) => WithPathLock(() => { SaveLocked(config); return true; });
 
     private void SaveLocked(AppConfig config)
     {
+        config = NormalizeAnchors(config);
         Validate(config);
-        AtomicJsonFile.Write(filePath, SerializeProtected(config, JsonSerializer.SerializeToNode(config)!.AsObject()));
+        AtomicJsonFile.Write(filePath, SerializeProtected(config, JsonSerializer.SerializeToNode(config)!.AsObject()), MaxConfigBytes);
         UpdateCredentialRecoveryNotice(config);
     }
 
