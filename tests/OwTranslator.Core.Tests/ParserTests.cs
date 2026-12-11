@@ -70,6 +70,12 @@ public sealed class ParserTests
     }
 
     [Theory]
+    [InlineData("[Kim] （安娜）：需要治疗")]
+    [InlineData("［Kim］（安娜）：需要治疗")]
+    public void FullwidthVoiceWheelRequiresKnownHero(string text) =>
+        Assert.Equal(ChatLinePrefixKind.VoiceWheel, ChatLinePrefixRecognizer.Recognize(text).Kind);
+
+    [Theory]
     [InlineData("[System]:")]
     [InlineData("[系统]:")]
     [InlineData("[系統]：")]
@@ -96,14 +102,18 @@ public sealed class ParserTests
     [InlineData("Kim joined team voice chat channel.")]
     [InlineData("Kim切换为了安娜")]
     [InlineData("Kim更換了英雄為安娜")]
+    [InlineData("Kim切换为了安娜（原为 天使）")]
+    [InlineData("Kim更換了英雄為安娜 (原為：天使)。")]
     [InlineData("Kim加入了遊戲。")]
     [InlineData("Kim离开了队伍语音频道")]
     [InlineData("Kim加入了小隊語音聊天頻道。")]
     [InlineData("Kim님이 아나로 영웅을 변경했습니다.")]
+    [InlineData("Kim님이 아나로 영웅을 변경했습니다 (이전: 메르시).")]
     [InlineData("Kim님이 게임에 참가했습니다.")]
     [InlineData("Kim님이 음성 채널에서 나갔습니다.")]
     [InlineData("Kim님이 팀 음성 대화 채널에 참가했습니다.")]
     [InlineData("Kimがアナに変更しました。")]
+    [InlineData("Kimがアナに変更しました（変更前：マーシー）。")]
     [InlineData("Kimがゲームに参加しました。")]
     [InlineData("Kimがボイスチャットから退出しました。")]
     [InlineData("Kimがチーム・ボイスチャットに参加しました。")]

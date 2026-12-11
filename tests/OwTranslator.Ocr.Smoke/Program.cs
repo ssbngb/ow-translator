@@ -21,6 +21,57 @@ internal static class Program
     private static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (args is ["--labeled-replay", var published] && File.Exists(published))
+        {
+            try { return RunPublishedReplay(Path.GetFullPath(published)); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args is ["--labeled-replay-peer", var exe])
+        {
+            try { return LabeledReplay.Run(exe); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        return RunSmoke(args);
+    }
+
+    // A regular project build and a RID-specific publish can contain different assemblies.
+    // Stage only the independent smoke entrypoint and its dependencies, preferring the release under test.
+    private static int RunPublishedReplay(string exe)
+    {
+        string stage = Directory.CreateTempSubdirectory("ow-labeled-harness-").FullName;
+        try
+        {
+            string harness = typeof(Program).Assembly.Location;
+            string name = Path.GetFileNameWithoutExtension(harness);
+            string published = Path.GetDirectoryName(exe)!;
+            foreach (string source in Directory.GetFiles(Path.GetDirectoryName(harness)!, "*.dll"))
+            {
+                string file = Path.GetFileName(source);
+                string release = Path.Combine(published, file);
+                File.Copy(File.Exists(release) ? release : source, Path.Combine(stage, file));
+            }
+            foreach (string suffix in new[] { ".deps.json", ".runtimeconfig.json" })
+                File.Copy(Path.Combine(Path.GetDirectoryName(harness)!, name + suffix), Path.Combine(stage, name + suffix));
+            var start = new ProcessStartInfo("dotnet")
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            start.ArgumentList.Add(Path.Combine(stage, Path.GetFileName(harness)));
+            start.ArgumentList.Add("--labeled-replay-peer");
+            start.ArgumentList.Add(exe);
+            using var child = Process.Start(start)!;
+            Task stdout = child.StandardOutput.BaseStream.CopyToAsync(Console.OpenStandardOutput());
+            Task stderr = child.StandardError.BaseStream.CopyToAsync(Console.OpenStandardError());
+            child.WaitForExit();
+            Task.WaitAll(stdout, stderr);
+            return child.ExitCode;
+        }
+        finally { Directory.Delete(stage, recursive: true); }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int RunSmoke(string[] args)
+    {
         if (args is ["--free-chain"]) return FreeChainSmoke.RunAsync().GetAwaiter().GetResult();
         if (args is ["--pipe-peer", var name]) return PipeBenchmark.RunPeer(name).GetAwaiter().GetResult();
         if (args is ["--job-owner", var exe, var cache])
@@ -126,7 +177,7 @@ internal static class Program
     [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
     private static extern OneOcrRuntimeLocator NewLocator(string manualDirectory, string cache);
 
-    private static OneOcrRuntimeLocator CreateLocator(string exe, string cache) =>
+    internal static OneOcrRuntimeLocator CreateLocator(string exe, string cache) =>
         NewLocator(Path.Combine(Path.GetDirectoryName(exe)!, "runtimes", "oneocr"), cache);
 
     private static async Task MeasureRecognition(OneOcrWorkerClient client, CaptureFrame[] frames)

@@ -21,6 +21,9 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
     [GeneratedRegex(@"\s+")]
     private static partial Regex Spaces();
 
+    [GeneratedRegex(@"⟪\s*OW(?:\s*\d+)?\s*⟫?|(?<![A-Za-z0-9])OW\s*\d+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex MarkerArtifact();
+
     private static CacheKey Key(RemoteTranslator service, TranslationRequest original, AppConfig config, GlossaryEngine glossary)
         => new(original.Direction, original.SourceLang, original.TargetLang, service.Id, service.CacheIdentity(config),
             glossary.GlossaryVersionHash, Spaces().Replace(original.Text.Normalize(NormalizationForm.FormKC).Trim(), " "));
@@ -80,8 +83,19 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
             string? text = await service.TranslateAsync(request, config, lane)
                 .WaitAsync(lane.Token).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            if (!string.IsNullOrWhiteSpace(text) &&
-                (protectedPhrase is null || protectedPhrase.TryRestore(text, out text)))
+            if (!string.IsNullOrWhiteSpace(text) && protectedPhrase != null && !protectedPhrase.TryRestore(text, out text))
+            {
+                // One original-text retry shares the current provider lane as well as the outer deadline.
+                // Never publish artifacts from the failed substitution as translated chat.
+                text = null;
+                if (request.Text != original.Text && lane.IsOpen)
+                {
+                    text = await service.TranslateAsync(original, config, lane).WaitAsync(lane.Token).ConfigureAwait(false);
+                    if (text != null && MarkerArtifact().Matches(text).Any(m =>
+                        !original.Text.Contains(m.Value, StringComparison.OrdinalIgnoreCase))) text = null;
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(text))
             {
                 var key = Key(service, original, config, glossary);
                 string translated = text!.Trim();

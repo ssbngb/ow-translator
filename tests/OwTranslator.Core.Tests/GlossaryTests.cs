@@ -99,6 +99,25 @@ public sealed class GlossaryTests
             Assert.True(terms.TryTranslate(shared, Mixed, Chinese, out _), $"Mixed lookup conflict: {shared}");
     }
 
+    [Theory]
+    [InlineData("캐릭터 하이라이트 스트레스 온라인 살아나 게이지", Korean, Chinese)]
+    [InlineData("ヒーロー フォロー スロー メイン ハイブリッド", Japanese, Chinese)]
+    [InlineData("我不明白 我没有大 更好的 闪光弹 漂亮", Chinese, English)]
+    [InlineData("I need to sleep and focus. Please show mercy, don't touch.", English, Chinese)]
+    public void AmbiguousAliasesAndWordFragmentsStayInTheirSentence(string text, DetectedLanguage source, DetectedLanguage target)
+    {
+        Assert.Equal(text, new GlossaryStore().Snapshot.Protect(text, source, target).Text);
+    }
+
+    [Theory]
+    [InlineData("enemy 1hp, nanoblade now", English, "enemy ⟪OW0⟫, ⟪OW1⟫ now")]
+    [InlineData("탱차이 심해", Korean, "⟪OW0⟫ 심해")]
+    [InlineData("タンク差だ", Japanese, "⟪OW0⟫だ")]
+    public void DistinctiveInlineTermsRemainProtected(string text, DetectedLanguage source, string expected)
+    {
+        Assert.Equal(expected, new GlossaryStore().Snapshot.Protect(text, source, Chinese).Text);
+    }
+
     [Fact]
     public void ProtectionUsesWholeLatinTokensLongestPhraseAndOneToOneValidation()
     {
@@ -150,6 +169,25 @@ public sealed class GlossaryTests
             Assert.True(reloaded.TryTranslate("team code", English, Chinese, out var translation));
             Assert.Equal("集合暗号", translation);
             Assert.False(reloaded.TryTranslate("shatter", English, Japanese, out _));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("[")]
+    [InlineData("[null]")]
+    [InlineData("""[{"Source":"s","Translation":"t","SourceLang":99,"TargetLang":42}]""")]
+    public void DamagedGlossaryPreservesOriginalAndReturnsBuiltInSnapshot(string bad)
+    {
+        string folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string path = Path.Combine(folder, "glossary.json");
+            File.WriteAllText(path, bad);
+            var store = new GlossaryStore(path);
+            Assert.True(store.Snapshot.TryTranslate("C9", English, Chinese, out _));
+            Assert.NotNull(store.RecoveryNotice);
+            Assert.Equal(bad, File.ReadAllText(Assert.Single(Directory.GetFiles(folder, "glossary.json.corrupt-*"))));
         }
         finally { Directory.Delete(folder, recursive: true); }
     }

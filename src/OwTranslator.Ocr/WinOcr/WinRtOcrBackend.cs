@@ -11,10 +11,10 @@ namespace OwTranslator.Ocr.WinOcr;
 internal sealed class WinRtOcrBackend : IWinRtOcrBackend
 {
     private readonly Dictionary<string, OcrEngine> engines = new(StringComparer.OrdinalIgnoreCase);
-    public int MaxImageDimension { get; }
-    public IReadOnlyList<string> AvailableLanguages { get; } = [];
+    public int MaxImageDimension { get; private set; }
+    public IReadOnlyList<string> AvailableLanguages { get; private set; } = [];
 
-    public WinRtOcrBackend()
+    public void RefreshAvailableLanguages()
     {
         try
         {
@@ -24,7 +24,8 @@ internal sealed class WinRtOcrBackend : IWinRtOcrBackend
         catch (Exception ex) when (ex is COMException or UnauthorizedAccessException or TypeLoadException
             or PlatformNotSupportedException or FileNotFoundException)
         {
-            // Availability is exposed through Languages/State in unpackaged or unsupported environments.
+            MaxImageDimension = 0;
+            AvailableLanguages = [];
         }
     }
 
@@ -36,7 +37,7 @@ internal sealed class WinRtOcrBackend : IWinRtOcrBackend
             var engine = OcrEngine.TryCreateFromLanguage(new Language(configuredTag));
             if (engine is null) return null;
             var tag = engine.RecognizerLanguage.LanguageTag;
-            engines.TryAdd(tag, engine);
+            engines[tag] = engine;
             return tag;
         }
         catch (Exception ex) when (ex is ArgumentException or COMException or UnauthorizedAccessException)

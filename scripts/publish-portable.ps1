@@ -29,11 +29,13 @@ $keepStage = $false
 try {
     [void][System.IO.Directory]::CreateDirectory($stagedRelease)
     $deployment = $SelfContained.IsPresent.ToString().ToLowerInvariant()
-    & dotnet publish $project -c $Configuration -r $Runtime --self-contained $deployment -o $stagedRelease
+    # An ordinary Release build may have left an up-to-date DLL with a local PDB path in its PE header.
+    # Compile every referenced project in the fresh staging directory.
+    & dotnet publish $project -c $Configuration -r $Runtime --self-contained $deployment -o $stagedRelease `
+        --artifacts-path (Join-Path $stage 'build') -p:DebugType=none -p:DebugSymbols=false -p:CopyOutputSymbolsToPublishDirectory=false
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish exited $LASTEXITCODE." }
-    foreach ($file in 'LICENSE', 'README.md') {
-        Copy-Item -LiteralPath (Join-Path $repo $file) -Destination $stagedRelease
-    }
+    Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $stagedRelease
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'portable-readme.md') -Destination (Join-Path $stagedRelease 'README.md')
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::CreateFromDirectory($stagedRelease, $stagedZip)
     & (Join-Path $PSScriptRoot 'audit-release.ps1') -SourceRoot $repo -ReleaseDir $stagedRelease -ZipPath $stagedZip

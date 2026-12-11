@@ -12,7 +12,9 @@ public sealed class WindowOcclusionChecker(IWindowMonitor monitor) : IWindowOccl
 {
     public WindowCaptureInspection Inspect(CaptureSelection selection)
     {
-        var state = monitor.ReadState(selection);
+        DesktopCaptureState state;
+        try { state = monitor.ReadState(selection); }
+        catch (WindowStackChangedException) { return new(CaptureStatus.ChangedDuringCapture, default, default, 0); }
         var status = Check(selection, state, out var rect);
         return new(status, rect, state.Desktop, state.ForegroundWindow);
     }

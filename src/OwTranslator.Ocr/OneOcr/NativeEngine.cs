@@ -4,6 +4,9 @@ using OwTranslator.Ocr.Imaging;
 
 namespace OwTranslator.Ocr.OneOcr;
 
+internal sealed class OneOcrNativeStatusException(long status)
+    : Exception($"ScreenSketch OCR returned native status {status}.");
+
 /// <summary>The native runtime is owned by the single-threaded worker request loop.</summary>
 public sealed class OneOcrNativeEngine : IDisposable
 {
@@ -84,7 +87,7 @@ public sealed class OneOcrNativeEngine : IDisposable
 
     private static void Check(long status)
     {
-        if (status != 0) throw new InvalidOperationException($"ScreenSketch OCR returned native status {status}.");
+        if (status != 0) throw new OneOcrNativeStatusException(status);
     }
 
     public IReadOnlyList<OcrLine> Recognize(CaptureFrame frame, double scaleOverride)

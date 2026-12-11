@@ -56,6 +56,21 @@ public sealed class GlobalHotkeyParserTests
     }
 
     [Fact]
+    public void AnInitialConflictCanBeRetriedWithTheSameSavedSettings()
+    {
+        var api = new Registrar { BlockedKey = 0x76 }; // F7
+        using var manager = new GlobalHotkeyManager((nint)5, api);
+        var settings = new HotkeySettings();
+        Assert.False(manager.TryRebind(settings, out _));
+        Assert.False(manager.IsFullyBound(settings));
+        Assert.Empty(api.Keys);
+        api.BlockedKey = 0;
+        Assert.True(manager.TryRebind(settings, out _));
+        Assert.True(manager.IsFullyBound(settings));
+        Assert.Equal(4, api.Keys.Count);
+    }
+
+    [Fact]
     public void ConflictOrDuplicateRetainsLastUsableBindings()
     {
         var api = new Registrar();

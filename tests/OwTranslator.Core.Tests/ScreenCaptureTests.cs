@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using OwTranslator.Ocr.Capture;
 using Xunit;
 
@@ -9,6 +10,37 @@ public class ScreenCaptureTests
         ReplyBarWindow: 11, TranslationOverlayWindow: 12);
     private static readonly DesktopCaptureState Clear = new(10, 25, true, false,
         new(-250, 40, 100, 90), new(-800,0,1600,600), []);
+
+    [Fact]
+    public void RealSiblingWalkDistinguishesEndOfListFromAWindowDestroyedDuringCopy()
+    {
+        nint parent = CreateWindowExW(0, "STATIC", null, 0x80000000 /* WS_POPUP */, 0, 0, 1, 1, 0, 0, 0, 0);
+        Assert.NotEqual(0, parent);
+        try
+        {
+            nint child = CreateWindowExW(0, "STATIC", null, 0x40000000 /* WS_CHILD */, 0, 0, 1, 1, parent, 0, 0, 0);
+            Assert.NotEqual(0, child);
+            var desktop = new Desktop(Clear, Clear);
+            desktop.BeforeInspect = () =>
+            {
+                SetLastError(5);
+                Assert.Equal(0, Win32WindowMonitor.GetPreviousWindow(child));
+            };
+            desktop.DuringCopy = () => Assert.True(DestroyWindow(child));
+            var result = desktop.CreateCapturer().Capture(Game, 0, 0);
+            Assert.Equal(CaptureStatus.ChangedDuringCapture, result.Status);
+            Assert.Null(result.Frame);
+        }
+        finally { DestroyWindow(parent); }
+    }
+
+    [DllImport("kernel32", ExactSpelling = true)]
+    private static extern void SetLastError(uint code);
+    [DllImport("user32", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern nint CreateWindowExW(uint extendedStyle, string className, string? title, uint style,
+        int x, int y, int width, int height, nint parent, nint menu, nint instance, nint parameter);
+    [DllImport("user32")]
+    private static extern bool DestroyWindow(nint hwnd);
 
     [Fact]
     public void ClientRelativeAnchorFollowsGameToANegativeScreenCoordinate()
@@ -153,7 +185,12 @@ public class ScreenCaptureTests
         private int next;
         public PhysicalRect? Copied { get; private set; }
         public Action? DuringCopy { get; set; }
-        public DesktopCaptureState ReadState(CaptureSelection selection) => states[next++];
+        public Action? BeforeInspect { get; set; }
+        public DesktopCaptureState ReadState(CaptureSelection selection)
+        {
+            BeforeInspect?.Invoke();
+            return states[next++];
+        }
         public byte[] CopyPixels(PhysicalRect rect)
         {
             Copied = rect;

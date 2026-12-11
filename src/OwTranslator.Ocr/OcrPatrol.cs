@@ -16,13 +16,19 @@ public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capt
         var engine = engines.ActiveEngine;
         var permit = pipeline.CheckCapture(conditions with { DemoMode = selection.DemoMode },
             (object?)engine ?? engines, engine?.State ?? OcrEngineState.OcrUnavailable);
+        return await TickAsync(selection, engine, permit, scaleOverride, target).ConfigureAwait(false);
+    }
+
+    public async Task<OcrPatrolResult> TickAsync(CaptureSelection selection, IOcrEngine? engine, CapturePermit? permit,
+        double scaleOverride = 0, DetectedLanguage target = DetectedLanguage.Chinese)
+    {
         if (permit == null || engine == null) return new(null, pipeline.CheckConsensusDeadline(target));
+        if (permit.CancellationToken.IsCancellationRequested) return new(null, []);
 
         var capture = capturer.Capture(selection, permit.CaptureGeneration, permit.TimelineEpoch);
         if (capture.Status != CaptureStatus.Captured || capture.Frame == null)
         {
-            pipeline.InvalidateCaptureGeneration(permit);
-            return new(capture.Status, []);
+            return new(pipeline.TryInvalidateCaptureGeneration(permit) ? capture.Status : null, []);
         }
         var frame = capture.Frame;
         if (!pipeline.TryBeginOcr(permit, frame, TextPresenceHeuristic.HasBrightTextBand, engine.State))

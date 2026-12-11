@@ -12,11 +12,14 @@ namespace OwTranslator.App.UI;
 
 public partial class ReplyBarWindow : Window
 {
+    public const double PreferredWidthDip = 504;
+    public const double PreferredHeightDip = 104;
     private readonly AppRuntimeHost host;
     private readonly Func<ReplyBarLayoutResult?> layoutProvider;
     private nint hwnd;
     private bool suppressingTextEvent;
     private bool isShowingIntersects;
+    private volatile bool closed;
 
     public ReplyBarWindow(AppRuntimeHost host, Func<ReplyBarLayoutResult?> layoutProvider)
     {
@@ -28,44 +31,64 @@ public partial class ReplyBarWindow : Window
         {
             hwnd = new WindowInteropHelper(this).Handle;
             Win32WindowStyles.ApplyTopmostToolWindowStyles(hwnd);
-            host.SetReplyBarState(hwnd, IsVisible, isShowingIntersects);
         };
 
         Deactivated += (_, _) =>
         {
-            if (IsVisible && host.ReplyBar.Snapshot.IsVisible)
+            if (!closed && IsVisible && host.ReplyBar.Snapshot.IsVisible)
                 host.ReplyBar.OnExternalDeactivate();
         };
 
-        host.ReplyBar.StateChanged += snapshot => Dispatcher.BeginInvoke(() => ApplySnapshot(snapshot));
+        host.ReplyBar.StateChanged += OnStateChanged;
+        Closing += (_, _) =>
+        {
+            closed = true;
+            host.ReplyBar.StateChanged -= OnStateChanged;
+        };
+        Closed += (_, _) => host.SetReplyBarState(0, false, false);
+    }
+
+    private void OnStateChanged(ReplyBarSnapshot snapshot)
+    {
+        if (closed || Dispatcher.HasShutdownStarted) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!closed && snapshot == host.ReplyBar.Snapshot) ApplySnapshot(snapshot);
+        });
     }
 
     public void OpenBar()
     {
         nint previousHwnd = Win32WindowStyles.GetCurrentForegroundWindow();
-        if (previousHwnd == hwnd) previousHwnd = 0;
-
         var layout = layoutProvider();
-        isShowingIntersects = layout?.IntersectsCaptureRect ?? false;
-
-        if (!IsVisible) Show();
-        if (hwnd == 0) hwnd = new WindowInteropHelper(this).Handle;
+        bool previousOverlap = IsVisible && isShowingIntersects;
+        isShowingIntersects = layout?.IntersectsCaptureRect ?? host.CurrentCaptureRect.HasValue;
+        hwnd = new WindowInteropHelper(this).EnsureHandle();
+        host.SetReplyBarState(hwnd, true, previousOverlap || isShowingIntersects);
+        host.ReplyBar.Open(previousHwnd);
 
         if (layout != null)
         {
-            Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: false, show: true);
+            Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
+            Width = layout.WorkAreaBoundsDip.Width;
+            Height = layout.WorkAreaBoundsDip.Height;
         }
         else
         {
             var work = SystemParameters.WorkArea;
+            Width = PreferredWidthDip;
+            Height = PreferredHeightDip;
             Left = work.Left + (work.Width - Width) / 2;
             Top = work.Bottom - Height - 84;
         }
 
-        host.SetReplyBarState(hwnd, true, isShowingIntersects);
+        if (!IsVisible) Show();
+        if (layout != null) Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
+        if (previousOverlap && !isShowingIntersects) host.SetReplyBarState(hwnd, true, false);
         Activate();
         Win32WindowStyles.TryActivateWindow(hwnd);
-        host.ReplyBar.Open(previousHwnd);
+        if (Win32WindowStyles.GetCurrentForegroundWindow() == hwnd)
+            host.ReplyBar.SetForegroundState(ForegroundState.ReplyBarForeground);
         PlayOpenAnimation();
 
         InputBox.Focus();
@@ -87,8 +110,8 @@ public partial class ReplyBarWindow : Window
         if (!snapshot.IsVisible)
         {
             isShowingIntersects = false;
-            host.SetReplyBarState(hwnd, false, false);
             if (IsVisible) Hide();
+            host.SetReplyBarState(hwnd, false, false);
             return;
         }
 

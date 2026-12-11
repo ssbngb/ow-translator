@@ -7,12 +7,31 @@ internal static class Program
     {
         if (args.Contains("--oneocr-worker", StringComparer.Ordinal))
         {
-            if (args.Length == 1) return 0;
+            if (args is ["--oneocr-worker"] or ["--oneocr-worker", "--self-test"])
+                return CheckWorkerDependencies().GetAwaiter().GetResult();
             return OwTranslator.Ocr.OneOcr.OneOcrWorkerHost.RunAsync(args).GetAwaiter().GetResult();
         }
 
-        using var instance = new Runtime.SingleInstanceGuard();
-        if (!instance.IsFirstInstance) return 0;
-        return App.RunMainWindow();
+        try
+        {
+            using var instance = new Runtime.SingleInstanceGuard();
+            if (!instance.IsFirstInstance) return 0;
+            return App.RunMainWindow();
+        }
+        catch (Exception error)
+        {
+            App.ReportFailure(error);
+            return 1;
+        }
+    }
+
+    private static async Task<int> CheckWorkerDependencies()
+    {
+        using var buffer = new System.IO.MemoryStream();
+        OwTranslator.Core.Models.CaptureFrame frame = new(1, 1, 4, [0, 0, 0, 255], 0, 0, 0);
+        await OwTranslator.Ocr.OneOcr.OneOcrPipeProtocol.WriteRequestAsync(buffer, 1, frame, 1, default);
+        buffer.Position = 0;
+        var decoded = await OwTranslator.Ocr.OneOcr.OneOcrPipeProtocol.ReadRequestAsync(buffer, default);
+        return decoded.Id == 1 && decoded.Frame.Width == 1 ? 0 : 1;
     }
 }

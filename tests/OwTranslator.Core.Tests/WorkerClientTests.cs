@@ -57,6 +57,52 @@ public sealed class WorkerClientTests
     }
 
     [Fact]
+    public async Task AsyncShutdownWaitsForAnInProgressLaunchWithoutBlockingCaller()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var worker = new TestWorker(Behavior.Success);
+        await using var client = new OneOcrWorkerClient(() =>
+        {
+            entered.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+            return worker;
+        }, () => { }, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1));
+        var start = client.StartAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var stop = client.DisposeAsync();
+        try { Assert.False(stop.IsCompleted); }
+        finally { release.Set(); }
+        await stop;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start);
+        Assert.True(worker.Disposed);
+        Assert.Equal(OcrEngineState.OcrUnavailable, client.State);
+    }
+
+    [Fact]
+    public async Task ActualChildExitingBeforeHandshakeSettlesAndAutoSelectsFallback()
+    {
+        // whoami rejects the worker command line and exits without creating a pipe.
+        string exe = Path.Combine(Environment.SystemDirectory, "whoami.exe");
+        var runtime = new OneOcrRuntime(Path.GetTempPath(), "test", "test");
+        bool marked = false;
+        await using var client = new OneOcrWorkerClient(() => new WorkerProcess(exe, runtime), () => marked = true,
+            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1));
+        using var fallback = new Rig(Behavior.Success);
+        await fallback.Client.StartAsync();
+        var manager = new OcrRuntimeManager(client, fallback.Client);
+        Assert.True(client.NeedsStartup);
+        Assert.Equal(OcrEngineState.Recovering, client.State);
+        await client.StartAsync();
+        Assert.False(client.NeedsStartup);
+        Assert.Equal(OcrEngineState.OcrUnavailable, client.State);
+        Assert.Contains("worker exit", client.LastFailure);
+        Assert.False(marked);
+        Assert.Same(fallback.Client, manager.ActiveEngine);
+        Assert.Single(await manager.RecognizeAsync(Pixel));
+    }
+
+    [Fact]
     public async Task UnsupportedWireScalesCannotDispatchOrQuarantineRuntime()
     {
         using var rig = new Rig(Behavior.Success);
@@ -157,7 +203,7 @@ public sealed class WorkerClientTests
     {
         string exe = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
         var guard = JobObjectGuard.Start(exe, "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 30\"");
-        using var observer = Process.GetProcessById(guard.Process.Id);
+        using var observer = Process.GetProcessById(guard.ProcessId);
         Assert.False(observer.HasExited);
         guard.Dispose();
         Assert.True(observer.WaitForExit(3000));

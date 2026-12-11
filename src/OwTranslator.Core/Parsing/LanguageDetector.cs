@@ -45,19 +45,22 @@ public static partial class LanguageDetector
         }
 
         // Kana and kanji together are ordinary Japanese. Without kana, Han alone is ambiguous.
-        bool chinese = hanCount > 0 && !kana;
-        int languages = (chinese ? 1 : 0) + (kana ? 1 : 0) + (hangul ? 1 : 0) + (latin ? 1 : 0);
+        // In short kanji-only chat, require a whole distinctive Japanese token;
+        // common shared words like 集合 remain ambiguous and keep the Chinese default.
+        bool japanese = kana || hanCount > 0 && JapaneseChatTerms().IsMatch(text);
+        bool chinese = hanCount > 0 && !japanese;
+        int languages = (chinese ? 1 : 0) + (japanese ? 1 : 0) + (hangul ? 1 : 0) + (latin ? 1 : 0);
         var language = languages switch
         {
             0 => DetectedLanguage.Unknown,
             > 1 => DetectedLanguage.Mixed,
-            _ when kana => DetectedLanguage.Japanese,
+            _ when japanese => DetectedLanguage.Japanese,
             _ when hangul => DetectedLanguage.Korean,
             _ when chinese => DetectedLanguage.Chinese,
             _ => DetectedLanguage.English
         };
 
-        bool needsTranslation = latin || kana || hangul;
+        bool needsTranslation = latin || japanese || hangul;
         if (chinese && latin && !hangul && !extendedLatin)
             needsTranslation = !IsChineseWithShortSlang(text, hanCount);
 
@@ -94,11 +97,14 @@ public static partial class LanguageDetector
             if (match.Value.All(char.IsAsciiDigit))
                 continue;
             tokens++;
-            if (tokens > Math.Min(2, hanCount) || !ShortSlang.Contains(match.Value))
+            if (tokens > Math.Min(2, hanCount) || (!ShortSlang.Contains(match.Value) && !HeroNames.Contains(match.Value)))
                 return false;
         }
         return tokens > 0;
     }
+
+    [GeneratedRegex(@"(?<![\p{Lo}])(?:味方|利敵)(?![\p{Lo}])")]
+    private static partial Regex JapaneseChatTerms();
 
     public static bool IsHan(int c) =>
         c is >= 0x3400 and <= 0x4DBF or >= 0x4E00 and <= 0x9FFF or

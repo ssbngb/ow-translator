@@ -11,6 +11,13 @@ public sealed class WorkerProtocolTests
     private static readonly CaptureFrame Frame = new(1, 2, 8, new byte[16], 0, 0, 0);
 
     [Fact]
+    public void NativeInitializationStatusIdentifiesTheRuntimeFailure()
+    {
+        Assert.Equal(70, OneOcrWorkerHost.InitializationExitCode(new OneOcrNativeStatusException(5)));
+        Assert.Equal(72, OneOcrWorkerHost.InitializationExitCode(new InvalidOperationException()));
+    }
+
+    [Fact]
     public async Task RequestIncludesThePaddedPixelRowsAndLittleEndianHeader()
     {
         using var stream = new MemoryStream();
@@ -59,7 +66,7 @@ public sealed class WorkerProtocolTests
         int calls = 0;
         var host = OneOcrWorkerHost.ListenAsync(name, (_, _) =>
         {
-            if (++calls == 1) throw new InvalidOperationException("Native API rejected this image.");
+            if (++calls == 1) throw new OneOcrNativeStatusException(5);
             return [new("valid", new(0, 0, 1, 1))];
         }, shutdown.Token);
         try

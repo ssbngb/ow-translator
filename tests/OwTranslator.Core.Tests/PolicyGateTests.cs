@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Translation;
 using Xunit;
@@ -49,7 +52,7 @@ public sealed class PolicyGateTests
             ct.Register(() =>
             {
                 var snapshot = gate!.Snapshot;
-                gate.UpdatePolicy(snapshot.Config);
+                gate.UpdatePolicy(snapshot.Config with { AllowAiFallback = false });
                 reentered.TrySetResult(snapshot.Generation);
             });
             return response.Task;
@@ -67,6 +70,76 @@ public sealed class PolicyGateTests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => underway.WaitAsync(TimeSpan.FromSeconds(5)));
         }
         finally { response.TrySetResult(new(HttpStatusCode.OK)); }
+    }
+
+    [Fact]
+    public async Task LocalSettingsUpdateSnapshotWithoutCancellingTransportOrReplacingClients()
+    {
+        var headers = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int handlers = 0;
+        using var gate = new PolicyGate(new(), (_, _) =>
+        {
+            handlers++;
+            return new Handler((_, _) => headers.Task);
+        });
+        using var request = new HttpRequestMessage(HttpMethod.Get, TokenUri);
+        var transport = gate.SendAsync(ProviderId.EdgeFree, request, 0, null, default);
+        gate.UpdatePolicy(gate.Snapshot.Config with { FontSizeDip = 25, Filters = new() { EnableTeam = false } });
+        Assert.Equal(0, gate.Snapshot.Generation);
+        Assert.False(gate.Snapshot.Config.Filters.EnableTeam);
+        headers.SetResult(new(HttpStatusCode.OK));
+        using var response = await transport;
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1, handlers);
+    }
+
+    [Theory]
+    [InlineData(ProviderId.EdgeFree, "https://cn.bing.com/translator", 2 * 1024 * 1024)]
+    [InlineData(ProviderId.EdgeFree, "https://cn.bing.com/ttranslatev3", 512 * 1024)]
+    [InlineData(ProviderId.MyMemory, "https://api.mymemory.translated.net/get", 512 * 1024)]
+    public async Task ActualResponseBytesAreBoundedEvenWithUnderreportedLength(ProviderId provider, string route, int cap)
+    {
+        using var gate = new PolicyGate(new(), (_, _) => new Handler((_, _) =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(new MemoryStream(new byte[cap + 1]))
+            };
+            response.Content.Headers.ContentLength = 1;
+            return Task.FromResult(response);
+        }));
+        using var request = new HttpRequestMessage(HttpMethod.Get, route);
+        await Assert.ThrowsAsync<HttpRequestException>(() => gate.SendAsync(provider, request, 0, null, default));
+    }
+
+    [Fact]
+    public async Task SmallGzipResponseCannotExpandBeyondJsonLimit()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        string origin = $"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}";
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        async Task ServeAsync()
+        {
+            using var peer = await listener.AcceptTcpClientAsync(deadline.Token);
+            using var wire = peer.GetStream();
+            using var reader = new StreamReader(wire, Encoding.ASCII, leaveOpen: true);
+            while (await reader.ReadLineAsync(deadline.Token) is { Length: > 0 }) { }
+            using var compressed = new MemoryStream();
+            using (var gzip = new GZipStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
+                gzip.Write(new byte[512 * 1024 + 1]);
+            Assert.True(compressed.Length < 8192);
+            byte[] headers = Encoding.ASCII.GetBytes(
+                $"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {compressed.Length}\r\nConnection: close\r\n\r\n");
+            await wire.WriteAsync(headers, deadline.Token);
+            await wire.WriteAsync(compressed.ToArray(), deadline.Token);
+        }
+        var server = ServeAsync();
+        using var gate = new PolicyGate(new() { TranslationMode = TranslationMode.Ai, ApiBaseUrl = origin });
+        using var request = new HttpRequestMessage(HttpMethod.Get, origin + "/v1/chat/completions");
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            gate.SendAsync(ProviderId.OpenAiCompatible, request, 0, null, deadline.Token));
+        await server;
     }
 
     [Fact]

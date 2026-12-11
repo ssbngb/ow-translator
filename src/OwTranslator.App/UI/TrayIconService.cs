@@ -66,7 +66,7 @@ internal sealed class TrayIconService : IDisposable
         try
         {
             var streamInfo = System.Windows.Application.GetResourceStream(
-                new Uri("pack://application:,,,/Resources/app.ico", UriKind.Absolute));
+                new Uri("pack://application:,,,/OwTranslator.App;component/Resources/app.ico", UriKind.Absolute));
             if (streamInfo != null)
             {
                 using var stream = streamInfo.Stream;

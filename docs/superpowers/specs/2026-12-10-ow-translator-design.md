@@ -95,8 +95,8 @@
    - **L0**：本地 OW 术语直译（`< 1ms`）；**离线模式严格止步 L0**。
    - **L1**：会话级 LRU 缓存，键 `(Direction, SourceLang, TargetLang, ActualServingProviderId, ModelOrEndpoint, GlossaryVersionHash, NormalizedText)`；AI 降级至 Bing 的结果仅记在 `EdgeFree` 下；词典热修改立即变更 `GlossaryVersionHash`。
    - **L2**：总预算 `Min(3.0s, remaining)`，经 `PolicyGate` 读锁派发：
-     - 免费链（`⟪OW0⟫` 占位符保护，破损/空译文算失败）：Bing 网页翻译（保留提供方 ID `EdgeFree`，`https://cn.bing.com:443` 同源 GET `/translator` 与表单 POST `/ttranslatev3` 共用 `2.2s`，受整链剩余预算限制）→ MyMemory（`1.2s`，`UTF-8 <= 500B`、显式 `langpair={src}|{dst}`、429 / `MYMEMORY WARNING` 触发熔断）→ Google Web（仅配代理或显式启用，`1.2s`）。统一熔断：网络/超时/429/5xx/配额/空译文连败 3 次冷却 60s（主动取消不计失败）。
-     - Bing 会话按策略代际和页面 TTL 在内存中复用。保持全局 `UseCookies=false`，仅在固定同源 POST 附上适用 Cookie。遇重定向、验证码、字段缺失、空译文或占位符损坏即判失败。401/403 且无挑战信号时最多刷新一次。诊断记录仅含 `Host / Path / StatusCode / LatencyMs`，提供方与传输结果枚举仅供内存健康面板路由。
+     - 免费链（`⟪OW0⟫` 只保护句内含义明确的术语；占位符破损时在当前通道剩余预算内用原文重试一次，空译文算失败）：Bing 网页翻译（保留提供方 ID `EdgeFree`，`https://cn.bing.com:443` 同源 GET `/translator` 与表单 POST `/ttranslatev3` 共用 `2.2s`，受整链剩余预算限制）→ MyMemory（`1.2s`，`UTF-8 <= 500B`、显式 `langpair={src}|{dst}`、429 / `MYMEMORY WARNING` 触发熔断）→ Google Web（仅配代理或显式启用，`1.2s`）。统一熔断：网络/超时/429/5xx/配额/空译文连败 3 次冷却 60s（主动取消不计失败）。
+     - Bing 会话按策略代际和页面 TTL 在内存中复用。保持全局 `UseCookies=false`，仅在固定同源 POST 附上适用 Cookie。遇重定向、验证码、字段缺失或空译文即判失败。占位符损坏时只允许上述一次原文重试。401/403 且无挑战信号时最多刷新一次。诊断记录仅含 `Host / Path / StatusCode / LatencyMs`，提供方与传输结果枚举仅供内存健康面板路由。
      - AI 引擎：DeepSeek 预设 `ApiBaseUrl = "https://api.deepseek.com"`（自动拼 `/v1/chat/completions`，兼容已含完整路径）、模型 `deepseek-flash`、默认发送 `"thinking": { "type": "disabled" }`（非 DeepSeek 服务默认关）；AI 主请求限时 `Min(2.2s, 预算)`，失败且允许降级时免费链仅用扣除已耗时后的余额。
 10. **非阻塞有序回填（`TranslationOverlayWindow`）**：
     - 每次插入/更新后可见列表严格 `visible[i].Seq < visible[i+1].Seq`（`outOfOrder = 0`）；
@@ -169,7 +169,7 @@ OVERWATCH-TRANSLATOR/
 - **解析与过滤**：共享前缀（系统事件与轮盘不被 `LineMerger` 吞并）、`EnableSystemFilter = ON/OFF` 全部 7 行分支（含 `[Kim]: I switched to Ana`、`[Kim] (Ana): I need healing`、`[System]: ...`、玩家前缀采成 `SystemAlert` 仍保留、强残留/裸冒号/无前缀边界）。
 - **Timeline / 共识 / 代际**：健康回放集 `missing=0, duplicates=0, outOfOrder=0`；晚到旧 `Seq` 不挤掉已满槽位更新消息；`CaptureGeneration`（F8/Alt-Tab/弹窗恢复 `duplicates=0`）；`TimelineEpoch`（清历史时在途确认帧不提交、改选区时排队旧消息取消不外发）；演示模式下回话条相交同样暂停。
 - **自译回声**：非碰撞集 `falseDropTeammate=0`；`1.000s` 采旧帧 → `1.050s` 复制 → `1.100s` 返回不误消耗；旧留屏不消耗；新回声持久抑制；后续新同句正常翻；双次复制 FIFO；剪贴板重试；`SenderName=null` 不触发绑定；同名不同标签（OCR 仅 `Name`）、相似 ID、主播匿名名、NFKC 等价 vs `!/?`、`<4` 字符不抑制及两类已知碰撞行为。
-- **翻译与 PolicyGate**：读锁内 `SendAsync` + 锁外 `Cancel`；回环绕过代理；禁止重定向；独立 `4.0s` 过期；AI 降级缓存按提供方隔离；词典热失效；占位符破损判失败；MyMemory 500B/配额熔断；日志零明文 URL/Key。
+- **翻译与 PolicyGate**：读锁内 `SendAsync` + 锁外 `Cancel`；回环绕过代理；禁止重定向；独立 `4.0s` 过期；AI 降级缓存按提供方隔离；词典热失效；占位符破损后的原文重试与总预算；MyMemory 500B/配额熔断；日志零明文 URL/Key。
 - **OCR 恢复与隔离**：管道半请求/半响应重连、主动取消后卡死 500ms 看门狗强杀且不计故障、迟到响应丢弃、全部混合故障转换与 `OcrUnavailable`、模拟忽略取消的 WinOCR 零重叠并发并进入 `OcrEngineStalled` + 切 OneOCR 恢复。
 
 ### 实机与发布门槛（待实测签收）

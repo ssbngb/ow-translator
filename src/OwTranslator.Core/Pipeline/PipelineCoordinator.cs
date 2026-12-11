@@ -16,6 +16,7 @@ public sealed class PipelineCoordinator : IDisposable
     private readonly PolicyGate gate;
     private readonly ITranslator translator;
     private readonly TimeProvider clock;
+    private readonly Action<CancellationTokenSource?> cancelAndDispose;
     private readonly MultiFrameConsensus consensus;
     private readonly AdaptivePatrolScheduler patrol = new();
     private readonly OverlayLineBuffer overlay;
@@ -52,11 +53,13 @@ public sealed class PipelineCoordinator : IDisposable
         }
     }
 
-    public PipelineCoordinator(PolicyGate gate, ITranslator translator, TimeProvider? clock = null)
+    public PipelineCoordinator(PolicyGate gate, ITranslator translator, TimeProvider? clock = null,
+        Action<CancellationTokenSource?>? cancelAndDispose = null)
     {
         this.gate = gate;
         this.translator = translator;
         this.clock = clock ?? TimeProvider.System;
+        this.cancelAndDispose = cancelAndDispose ?? CancelAndDispose;
         consensus = new MultiFrameConsensus(() => NowMs);
         overlay = new OverlayLineBuffer(gate.Snapshot.Config.MaxVisibleLines);
     }
@@ -87,7 +90,7 @@ public sealed class PipelineCoordinator : IDisposable
                 permit = new(engine, CaptureGeneration, TimelineEpoch, captureCts.Token);
             }
         }
-        CancelAndDispose(invalidated);
+        cancelAndDispose(invalidated);
         return permit;
     }
 
@@ -162,17 +165,20 @@ public sealed class PipelineCoordinator : IDisposable
         }
     }
 
-    public void InvalidateCaptureGeneration(CapturePermit? expected = null)
+    public void InvalidateCaptureGeneration(CapturePermit? expected = null) => TryInvalidateCaptureGeneration(expected);
+
+    public bool TryInvalidateCaptureGeneration(CapturePermit? expected)
     {
         CancellationTokenSource old;
         lock (sync)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             if (expected != null && (expected.CaptureGeneration != CaptureGeneration ||
-                expected.TimelineEpoch != TimelineEpoch)) return;
+                expected.TimelineEpoch != TimelineEpoch)) return false;
             old = InvalidateCapture();
         }
-        CancelAndDispose(old);
+        cancelAndDispose(old);
+        return true;
     }
 
     private CancellationTokenSource InvalidateCapture()
@@ -199,8 +205,8 @@ public sealed class PipelineCoordinator : IDisposable
             consensus.Reset(next);
             overlay.Clear();
         }
-        try { CancelAndDispose(oldEpoch); }
-        finally { CancelAndDispose(oldCapture); }
+        try { cancelAndDispose(oldEpoch); }
+        finally { cancelAndDispose(oldCapture); }
     }
 
     private IReadOnlyList<PipelineCommit> Schedule(IReadOnlyList<CommitResult> commits, DetectedLanguage target)

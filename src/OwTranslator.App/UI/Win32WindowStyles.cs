@@ -56,6 +56,10 @@ internal static class Win32WindowStyles
 
     public static nint GetCurrentForegroundWindow() => GetForegroundWindow();
 
+    public static bool HasPhysicalBounds(nint hwnd, PhysicalRect bounds) =>
+        GetWindowRect(hwnd, out var rect) && rect.Left == bounds.X && rect.Top == bounds.Y &&
+        rect.Right - rect.Left == bounds.Width && rect.Bottom - rect.Top == bounds.Height;
+
     public static bool TryActivateWindow(nint hwnd) => hwnd != 0 && SetForegroundWindow(hwnd);
 
     private static nint GetWindowLongPtr(nint hwnd, int index) =>
@@ -82,6 +86,12 @@ internal static class Win32WindowStyles
 
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(nint hwnd, out NativeRect rect);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

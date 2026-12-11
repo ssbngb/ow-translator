@@ -66,7 +66,7 @@ public sealed class AppRuntimeHostTests : IDisposable
     }
 
     [Fact]
-    public async Task PidChangeClearsHistoryAndMinimizePausesUntilResumed()
+    public async Task PidChangeClearsHistoryAndRestoreAutomaticallyChecksClientSize()
     {
         host.UpsertGlossaryEntry(new("힐좀", "加血", DetectedLanguage.Korean, DetectedLanguage.Chinese));
         engine.Text = "[Kim]: 힐좀";
@@ -82,7 +82,6 @@ public sealed class AppRuntimeHostTests : IDisposable
         Assert.Empty(host.VisibleLines);
         Assert.Equal(DetectedLanguage.English, host.LastSpeakerLanguage);
         game.Window = game.Window with { IsMinimized = false, ClientRect = new(-100, 100, 900, 600) };
-        host.TogglePause();
         await Until(() => host.Status.PauseReason == CaptureStatus.ClientSizeChanged);
         host.SaveGameCaptureAnchor(new(-50, 150, 20, 10));
         await Until(() => host.Status.MonitoringState == MonitoringState.Monitoring);
@@ -91,6 +90,24 @@ public sealed class AppRuntimeHostTests : IDisposable
         Assert.Equal(1, capture.DisplayGeneration);
         host.StopMonitoring();
         Assert.Equal(MonitoringState.Stopped, host.Status.MonitoringState);
+    }
+
+    [Fact]
+    public async Task RestoringGameResumesCaptureButPreservesManualPause()
+    {
+        host.StartMonitoring();
+        await Until(() => capture.Calls > 0);
+        game.Window = game.Window with { IsMinimized = true };
+        await Until(() => host.Status.PauseReason == CaptureStatus.GameMinimized);
+        int before = capture.Calls;
+        game.Window = game.Window with { IsMinimized = false };
+        await Until(() => capture.Calls > before && host.Status.MonitoringState == MonitoringState.Monitoring);
+        host.TogglePause();
+        game.Window = game.Window with { IsMinimized = true };
+        await Until(() => host.CurrentCaptureRect == null);
+        game.Window = game.Window with { IsMinimized = false };
+        await Until(() => host.CurrentCaptureRect != null);
+        Assert.Equal(MonitoringState.Paused, host.Status.MonitoringState);
     }
 
     [Fact]

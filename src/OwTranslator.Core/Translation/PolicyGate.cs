@@ -38,7 +38,11 @@ public sealed class PolicyGate : IDisposable
         }
     }
 
-    public void UpdatePolicy(AppConfig config)
+    public void UpdatePolicy(AppConfig config) => ApplyConfiguration(config)?.Invoke();
+
+    /// <summary>Commits the snapshot under the gate. Invoke the returned action once, outside
+    /// caller locks, to cancel the old generation and dispose its transport.</summary>
+    public Action? ApplyConfiguration(AppConfig config)
     {
         GenerationState old;
         gate.EnterWriteLock();
@@ -46,10 +50,19 @@ public sealed class PolicyGate : IDisposable
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             old = active;
+            ValidateConfiguration(config);
+            var previous = old.Snapshot.Config;
+            if (previous.TranslationMode == config.TranslationMode && previous.AllowAiFallback == config.AllowAiFallback &&
+                previous.EnableGoogleFallback == config.EnableGoogleFallback && previous.ApiBaseUrl == config.ApiBaseUrl &&
+                previous.Model == config.Model && previous.ApiKey == config.ApiKey && previous.Proxy == config.Proxy)
+            {
+                old.RefreshSnapshot(config);
+                return null;
+            }
             active = new GenerationState(checked(old.Snapshot.Generation + 1), config);
         }
         finally { gate.ExitWriteLock(); }
-        old.Retire();
+        return old.Retire;
     }
 
     public static void ValidateConfiguration(AppConfig config)
@@ -124,7 +137,7 @@ public sealed class PolicyGate : IDisposable
             {
                 linked.Token.ThrowIfCancellationRequested();
                 if (budget != null && !budget.IsOpen) throw new TimeoutException("Translation deadline reached.");
-                transport = client.SendAsync(request, HttpCompletionOption.ResponseContentRead, linked.Token);
+                transport = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token);
             }
             catch
             {
@@ -135,6 +148,9 @@ public sealed class PolicyGate : IDisposable
         }
         finally { gate.ExitReadLock(); }
 
+        int limit = provider == ProviderId.EdgeFree && destination.AbsolutePath == "/translator"
+            ? 2 * 1024 * 1024 : 512 * 1024;
+        transport = BufferResponseAsync(transport, limit, linked.Token);
         // Keep the generation's handler alive until the actual send settles, even
         // if a handler ignores cancellation and the caller's wait ends early.
         int? status = null;
@@ -148,6 +164,11 @@ public sealed class PolicyGate : IDisposable
             {
                 response.Dispose();
                 throw new OperationCanceledException("Discarded a stale response.", linked.Token);
+            }
+            if (budget != null && !budget.IsOpen)
+            {
+                response.Dispose();
+                throw new TimeoutException("Translation deadline reached.");
             }
             error = response.IsSuccessStatusCode ? TransportErrorKind.None : TransportErrorKind.HttpStatus;
             return response;
@@ -172,6 +193,21 @@ public sealed class PolicyGate : IDisposable
             if (diagnostics != null)
                 RecordDiagnostic(provider, destination, state.Snapshot.Config.ApiKey, start, status, error);
         }
+    }
+
+    private static async Task<HttpResponseMessage> BufferResponseAsync(Task<HttpResponseMessage> headers,
+        int limit, CancellationToken token)
+    {
+        var response = await headers.ConfigureAwait(false);
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            // SocketsHttpHandler has already removed transfer/content encoding here.
+            // This bounds actual bytes even when Content-Length is absent or misleading.
+            await response.Content.LoadIntoBufferAsync(limit, token).ConfigureAwait(false);
+            return response;
+        }
+        catch { response.Dispose(); throw; }
     }
 
     private static async Task DrainCancelledSendAsync(Task<HttpResponseMessage> transport,
@@ -243,7 +279,8 @@ public sealed class PolicyGate : IDisposable
             Cancellation = new();
         }
 
-        internal PolicySnapshot Snapshot { get; }
+        internal PolicySnapshot Snapshot { get; private set; }
+        internal void RefreshSnapshot(AppConfig config) => Snapshot = Snapshot with { Config = config };
         internal CancellationTokenSource Cancellation { get; }
 
         internal bool Allows(ProviderId provider, Uri uri)

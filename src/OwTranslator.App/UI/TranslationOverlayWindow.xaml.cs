@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
@@ -25,6 +26,7 @@ public partial class TranslationOverlayWindow : Window
 
         public OverlayLineItem(
             long seq,
+            ChatChannel channel,
             string senderPrefix,
             string translatedBody,
             Brush channelBrush,
@@ -38,6 +40,7 @@ public partial class TranslationOverlayWindow : Window
             bool animateEntrance)
         {
             Seq = seq;
+            Channel = channel;
             SenderPrefix = senderPrefix;
             TranslatedBody = translatedBody;
             ChannelBrush = channelBrush;
@@ -52,6 +55,7 @@ public partial class TranslationOverlayWindow : Window
         }
 
         public long Seq { get; }
+        public ChatChannel Channel { get; }
         public string SenderPrefix { get; }
         public string TranslatedBody { get; }
         public Brush ChannelBrush { get; }
@@ -133,6 +137,9 @@ public partial class TranslationOverlayWindow : Window
     private bool userVisible = true;
     private bool suspendedNoSpace;
     private bool previewMode;
+    private bool closed;
+    private OverlayLayoutResult? currentLayout;
+    private (double Opacity, Brush Background, Brush Border)? cardBrushes;
     private AppConfig currentConfig = new();
     private PhysicalRect? currentCaptureRect;
     private IReadOnlyList<ChatMessage> latestMessages = [];
@@ -152,6 +159,17 @@ public partial class TranslationOverlayWindow : Window
         };
 
         SourceInitialized += OnSourceInitialized;
+        DpiChanged += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            if (!closed) Reposition();
+        });
+        Closed += (_, _) =>
+        {
+            closed = true;
+            idleFadeTimer.Stop();
+            hwnd = 0;
+            onHwndReady(0);
+        };
     }
 
     public bool IsUserVisible => userVisible;
@@ -165,7 +183,6 @@ public partial class TranslationOverlayWindow : Window
         hwnd = new WindowInteropHelper(this).Handle;
         Win32WindowStyles.ApplyClickThroughOverlayStyles(hwnd);
         onHwndReady(hwnd);
-        Reposition();
     }
 
     public void SetUserVisible(bool visible)
@@ -189,7 +206,6 @@ public partial class TranslationOverlayWindow : Window
             RestartIdleTimerIfNeeded();
         }
         Reposition();
-        RefreshVisibility();
     }
 
     public void UpdateConfig(AppConfig config)
@@ -200,8 +216,9 @@ public partial class TranslationOverlayWindow : Window
         RestartIdleTimerIfNeeded();
     }
 
-    public void UpdateCaptureRect(PhysicalRect? captureRect)
+    public void UpdateCaptureRect(PhysicalRect? captureRect, bool displayChanged = false)
     {
+        if (!displayChanged && captureRect == currentCaptureRect) return;
         currentCaptureRect = captureRect;
         Reposition();
     }
@@ -212,7 +229,7 @@ public partial class TranslationOverlayWindow : Window
         if (previewMode) return;
 
         bool hadContent = items.Count > 0;
-        SyncItems(messages, animateNew: true);
+        if (!SyncItems(messages, animateNew: true)) return;
         Reposition();
 
         if (items.Count > 0)
@@ -224,10 +241,10 @@ public partial class TranslationOverlayWindow : Window
         {
             idleFadeTimer.Stop();
         }
-        RefreshVisibility();
     }
 
-    public (OverlayLayoutResult? Overlay, ReplyBarLayoutResult? ReplyBar) ComputeLayout(double replyWidthDip = 460, double replyHeightDip = 94)
+    public (OverlayLayoutResult? Overlay, ReplyBarLayoutResult? ReplyBar) ComputeLayout(
+        double replyWidthDip = ReplyBarWindow.PreferredWidthDip, double replyHeightDip = ReplyBarWindow.PreferredHeightDip)
     {
         var effectiveRect = GetEffectiveCaptureRect();
         if (effectiveRect is not { Width: > 0, Height: > 0 } rect)
@@ -236,20 +253,25 @@ public partial class TranslationOverlayWindow : Window
         try
         {
             var display = DisplayWorkAreaProvider.GetFor(rect);
-            double desiredHeight = EstimateDesiredHeightDip();
             double preferredWidthDip = Math.Clamp(currentConfig.OverlayMaxWidthDip, 180, 720);
-            var result = OverlayLayoutCalculator.Calculate(
+            double width = Math.Min(preferredWidthDip, display.WorkArea.Width / display.DpiScaleX);
+            var result = Calculate(width);
+            if (result.Overlay is { SuspendedNoSpace: false } overlay && overlay.WorkAreaBoundsDip.Width < width)
+                result = Calculate(overlay.WorkAreaBoundsDip.Width);
+            return result;
+
+            (OverlayLayoutResult Overlay, ReplyBarLayoutResult ReplyBar) Calculate(double availableWidth) =>
+                OverlayLayoutCalculator.Calculate(
                 rect,
                 display.WorkArea,
                 display.DpiScaleX,
                 display.DpiScaleY,
                 currentConfig.OverlayPosition,
-                desiredHeight,
+                MeasureDesiredHeight(availableWidth),
                 replyWidthDip,
                 replyHeightDip,
                 currentConfig.OverlayGapDip,
                 preferredWidthDip: preferredWidthDip);
-            return (result.Overlay, result.ReplyBar);
         }
         catch
         {
@@ -284,54 +306,24 @@ public partial class TranslationOverlayWindow : Window
 
     private void Reposition()
     {
-        var (layout, _) = ComputeLayout();
-        if (layout == null)
-        {
-            SetSuspendedNoSpace(false);
-            RefreshVisibility();
-            return;
-        }
-
-        if (layout.SuspendedNoSpace)
-        {
-            SetSuspendedNoSpace(true);
-            if (IsVisible) Hide();
-            return;
-        }
-
-        SetSuspendedNoSpace(false);
-        RootGrid.VerticalAlignment = layout.ActualPosition == LayoutSide.Below
-            ? VerticalAlignment.Top
-            : VerticalAlignment.Bottom;
-
-        MaxHeight = layout.MaxHeightDip;
-        Width = Math.Max(120, layout.WorkAreaBoundsDip.Width);
-        Height = Math.Max(48, layout.WorkAreaBoundsDip.Height);
-
-        if (hwnd != 0)
-        {
-            Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
-        }
+        if (closed) return;
+        currentLayout = ComputeLayout().Overlay;
+        SetSuspendedNoSpace(currentLayout?.SuspendedNoSpace == true);
         RefreshVisibility();
     }
 
     private void RefreshVisibility()
     {
-        bool hasAnchor = GetEffectiveCaptureRect().HasValue;
-        bool shouldShow = (userVisible || previewMode) && !suspendedNoSpace && hasAnchor && (items.Count > 0 || previewMode);
+        if (closed) return;
+        bool shouldShow = (userVisible || previewMode) && currentLayout is { SuspendedNoSpace: false } && items.Count > 0;
         if (shouldShow)
         {
             if (!IsVisible)
             {
+                hwnd = new WindowInteropHelper(this).EnsureHandle();
+                ApplyPhysicalPlacement();
                 Show();
-                if (hwnd == 0) hwnd = new WindowInteropHelper(this).Handle;
-                if (hwnd != 0)
-                {
-                    Win32WindowStyles.ApplyClickThroughOverlayStyles(hwnd);
-                    ApplyPhysicalPlacement();
-                    // Re-apply once after WPF completes first-show layout so WPF never overrides Win32 bounds.
-                    Dispatcher.BeginInvoke(DispatcherPriority.Loaded, ApplyPhysicalPlacement);
-                }
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, ApplyPhysicalPlacement);
             }
             else if (hwnd != 0)
             {
@@ -346,15 +338,24 @@ public partial class TranslationOverlayWindow : Window
 
     private void ApplyPhysicalPlacement()
     {
-        if (hwnd == 0) return;
-        var (layout, _) = ComputeLayout();
-        if (layout is { SuspendedNoSpace: false })
+        if (!closed && hwnd != 0 && currentLayout is { SuspendedNoSpace: false } layout)
         {
+            // Move first so WPF interprets the new DIP size on the destination monitor.
+            if (!Win32WindowStyles.HasPhysicalBounds(hwnd, layout.PhysicalBounds))
+                Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
+            RootGrid.VerticalAlignment = layout.ActualPosition == LayoutSide.Below ? VerticalAlignment.Top : VerticalAlignment.Bottom;
             MaxHeight = layout.MaxHeightDip;
-            Width = Math.Max(120, layout.WorkAreaBoundsDip.Width);
-            Height = Math.Max(48, layout.WorkAreaBoundsDip.Height);
-            Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
+            Width = layout.WorkAreaBoundsDip.Width;
+            Height = layout.WorkAreaBoundsDip.Height;
+            if (!Win32WindowStyles.HasPhysicalBounds(hwnd, layout.PhysicalBounds))
+                Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
         }
+    }
+
+    private void LinesScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (e.ExtentHeightChange != 0 || e.ViewportHeightChange != 0)
+            LinesScroll.ScrollToEnd();
     }
 
     private void SetSuspendedNoSpace(bool value)
@@ -364,7 +365,7 @@ public partial class TranslationOverlayWindow : Window
         onSuspendedNoSpaceChanged(value);
     }
 
-    private void SyncItems(IReadOnlyList<ChatMessage> messages, bool animateNew)
+    private bool SyncItems(IReadOnlyList<ChatMessage> messages, bool animateNew)
     {
         int maxLines = Math.Clamp(currentConfig.MaxVisibleLines, 1, 10);
         var (cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth) = BuildStyleBrushes();
@@ -380,47 +381,54 @@ public partial class TranslationOverlayWindow : Window
         if (desired.Count > maxLines)
             desired.RemoveRange(0, desired.Count - maxLines);
 
-        // Fast path: identical message sequence -> update styles in-place with zero flicker.
-        if (desired.Count == items.Count)
+        var desiredSeqs = desired.Select(m => m.Seq).ToHashSet();
+        bool changed = false;
+        for (int i = items.Count - 1; i >= 0; i--)
         {
-            bool same = true;
-            for (int i = 0; i < desired.Count; i++)
+            if (desiredSeqs.Contains(items[i].Seq)) continue;
+            items.RemoveAt(i);
+            changed = true;
+        }
+        for (int i = 0; i < desired.Count; i++)
+        {
+            var msg = desired[i];
+            string prefix = string.IsNullOrWhiteSpace(msg.SenderName) ? "" : $"[{msg.SenderName}] ";
+            int index = i;
+            while (index < items.Count && items[index].Seq != msg.Seq) index++;
+            bool isNew = index == items.Count;
+            if (!isNew)
             {
-                string expectedPrefix = string.IsNullOrWhiteSpace(desired[i].SenderName) ? "" : $"[{desired[i].SenderName}] ";
-                if (items[i].Seq != desired[i].Seq ||
-                    items[i].SenderPrefix != expectedPrefix ||
-                    items[i].TranslatedBody != desired[i].TranslatedText)
+                if (index != i) { items.Move(index, i); changed = true; }
+                var existing = items[i];
+                if (existing.Channel == msg.Channel && existing.SenderPrefix == prefix && existing.TranslatedBody == msg.TranslatedText)
                 {
-                    same = false;
-                    break;
+                    existing.ApplyStyle(cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth);
+                    continue;
                 }
             }
-
-            if (same)
-            {
-                for (int i = 0; i < items.Count; i++)
-                    items[i].ApplyStyle(cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth);
-                return;
-            }
-        }
-
-        var existingSeqs = new HashSet<long>();
-        foreach (var item in items) existingSeqs.Add(item.Seq);
-
-        items.Clear();
-        foreach (var msg in desired)
-        {
             var (channelBrush, senderBrush) = GetChannelBrushes(msg.Channel);
-            string prefix = string.IsNullOrWhiteSpace(msg.SenderName) ? "" : $"[{msg.SenderName}] ";
-            bool shouldAnimate = animateNew && !existingSeqs.Contains(msg.Seq);
-            items.Add(new OverlayLineItem(msg.Seq, prefix, msg.TranslatedText!, channelBrush, senderBrush,
-                cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth, shouldAnimate));
+            var item = new OverlayLineItem(msg.Seq, msg.Channel, prefix, msg.TranslatedText!, channelBrush, senderBrush,
+                cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth, animateNew && isNew);
+            if (isNew) items.Insert(i, item);
+            else items[i] = item;
+            changed = true;
         }
+        return changed;
     }
 
     private (Brush CardBg, Brush CardBorder, double FontSize, double LineHeight, HorizontalAlignment Alignment, double MaxWidth) BuildStyleBrushes()
     {
         double opacity = Math.Clamp(currentConfig.OverlayOpacity, 0.3, 1.0);
+        if (cardBrushes?.Opacity != opacity) cardBrushes = BuildCardBrushes(opacity);
+        double fontSize = Math.Clamp(currentConfig.FontSizeDip, 11, 30);
+        double lineHeight = Math.Round(fontSize * 1.4, 1);
+        var alignment = currentConfig.OverlayCompactWidth ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
+        double maxWidth = Math.Clamp(currentConfig.OverlayMaxWidthDip, 180, 720);
+        return (cardBrushes.Value.Background, cardBrushes.Value.Border, fontSize, lineHeight, alignment, maxWidth);
+    }
+
+    private static (double Opacity, Brush Background, Brush Border) BuildCardBrushes(double opacity)
+    {
         byte alphaLeft = (byte)Math.Clamp((int)Math.Round(opacity * 242), 55, 245);
         byte alphaRight = (byte)Math.Clamp((int)Math.Round(opacity * 204), 40, 215);
         var cardBg = new LinearGradientBrush(
@@ -434,37 +442,13 @@ public partial class TranslationOverlayWindow : Window
         var cardBorder = new SolidColorBrush(Color.FromArgb(borderAlpha, 255, 255, 255));
         cardBorder.Freeze();
 
-        double fontSize = Math.Clamp(currentConfig.FontSizeDip, 11, 30);
-        double lineHeight = Math.Round(fontSize * 1.4, 1);
-        var alignment = currentConfig.OverlayCompactWidth ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
-        double maxWidth = Math.Clamp(currentConfig.OverlayMaxWidthDip, 180, 720);
-        return (cardBg, cardBorder, fontSize, lineHeight, alignment, maxWidth);
+        return (opacity, cardBg, cardBorder);
     }
 
-    private double EstimateDesiredHeightDip()
+    private double MeasureDesiredHeight(double availableWidth)
     {
-        int maxLines = Math.Clamp(currentConfig.MaxVisibleLines, 1, 10);
-        double fontSize = Math.Clamp(currentConfig.FontSizeDip, 11, 30);
-        double lineHeight = Math.Round(fontSize * 1.4, 1);
-        double maxWidth = Math.Clamp(currentConfig.OverlayMaxWidthDip, 180, 720);
-        double charsPerRow = Math.Max(6, (maxWidth - 36) / (fontSize * 0.92));
-
-        if (items.Count > 0)
-        {
-            double total = 8;
-            int shown = Math.Min(maxLines, items.Count);
-            for (int i = 0; i < shown; i++)
-            {
-                int textLen = items[i].SenderPrefix.Length + items[i].TranslatedBody.Length;
-                int wrappedRows = Math.Max(1, (int)Math.Ceiling(textLen / charsPerRow));
-                total += wrappedRows * lineHeight + 19;
-            }
-            return Math.Max(48, total);
-        }
-
-        int count = Math.Max(1, Math.Min(maxLines, previewMode ? Math.Min(maxLines, PreviewSamples.Length) : 1));
-        double rowHeight = fontSize * 1.55 + 22;
-        return Math.Max(48, count * rowHeight + 8);
+        LinesList.Measure(new Size(availableWidth, double.PositiveInfinity));
+        return Math.Max(48, LinesList.DesiredSize.Height);
     }
 
     private void RestartIdleTimerIfNeeded()

@@ -14,7 +14,9 @@ public sealed class WindowsMediaOcrTests
 
     private sealed class Backend(params string[] available) : IWinRtOcrBackend
     {
-        public IReadOnlyList<string> AvailableLanguages => available;
+        public IReadOnlyList<string> Installed { get; set; } = available;
+        public IReadOnlyList<string> AvailableLanguages { get; private set; } = [];
+        public void RefreshAvailableLanguages() => AvailableLanguages = Installed;
         public int MaxImageDimension { get; init; } = 2000;
         public List<string> Calls { get; } = [];
         public Func<string, ScaledOcrImage, CancellationToken, Task<IReadOnlyList<WindowsOcrLine>>> Read { get; set; } =
@@ -71,6 +73,46 @@ public sealed class WindowsMediaOcrTests
     }
 
     [Theory]
+    [InlineData("zh-CN", "en-US", "丨")]
+    [InlineData("en-US", "zh-CN", "一")]
+    [InlineData("ja-JP", "en-US", "ロ")]
+    public async Task LoneCjkCharacterCannotOutscoreCoherentEnglish(string first, string second, string noise)
+    {
+        var backend = new Backend(first, second);
+        backend.Read = (tag, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>(
+            [new(tag == "en-US" ? "[Mercy]: I need healing" : $"[Mercy]: {noise} need healing", [new(0, 0, 5, 5)])]);
+        var engine = new WindowsMediaOcrEngine([first, second], backend);
+        Assert.Equal("[Mercy]: I need healing", Assert.Single(await engine.RecognizeAsync(Frame())).Text);
+    }
+
+    [Fact]
+    public async Task RefreshPicksUpInstalledAndRemovedPacksBetweenFrames()
+    {
+        var backend = new Backend();
+        var windows = new WindowsMediaOcrEngine(["en-US", "ja-JP"], backend);
+        Assert.Equal(OcrEngineState.OcrUnavailable, windows.State);
+        backend.Installed = ["en-US"];
+        windows.RefreshAvailableLanguages();
+        Assert.Equal(OcrEngineState.Ready, windows.State);
+        var started = Signal();
+        var release = Signal();
+        backend.Read = async (_, _, ct) => { started.TrySetResult(); await release.Task.WaitAsync(ct); return []; };
+        var frame = windows.RecognizeAsync(Frame());
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        backend.Installed = ["ja-JP"];
+        windows.RefreshAvailableLanguages();
+        Assert.Equal(["ja-JP"], windows.AvailableLanguages);
+        Assert.Equal(["en-US"], windows.Languages);
+        release.TrySetResult();
+        await frame;
+        await windows.RecognizeAsync(Frame());
+        Assert.Equal(["en-US", "ja-JP"], backend.Calls);
+        backend.Installed = [];
+        windows.RefreshAvailableLanguages();
+        Assert.Equal(OcrEngineState.OcrUnavailable, windows.State);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task FirstThreeInstalledPreferencesIncludeFourthChoiceOnChineseOnlyMachine(bool chineseOnly)
@@ -87,6 +129,7 @@ public sealed class WindowsMediaOcrTests
     [InlineData("ja-JP", "タンク差")]
     [InlineData("ja-JP", "回復")]
     [InlineData("zh-CN", "回復")]
+    [InlineData("zh-CN", "好")]
     [InlineData("ko-KR", "탱커 diff")]
     public async Task ScriptEvidenceSelectsMultilingualReadings(string tag, string expected)
     {

@@ -18,6 +18,7 @@ namespace OwTranslator.App.Runtime;
 public sealed class AppRuntimeHost : IDisposable
 {
     private readonly object sync = new();
+    private readonly object settingsWrites = new();
     private readonly ConfigStore store;
     private readonly GlossaryStore glossary;
     private readonly PolicyGate policy;
@@ -72,7 +73,10 @@ public sealed class AppRuntimeHost : IDisposable
         policy = new(config, diagnostics: new Diagnostics(this), timeProvider: clock);
         translator = new(policy, glossary, clock);
         translator.ProviderObserved += OnProviderObserved;
-        pipeline = new(policy, translator, clock);
+        pipeline = new(policy, translator, clock, source =>
+        {
+            if (source != null) _ = CancelCaptureAsync(source);
+        });
         this.capturer = capturer ?? new BitBltScreenCapturer(new Win32WindowMonitor(), clock);
         this.windows = windows ?? new WindowsMediaOcrEngine(config.OcrLanguagePriority);
         appExe = Path.Combine(AppContext.BaseDirectory, "OwTranslator.App.exe");
@@ -80,11 +84,18 @@ public sealed class AppRuntimeHost : IDisposable
         engines = new(oneOcr ?? worker, this.windows, config.OcrEngineMode);
         patrol = new(pipeline, this.capturer, engines);
         ReplyBar = new(translator, clipboard ?? new Win32ReplyClipboard(), foregroundService ?? new Win32ForegroundWindowService(),
-            () => policy.Snapshot.Generation, pipeline.RecordCopiedReply, () => pipeline.NowMs, clock);
+            () => policy.Snapshot.Generation, pipeline.RecordCopiedReply, () => pipeline.NowMs, clock,
+            notify => notifications.Writer.TryWrite(notify));
         _ = DeliverNotificationsAsync();
     }
 
     public ReplyBarController ReplyBar { get; }
+    public string? StartupRecoveryNotice => (store.RecoveryNotice, glossary.RecoveryNotice) switch
+    {
+        (null, var notice) => notice,
+        (var notice, null) => notice,
+        (var first, var second) => first + Environment.NewLine + second
+    };
     public AppConfig Config { get { lock (sync) return config; } }
     public RuntimeStatusSnapshot Status { get { lock (sync) return BuildStatus(); } }
     public IReadOnlyList<ChatMessage> VisibleLines { get { lock (sync) return visible; } }
@@ -95,6 +106,14 @@ public sealed class AppRuntimeHost : IDisposable
     public event Action<RuntimeStatusSnapshot>? StatusSnapshotChanged;
     public event Action<string>? SuggestedDisplayNameChanged;
     public event Action<DetectedLanguage>? LastSpeakerLanguageChanged;
+
+    // CancelAsync marks the token immediately. Pipe disposal and other callbacks run off the host lock.
+    private static async Task CancelCaptureAsync(CancellationTokenSource source)
+    {
+        try { await source.CancelAsync().ConfigureAwait(false); }
+        catch (AggregateException error) { System.Diagnostics.Trace.TraceError("Capture cancellation failed ({0}).", error.GetType().Name); }
+        finally { source.Dispose(); }
+    }
 
     // Subscribers receive ordered notifications off the WPF thread. Never execute them under a host/pipeline lock.
     private async Task DeliverNotificationsAsync()
@@ -164,11 +183,13 @@ public sealed class AppRuntimeHost : IDisposable
             using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(50), clock);
             do
             {
+                long? lostReplySession;
                 lock (sync)
                 {
                     if (disposed || monitoring != run) return;
-                    Poll();
+                    Poll(out lostReplySession);
                 }
+                if (lostReplySession.HasValue) ReplyBar.OnExternalDeactivate(lostReplySession.Value);
             } while (await timer.WaitForNextTickAsync(run.Token).ConfigureAwait(false));
         }
         catch (OperationCanceledException) when (run.IsCancellationRequested) { }
@@ -182,8 +203,9 @@ public sealed class AppRuntimeHost : IDisposable
         }
     }
 
-    private void Poll()
+    private void Poll(out long? lostReplySession)
     {
+        lostReplySession = null;
         try
         {
             var game = games.Find();
@@ -191,7 +213,7 @@ public sealed class AppRuntimeHost : IDisposable
             if (currentForeground != foreground)
             {
                 if (foreground == ForegroundState.ReplyBarForeground && currentForeground == ForegroundState.ExternalForeground)
-                    ReplyBar.OnExternalDeactivate();
+                    lostReplySession = ReplyBar.Snapshot.SessionId;
                 foreground = currentForeground;
                 ReplyBar.SetForegroundState(foreground);
             }
@@ -204,11 +226,11 @@ public sealed class AppRuntimeHost : IDisposable
             observedRect = GetObservedRect(anchor, game);
             observationState = !config.DemoMode && game == null ? MonitoringState.WaitingForGame :
                 anchor == null ? MonitoringState.WaitingForSelection : MonitoringState.Monitoring;
-            if (!config.DemoMode && game?.IsMinimized == true) PauseFor(CaptureStatus.GameMinimized);
             if (!config.DemoMode && anchor != null && game is { IsMinimized: false } &&
                 (game.ClientRect.Width != anchor.ClientWidth || game.ClientRect.Height != anchor.ClientHeight))
                 PauseFor(CaptureStatus.ClientSizeChanged);
-            CaptureStatus? block = replyVisible && replyOverlap ? CaptureStatus.ReplyBarIntersects :
+            CaptureStatus? block = !config.DemoMode && game?.IsMinimized == true ? CaptureStatus.GameMinimized :
+                replyVisible && replyOverlap ? CaptureStatus.ReplyBarIntersects :
                 !config.DemoMode && foreground == ForegroundState.ExternalForeground ? CaptureStatus.ExternalForeground : null;
             if (block != transientBlock && block.HasValue) pipeline.InvalidateCaptureGeneration();
             transientBlock = block;
@@ -218,11 +240,16 @@ public sealed class AppRuntimeHost : IDisposable
                 return;
             }
             var engine = engines.ActiveEngine;
-            if (engine != null && engine.State == OcrEngineState.Ready && activeTicks.Add(engine))
+            if (ReferenceEquals(engine, worker) && worker.NeedsStartup && activeTicks.Add(worker))
+                _ = WarmUpAsync(worker, lifetime.Token);
+            else if (engine != null && engine.State == OcrEngineState.Ready && activeTicks.Add(engine))
             {
                 var selection = new CaptureSelection(anchor!, game?.Handle ?? 0, pid, windows.MaxImageDimension,
                     capturer.DisplayGeneration, config.DemoMode, replyVisible ? replyHwnd : 0, overlayHwnd);
-                _ = ObserveAsync(engine, selection, pipeline.TimelineEpoch);
+                var permit = pipeline.CheckCapture(new(DemoMode: selection.DemoMode, ForegroundState: foreground),
+                    engine, engine.State);
+                long epoch = pipeline.TimelineEpoch;
+                _ = Task.Run(() => ObserveAsync(engine, selection, permit, epoch));
             }
             PublishStatus();
         }
@@ -241,29 +268,42 @@ public sealed class AppRuntimeHost : IDisposable
         return new(checked(game.ClientRect.X + anchor.X), checked(game.ClientRect.Y + anchor.Y), anchor.Width, anchor.Height);
     }
 
-    private async Task ObserveAsync(IOcrEngine engine, CaptureSelection selection, long epoch)
+    private async Task WarmUpAsync(OneOcrWorkerClient candidate, CancellationToken token)
+    {
+        try { await candidate.StartAsync(token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { /* Shutdown or replacement of the worker. */ }
+        catch (ObjectDisposedException) { }
+        finally { lock (sync) { activeTicks.Remove(candidate); if (!disposed) PublishStatus(); } }
+    }
+
+    private async Task ObserveAsync(IOcrEngine engine, CaptureSelection selection, CapturePermit? permit, long epoch)
     {
         try
         {
-            var result = await patrol.TickAsync(selection, new(DemoMode: selection.DemoMode, ForegroundState: foreground))
+            var result = await patrol.TickAsync(selection, engine, permit)
                 .ConfigureAwait(false);
             lock (sync)
             {
                 if (disposed || epoch != pipeline.TimelineEpoch) return;
-                if (result.CaptureStatus is CaptureStatus.InvalidSelection or CaptureStatus.ClientSizeChanged or
-                    CaptureStatus.GameMinimized or CaptureStatus.DisplayChanged or CaptureStatus.DesktopUnavailable)
-                    PauseFor(result.CaptureStatus.Value);
-                else if (result.CaptureStatus is CaptureStatus.Occluded or CaptureStatus.ReplyBarIntersects or
-                    CaptureStatus.ChangedDuringCapture or CaptureStatus.GameHidden or CaptureStatus.ExternalForeground)
-                    captureBlock = result.CaptureStatus;
-                else if (result.CaptureStatus == CaptureStatus.Captured) captureBlock = null;
+                var status = result.CaptureStatus;
+                if (permit != null && status.HasValue && pipeline.CaptureGeneration !=
+                    permit.CaptureGeneration + (status == CaptureStatus.Captured ? 0 : 1)) status = null;
+                if (status is CaptureStatus.InvalidSelection or CaptureStatus.ClientSizeChanged or
+                    CaptureStatus.DisplayChanged or CaptureStatus.DesktopUnavailable)
+                    PauseFor(status.Value);
+                else if (status is CaptureStatus.Occluded or CaptureStatus.ReplyBarIntersects or
+                    CaptureStatus.ChangedDuringCapture or CaptureStatus.GameHidden or CaptureStatus.GameMinimized or CaptureStatus.ExternalForeground)
+                    captureBlock = status;
+                else if (status == CaptureStatus.Captured) captureBlock = null;
                 foreach (var commit in result.Commits) AcceptCommit(commit);
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { }
         catch (Exception)
         {
-            lock (sync) if (!disposed && epoch == pipeline.TimelineEpoch) PauseFor(CaptureStatus.DesktopUnavailable);
+            lock (sync)
+                if (!disposed && epoch == pipeline.TimelineEpoch && permit?.CaptureGeneration == pipeline.CaptureGeneration)
+                    PauseFor(CaptureStatus.DesktopUnavailable);
         }
         finally
         {
@@ -383,9 +423,8 @@ public sealed class AppRuntimeHost : IDisposable
 
     public void SaveGameCaptureAnchor(PhysicalRect selectedPhysicalRect)
     {
-        lock (sync)
+        UpdateConfig(current =>
         {
-            EnsureOpen();
             var game = games.Find();
             if (!ValidateSelectionRect(selectedPhysicalRect) || game == null || game.IsMinimized ||
                 !game.ClientRect.Contains(selectedPhysicalRect))
@@ -393,51 +432,55 @@ public sealed class AppRuntimeHost : IDisposable
             var anchor = new CaptureAnchor(checked(selectedPhysicalRect.X - game.ClientRect.X),
                 checked(selectedPhysicalRect.Y - game.ClientRect.Y), selectedPhysicalRect.Width, selectedPhysicalRect.Height,
                 game.ClientRect.Width, game.ClientRect.Height);
-            UpdateConfig(config with { CaptureAnchor = anchor });
-            ResumeAfterCalibration(config.DemoMode == false);
-        }
+            return current with { CaptureAnchor = anchor };
+        }, calibratedDemoMode: false);
     }
 
     public void SaveDemoCaptureRect(PhysicalRect selectedPhysicalRect)
     {
-        lock (sync)
+        UpdateConfig(current =>
         {
-            EnsureOpen();
             if (!ValidateSelectionRect(selectedPhysicalRect)) throw new ArgumentOutOfRangeException(nameof(selectedPhysicalRect));
             var r = selectedPhysicalRect;
-            UpdateConfig(config with { DemoCaptureRect = new(r.X, r.Y, r.Width, r.Height) });
-            ResumeAfterCalibration(config.DemoMode);
-        }
+            return current with { DemoCaptureRect = new(r.X, r.Y, r.Width, r.Height) };
+        }, calibratedDemoMode: true);
     }
 
-    private void ResumeAfterCalibration(bool active)
-    {
-        if (active && pauseReason != null) { paused = false; pauseReason = null; }
-        PublishStatus();
-    }
+    public void UpdateConfig(AppConfig next) => UpdateConfig(_ => next);
 
-    public void UpdateConfig(AppConfig next)
+    private void UpdateConfig(Func<AppConfig, AppConfig> change, bool? calibratedDemoMode = null)
     {
-        lock (sync)
+        Action? retire = null;
+        try
         {
-            EnsureOpen();
-            ValidateConfig(next);
-            bool newEpoch = config.DemoMode != next.DemoMode ||
-                (next.DemoMode ? config.DemoCaptureRect != next.DemoCaptureRect : config.CaptureAnchor != next.CaptureAnchor);
-            bool languagesChanged = !config.OcrLanguagePriority.SequenceEqual(next.OcrLanguagePriority);
-            store.Save(next);
-            policy.UpdatePolicy(next);
-            if (newEpoch) ResetHistory();
-            else if (languagesChanged || config.OcrEngineMode != next.OcrEngineMode) pipeline.InvalidateCaptureGeneration();
-            if (config.DemoMode != next.DemoMode) lastGamePid = null;
-            if (languagesChanged) windows.SetLanguagePriority(next.OcrLanguagePriority);
-            engines.Mode = next.OcrEngineMode;
-            pipeline.SetMaxVisibleLines(next.MaxVisibleLines);
-            config = next;
-            if (!string.IsNullOrWhiteSpace(next.Filters.DisplayName)) suggestedName = null;
-            PublishVisible();
-            PublishStatus();
+            lock (settingsWrites)
+            {
+                AppConfig next;
+                lock (sync) { EnsureOpen(); next = change(config); }
+                ValidateConfig(next);
+                store.Save(next);
+                lock (sync)
+                {
+                    bool newEpoch = config.DemoMode != next.DemoMode ||
+                        (next.DemoMode ? config.DemoCaptureRect != next.DemoCaptureRect : config.CaptureAnchor != next.CaptureAnchor);
+                    bool languagesChanged = !config.OcrLanguagePriority.SequenceEqual(next.OcrLanguagePriority);
+                    retire = policy.ApplyConfiguration(next);
+                    if (newEpoch) ResetHistory();
+                    else if (languagesChanged || config.OcrEngineMode != next.OcrEngineMode) pipeline.InvalidateCaptureGeneration();
+                    if (config.DemoMode != next.DemoMode) lastGamePid = null;
+                    if (languagesChanged) windows.SetLanguagePriority(next.OcrLanguagePriority);
+                    engines.Mode = next.OcrEngineMode;
+                    pipeline.SetMaxVisibleLines(next.MaxVisibleLines);
+                    config = next;
+                    if (!string.IsNullOrWhiteSpace(next.Filters.DisplayName)) suggestedName = null;
+                    if (calibratedDemoMode == next.DemoMode && pauseReason != null)
+                    { paused = false; pauseReason = null; }
+                    PublishVisible();
+                    PublishStatus();
+                }
+            }
         }
+        finally { retire?.Invoke(); }
     }
 
     private static void ValidateConfig(AppConfig config)
@@ -467,7 +510,7 @@ public sealed class AppRuntimeHost : IDisposable
     public void BindSuggestedDisplayName(string name)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        lock (sync) UpdateConfig(config with { Filters = config.Filters with { DisplayName = name.Trim() } });
+        UpdateConfig(current => current with { Filters = current.Filters with { DisplayName = name.Trim() } });
     }
 
     public async Task<SandboxTranslation> SandboxTranslateAsync(string inputLine, CancellationToken ct = default)
@@ -500,41 +543,63 @@ public sealed class AppRuntimeHost : IDisposable
         lock (sync) { EnsureOpen(); token = lifetime.Token; }
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, token);
         await redetection.WaitAsync(linked.Token).ConfigureAwait(false);
+        OneOcrWorkerClient? candidate = null;
         try
         {
-            OneOcrWorkerClient old, fresh;
             lock (sync)
             {
                 EnsureOpen();
                 redetecting = true;
                 pipeline.InvalidateCaptureGeneration();
-                old = worker;
-                fresh = worker = new(appExe, runtimeLocator);
-                engines.ReplaceOneOcr(fresh);
             }
-            await Task.Run(old.Dispose).ConfigureAwait(false);
+            candidate = new(appExe, runtimeLocator);
             // Source may have changed since the previous attempt. Only clear the selected fingerprint.
             try
             {
                 await Task.Run(() => runtimeLocator.ClearIncompatible(runtimeLocator.Locate().Fingerprint), linked.Token)
                     .ConfigureAwait(false);
             }
-            catch (FileNotFoundException) { /* StartAsync exposes the missing-runtime diagnosis. */ }
-            await fresh.StartAsync(linked.Token).ConfigureAwait(false);
-            return fresh.State;
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or
+                TimeoutException or System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException)
+            { /* StartAsync reports whether the runtime can actually be used. */ }
+            await candidate.StartAsync(linked.Token).ConfigureAwait(false);
+            OneOcrWorkerClient previous;
+            OcrEngineState state;
+            lock (sync)
+            {
+                linked.Token.ThrowIfCancellationRequested();
+                EnsureOpen();
+                previous = worker;
+                worker = candidate;
+                engines.ReplaceOneOcr(worker);
+                state = worker.State;
+                candidate = null;
+            }
+            await previous.DisposeAsync().ConfigureAwait(false);
+            return state;
         }
         finally
         {
-            lock (sync) { redetecting = false; if (!disposed) PublishStatus(); }
-            redetection.Release();
+            try { if (candidate != null) await candidate.DisposeAsync().ConfigureAwait(false); }
+            finally
+            {
+                lock (sync) { redetecting = false; if (!disposed) PublishStatus(); }
+                redetection.Release();
+            }
         }
     }
 
     public IReadOnlyList<GlossaryEntry> GetGlossaryEntries() => glossary.Snapshot.Entries;
-    public void UpsertGlossaryEntry(GlossaryEntry entry) { lock (sync) { EnsureOpen(); glossary.Upsert(entry); } }
+    public void UpsertGlossaryEntry(GlossaryEntry entry)
+    { lock (settingsWrites) { lock (sync) EnsureOpen(); glossary.Upsert(entry); } }
     public bool RemoveGlossaryEntry(string text, DetectedLanguage source, DetectedLanguage target)
-    { lock (sync) { EnsureOpen(); return glossary.Remove(text, source, target); } }
+    { lock (settingsWrites) { lock (sync) EnsureOpen(); return glossary.Remove(text, source, target); } }
     public IReadOnlyList<string> GetInstalledWindowsOcrLanguages() => windows.AvailableLanguages;
+    public void RefreshWindowsOcrLanguages()
+    {
+        windows.RefreshAvailableLanguages();
+        lock (sync) { EnsureOpen(); pipeline.InvalidateCaptureGeneration(); PublishStatus(); }
+    }
 
     private RuntimeStatusSnapshot BuildStatus()
     {
@@ -568,10 +633,13 @@ public sealed class AppRuntimeHost : IDisposable
 
     public void Dispose()
     {
+        OneOcrWorkerClient ownedWorker;
+        lock (settingsWrites)
         lock (sync)
         {
             if (disposed) return;
             disposed = true;
+            ownedWorker = worker;
             monitoring?.Cancel();
             monitoring = null;
             notifications.Writer.TryComplete();
@@ -580,7 +648,9 @@ public sealed class AppRuntimeHost : IDisposable
         translator.ProviderObserved -= OnProviderObserved;
         ReplyBar.Dispose();
         pipeline.Dispose();
-        worker.Dispose();
+        ownedWorker.Dispose();
+        redetection.Wait();
+        redetection.Release();
         policy.Dispose();
         lifetime.Dispose();
     }

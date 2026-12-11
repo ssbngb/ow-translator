@@ -6,8 +6,8 @@ namespace OwTranslator.App.UI;
 
 internal static class ThemeManager
 {
-    private static readonly Uri DarkColorsUri = new("pack://application:,,,/Themes/DarkColors.xaml", UriKind.Absolute);
-    private static readonly Uri LightColorsUri = new("pack://application:,,,/Themes/LightColors.xaml", UriKind.Absolute);
+    private static readonly Uri DarkColorsUri = new("pack://application:,,,/OwTranslator.App;component/Themes/DarkColors.xaml", UriKind.Absolute);
+    private static readonly Uri LightColorsUri = new("pack://application:,,,/OwTranslator.App;component/Themes/LightColors.xaml", UriKind.Absolute);
     private static ResourceDictionary? activeColors;
     private static AppTheme currentTheme = AppTheme.Dark;
 
@@ -20,7 +20,7 @@ internal static class ThemeManager
         app.Resources.MergedDictionaries.Add(activeColors);
         app.Resources.MergedDictionaries.Add(new ResourceDictionary
         {
-            Source = new Uri("pack://application:,,,/Themes/DarkTheme.xaml", UriKind.Absolute)
+            Source = new Uri("pack://application:,,,/OwTranslator.App;component/Themes/DarkTheme.xaml", UriKind.Absolute)
         });
     }
 

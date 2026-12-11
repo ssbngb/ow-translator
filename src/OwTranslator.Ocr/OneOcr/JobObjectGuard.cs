@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -9,9 +8,36 @@ namespace OwTranslator.Ocr.OneOcr;
 internal sealed class JobObjectGuard : IDisposable
 {
     private readonly SafeFileHandle job;
-    internal Process Process { get; }
+    private sealed class ProcessWaitHandle : WaitHandle
+    {
+        internal ProcessWaitHandle(nint handle) => SafeWaitHandle = new SafeWaitHandle(handle, ownsHandle: true);
+    }
 
-    private JobObjectGuard(SafeFileHandle job, Process process) => (this.job, Process) = (job, process);
+    private readonly WaitHandle process;
+    private readonly RegisteredWaitHandle exitRegistration;
+    private readonly TaskCompletionSource exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal int ProcessId { get; }
+
+    private JobObjectGuard(SafeFileHandle job, ProcessInfo info)
+    {
+        this.job = job;
+        ProcessId = info.ProcessId;
+        process = new ProcessWaitHandle(info.Process);
+        try
+        {
+            exitRegistration = ThreadPool.RegisterWaitForSingleObject(process,
+                (_, _) => exited.TrySetResult(), null, Timeout.Infinite, executeOnlyOnce: true);
+        }
+        catch { process.Dispose(); throw; }
+    }
+
+    internal async Task<int> WaitForExitAsync(CancellationToken ct)
+    {
+        await exited.Task.WaitAsync(ct).ConfigureAwait(false);
+        if (!GetExitCodeProcess(process.SafeWaitHandle, out int code))
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        return code;
+    }
 
     internal static JobObjectGuard Start(string appExe, string arguments)
     {
@@ -33,7 +59,7 @@ internal sealed class JobObjectGuard : IDisposable
 
     // The OS assigns the job atomically while creating the process. Even sudden parent exit
     // between CreateProcess and the first pipe connection cannot leave an orphan worker.
-    private static Process LaunchInJob(SafeFileHandle job, string path, string arguments)
+    private static ProcessInfo LaunchInJob(SafeFileHandle job, string path, string arguments)
     {
         nuint size = 0;
         InitializeProcThreadAttributeList(0, 1, 0, ref size);
@@ -53,9 +79,8 @@ internal sealed class JobObjectGuard : IDisposable
             const uint flags = 0x00080000 | 0x08000000; // EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW
             if (!CreateProcessW(path, command, 0, 0, false, flags, 0, null, ref startup, out var info))
                 throw new Win32Exception(Marshal.GetLastPInvokeError());
-            using var processHandle = new SafeFileHandle(info.Process, true);
             using var threadHandle = new SafeFileHandle(info.Thread, true);
-            return Process.GetProcessById(info.ProcessId);
+            return info;
         }
         finally
         {
@@ -69,7 +94,9 @@ internal sealed class JobObjectGuard : IDisposable
     public void Dispose()
     {
         job.Dispose();
-        Process.Dispose();
+        exitRegistration.Unregister(null);
+        exited.TrySetCanceled();
+        process.Dispose();
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -112,6 +139,8 @@ internal sealed class JobObjectGuard : IDisposable
     private static extern SafeFileHandle CreateJobObjectW(nint attributes, string? name);
     [DllImport("kernel32", SetLastError = true)]
     private static extern bool SetInformationJobObject(SafeFileHandle job, int kind, ref ExtendedLimits info, int size);
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(SafeWaitHandle process, out int exitCode);
     [DllImport("kernel32", SetLastError = true)]
     private static extern bool InitializeProcThreadAttributeList(nint list, int count, int flags, ref nuint size);
     [DllImport("kernel32", SetLastError = true)]

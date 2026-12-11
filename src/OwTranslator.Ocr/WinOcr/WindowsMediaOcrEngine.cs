@@ -13,7 +13,8 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
     private readonly TimeProvider clock;
     private readonly object sync = new();
     private bool busy;
-    private string[]? pendingLanguages;
+    private string[] languagePriority;
+    private bool pendingUpdate;
     private OcrEngineState state;
 
     public WindowsMediaOcrEngine(IEnumerable<string> languagePriority) : this(languagePriority, new WinRtOcrBackend()) { }
@@ -22,7 +23,8 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
     {
         this.backend = backend;
         this.clock = clock ?? TimeProvider.System;
-        ApplyLanguagePriority(languagePriority);
+        this.languagePriority = languagePriority.ToArray();
+        RefreshAvailableLanguages();
     }
 
     public void SetLanguagePriority(IEnumerable<string> languagePriority)
@@ -30,8 +32,20 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
         var requested = languagePriority.ToArray();
         lock (sync)
         {
-            if (busy) pendingLanguages = requested;
+            this.languagePriority = requested;
+            if (busy) pendingUpdate = true;
             else ApplyLanguagePriority(requested);
+        }
+    }
+
+    public void RefreshAvailableLanguages()
+    {
+        lock (sync)
+        {
+            // A native recognizer used by a frame stays alive until all its passes finish.
+            backend.RefreshAvailableLanguages();
+            if (busy) pendingUpdate = true;
+            else ApplyLanguagePriority(languagePriority);
         }
     }
 
@@ -44,8 +58,8 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
     }
 
     public IReadOnlyList<string> Languages { get; private set; } = [];
-    public int MaxImageDimension => backend.MaxImageDimension;
-    public IReadOnlyList<string> AvailableLanguages => backend.AvailableLanguages;
+    public int MaxImageDimension { get { lock (sync) return backend.MaxImageDimension; } }
+    public IReadOnlyList<string> AvailableLanguages { get { lock (sync) return backend.AvailableLanguages; } }
     public OcrEngineState State { get { lock (sync) return state; } }
 
     public async Task<IReadOnlyList<OcrLine>> RecognizeAsync(CaptureFrame frame, double scaleOverride = 0,
@@ -54,10 +68,12 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
         cancellationToken.ThrowIfCancellationRequested();
         if (!double.IsFinite(scaleOverride) || scaleOverride < 0)
             throw new ArgumentOutOfRangeException(nameof(scaleOverride));
+        int maxDimension;
         lock (sync)
         {
             if (busy || state != OcrEngineState.Ready) throw new OcrFrameDroppedException("Windows OCR is busy or unavailable.");
             busy = true;
+            maxDimension = backend.MaxImageDimension;
         }
         var nativeCancel = new CancellationTokenSource();
         Task? draining = null;
@@ -65,7 +81,7 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
         {
             using var deadline = new CancellationTokenSource(FrameTimeout, clock);
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, cancellationToken);
-            var work = Task.Run(() => ReadFrameAsync(frame, scaleOverride, nativeCancel.Token));
+            var work = Task.Run(() => ReadFrameAsync(frame, scaleOverride, maxDimension, nativeCancel.Token));
             try
             {
                 var lines = await work.WaitAsync(stop.Token).ConfigureAwait(false);
@@ -105,10 +121,10 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
                 if (state != OcrEngineState.OcrEngineStalled)
                 {
                     busy = false;
-                    if (pendingLanguages != null)
+                    if (pendingUpdate)
                     {
-                        ApplyLanguagePriority(pendingLanguages);
-                        pendingLanguages = null;
+                        ApplyLanguagePriority(languagePriority);
+                        pendingUpdate = false;
                     }
                 }
             }
@@ -122,11 +138,11 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
         finally { nativeCancel.Dispose(); }
     }
 
-    private async Task<IReadOnlyList<OcrLine>> ReadFrameAsync(CaptureFrame frame, double scaleOverride,
+    private async Task<IReadOnlyList<OcrLine>> ReadFrameAsync(CaptureFrame frame, double scaleOverride, int maxDimension,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        double limit = backend.MaxImageDimension / (double)Math.Max(frame.Width, frame.Height);
+        double limit = maxDimension / (double)Math.Max(frame.Width, frame.Height);
         double scale = Math.Min(scaleOverride == 0 ? 1.5 : scaleOverride, limit);
         var image = OcrImagePreprocessor.Resize(frame, scale);
         var fusion = new WindowsOcrLineFusion();

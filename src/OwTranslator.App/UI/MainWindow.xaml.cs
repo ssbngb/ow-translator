@@ -29,7 +29,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<GlossaryEntry> filteredGlossary = [];
     private GlobalHotkeyManager? hotkeys;
     private HwndSource? hwndSource;
-    private bool isExiting;
+    private volatile bool isExiting;
     private bool loadingControls;
     private bool shownTrayHint;
     private bool clearApiKeyRequested;
@@ -60,7 +60,7 @@ public partial class MainWindow : Window
 
         overlayWindow = new TranslationOverlayWindow(
             hwnd => host.SetOverlayHwnd(hwnd),
-            suspended => Dispatcher.BeginInvoke(() =>
+            suspended => QueueUi(() =>
             {
                 NoSpaceWarningBanner.Visibility = suspended ? Visibility.Visible : Visibility.Collapsed;
             }));
@@ -68,15 +68,15 @@ public partial class MainWindow : Window
         replyBarWindow = new ReplyBarWindow(host, () => overlayWindow.ComputeLayout().ReplyBar);
 
         tray = new TrayIconService(
-            onShowMain: () => Dispatcher.BeginInvoke(RestoreFromTray),
-            onTogglePause: () => Dispatcher.BeginInvoke(TogglePauseAction),
-            onToggleOverlay: () => Dispatcher.BeginInvoke(ToggleOverlayAction),
-            onOpenReply: () => Dispatcher.BeginInvoke(OpenReplyAction),
-            onExit: () => Dispatcher.BeginInvoke(ExitApplication));
+            onShowMain: () => QueueUi(RestoreFromTray),
+            onTogglePause: () => QueueUi(() => { if (host.Config.HasAcceptedPrivacyNotice) TogglePauseAction(); }),
+            onToggleOverlay: () => QueueUi(() => { if (host.Config.HasAcceptedPrivacyNotice) ToggleOverlayAction(); }),
+            onOpenReply: () => QueueUi(() => { if (host.Config.HasAcceptedPrivacyNotice) OpenReplyAction(); }),
+            onExit: () => QueueUi(ExitApplication));
 
-        host.StatusSnapshotChanged += status => Dispatcher.BeginInvoke(() => ApplyStatus(status));
-        host.VisibleLinesChanged += lines => Dispatcher.BeginInvoke(() => overlayWindow.UpdateMessages(lines));
-        host.SuggestedDisplayNameChanged += name => Dispatcher.BeginInvoke(() => ShowSuggestedName(name));
+        host.StatusSnapshotChanged += OnStatusChanged;
+        host.VisibleLinesChanged += OnVisibleLinesChanged;
+        host.SuggestedDisplayNameChanged += OnSuggestedDisplayNameChanged;
 
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
@@ -85,7 +85,22 @@ public partial class MainWindow : Window
         LoadConfigIntoControls(host.Config);
         RefreshGlossary();
         RefreshWindowsOcrLanguages();
+        if (host.StartupRecoveryNotice is { } recovery)
+        {
+            RecoveryNoticeText.Text = recovery;
+            RecoveryNoticeBanner.Visibility = Visibility.Visible;
+        }
         ApplyStatus(host.Status);
+    }
+
+    private void OnStatusChanged(RuntimeStatusSnapshot status) => QueueUi(() => ApplyStatus(status));
+    private void OnVisibleLinesChanged(IReadOnlyList<ChatMessage> lines) => QueueUi(() => overlayWindow.UpdateMessages(lines));
+    private void OnSuggestedDisplayNameChanged(string name) => QueueUi(() => ShowSuggestedName(name));
+
+    private void QueueUi(Action action)
+    {
+        if (isExiting || Dispatcher.HasShutdownStarted) return;
+        Dispatcher.BeginInvoke(() => { if (!isExiting) action(); });
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -111,14 +126,7 @@ public partial class MainWindow : Window
         if (!host.Config.HasAcceptedPrivacyNotice)
         {
             var notice = new PrivacyNoticeWindow { Owner = this };
-            notice.ShowDialog();
-            try
-            {
-                host.UpdateConfig(host.Config with { HasAcceptedPrivacyNotice = true });
-            }
-            catch { }
-
-            if (notice.ShouldLaunchCalibration)
+            if (HandlePrivacyDecision(notice.ShowDialog()) && notice.ShouldLaunchCalibration)
                 LaunchCalibration();
         }
         else if (HasActiveSelection(host.Config))
@@ -127,9 +135,22 @@ public partial class MainWindow : Window
         }
     }
 
+    internal bool HandlePrivacyDecision(bool? accepted)
+    {
+        if (isExiting) return false;
+        if (accepted == true)
+        {
+            if (TryApplyConfig(host.Config with { HasAcceptedPrivacyNotice = true }, null)) return true;
+            MessageBox.Show(this, FeedbackBannerText.Text, "未能保存隐私设置", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        ExitApplication();
+        return false;
+    }
+
     private nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
-        if (msg == GlobalHotkeyManager.WmHotkey && hotkeys != null && hotkeys.TryGetAction(wParam, out var action))
+        if (msg == GlobalHotkeyManager.WmHotkey && !isExiting && host.Config.HasAcceptedPrivacyNotice &&
+            hotkeys != null && hotkeys.TryGetAction(wParam, out var action))
         {
             handled = true;
             switch (action)
@@ -143,7 +164,7 @@ public partial class MainWindow : Window
         else if (msg == Win32WindowStyles.WmDisplayChange)
         {
             host.NotifyDisplayChanged();
-            overlayWindow.UpdateCaptureRect(host.CurrentCaptureRect);
+            overlayWindow.UpdateCaptureRect(host.CurrentCaptureRect, displayChanged: true);
         }
         return 0;
     }
@@ -170,12 +191,14 @@ public partial class MainWindow : Window
 
         toastTimer.Stop();
         overlayAutoSaveTimer.Stop();
+        host.StatusSnapshotChanged -= OnStatusChanged;
+        host.VisibleLinesChanged -= OnVisibleLinesChanged;
+        host.SuggestedDisplayNameChanged -= OnSuggestedDisplayNameChanged;
         hwndSource?.RemoveHook(WndProc);
         hotkeys?.Dispose();
         tray.Dispose();
         overlayWindow.Close();
         replyBarWindow.Close();
-        host.Dispose();
     }
 
     private void RestoreFromTray()
@@ -185,8 +208,9 @@ public partial class MainWindow : Window
         Activate();
     }
 
-    private void ExitApplication()
+    internal void ExitApplication()
     {
+        if (isExiting) return;
         isExiting = true;
         Close();
         Application.Current?.Shutdown();
@@ -382,7 +406,7 @@ public partial class MainWindow : Window
         OcrHealthStateText.Text = status.OcrState switch
         {
             OcrEngineState.Ready => "· 就绪",
-            OcrEngineState.Recovering => "· 重启中",
+            OcrEngineState.Recovering => "· 准备中",
             OcrEngineState.OcrEngineStalled => "· 卡死",
             OcrEngineState.OcrUnavailable => "· 不可用",
             _ => $"· {status.OcrState}"
@@ -630,6 +654,7 @@ public partial class MainWindow : Window
         try
         {
             var res = await host.SandboxTranslateAsync(input);
+            if (isExiting) return;
             if (res.Parsed == null)
             {
                 SandboxAccentBar.Background = new SolidColorBrush(isLight ? Color.FromRgb(230, 162, 0) : Color.FromRgb(255, 214, 10));
@@ -662,13 +687,14 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            if (isExiting) return;
             SandboxAccentBar.Background = new SolidColorBrush(isLight ? Color.FromRgb(215, 0, 21) : Color.FromRgb(255, 69, 58));
             SandboxResultText.Foreground = new SolidColorBrush(isLight ? Color.FromRgb(196, 30, 30) : Color.FromRgb(255, 180, 174));
             SandboxResultText.Text = $"试译失败：{ex.Message}";
         }
         finally
         {
-            SandboxRunButton.IsEnabled = true;
+            if (!isExiting) SandboxRunButton.IsEnabled = true;
         }
     }
 
@@ -744,19 +770,21 @@ public partial class MainWindow : Window
         try
         {
             bool ok = await host.TestConnectivityAsync();
+            if (isExiting) return;
             sw.Stop();
             ConnectivityResultText.Foreground = new SolidColorBrush(ok ? Color.FromRgb(48, 209, 88) : Color.FromRgb(255, 69, 58));
             ConnectivityResultText.Text = ok ? $"✓ 连通成功 ({sw.ElapsedMilliseconds} ms)" : $"✗ 探测失败 ({sw.ElapsedMilliseconds} ms)";
         }
         catch (Exception ex)
         {
+            if (isExiting) return;
             sw.Stop();
             ConnectivityResultText.Foreground = new SolidColorBrush(Color.FromRgb(255, 69, 58));
             ConnectivityResultText.Text = $"✗ {ex.Message}";
         }
         finally
         {
-            TestConnectivityBtn.IsEnabled = host.Config.TranslationMode != TranslationMode.LocalOnly;
+            if (!isExiting) TestConnectivityBtn.IsEnabled = host.Config.TranslationMode != TranslationMode.LocalOnly;
         }
     }
 
@@ -918,20 +946,20 @@ public partial class MainWindow : Window
         { ShowFeedback("淡出秒数需在 0–300 之间（0 为常驻）", isError: true); return; }
 
         var nextHotkeys = new HotkeySettings(HkReplyBox.Text.Trim(), HkCalibrateBox.Text.Trim(), HkPauseBox.Text.Trim(), HkOverlayBox.Text.Trim());
-        var effectiveHotkeys = host.Config.Hotkeys;
+        var effectiveHotkeys = nextHotkeys;
         string? hotkeyWarning = null;
 
-        if (nextHotkeys != host.Config.Hotkeys)
+        if (hotkeys != null && !hotkeys.IsFullyBound(nextHotkeys))
         {
-            if (hotkeys != null && !hotkeys.TryRebind(nextHotkeys, out string? hkError))
+            if (!hotkeys.TryRebind(nextHotkeys, out string? hkError))
             {
+                effectiveHotkeys = host.Config.Hotkeys;
                 HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 69, 58));
                 HotkeyStatusText.Text = $"✗ {hkError}";
                 hotkeyWarning = $"热键注册失败（{hkError}），已保留原热键";
             }
             else
             {
-                effectiveHotkeys = nextHotkeys;
                 HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(48, 209, 88));
                 HotkeyStatusText.Text = $"✓ 已绑定：{nextHotkeys.Reply} · {nextHotkeys.Calibrate} · {nextHotkeys.Pause} · {nextHotkeys.ToggleOverlay}";
             }
@@ -993,9 +1021,9 @@ public partial class MainWindow : Window
         var effectiveHotkeys = defaults.Hotkeys;
         string? hotkeyWarning = null;
 
-        if (defaults.Hotkeys != host.Config.Hotkeys)
+        if (hotkeys != null && !hotkeys.IsFullyBound(defaults.Hotkeys))
         {
-            if (hotkeys != null && !hotkeys.TryRebind(defaults.Hotkeys, out string? hkError))
+            if (!hotkeys.TryRebind(defaults.Hotkeys, out string? hkError))
             {
                 effectiveHotkeys = host.Config.Hotkeys;
                 HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 69, 58));
@@ -1020,7 +1048,7 @@ public partial class MainWindow : Window
             OverlayOpacity = defaults.OverlayOpacity,
             IdleFadeSeconds = defaults.IdleFadeSeconds,
             Hotkeys = effectiveHotkeys,
-            Filters = defaults.Filters
+            Filters = defaults.Filters with { DisplayName = host.Config.Filters.DisplayName }
         };
 
         if (hotkeyWarning != null)
@@ -1069,7 +1097,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            RedetectOneOcrBtn.IsEnabled = true;
+            if (!isExiting) RedetectOneOcrBtn.IsEnabled = true;
         }
     }
 
@@ -1085,6 +1113,19 @@ public partial class MainWindow : Window
         var installed = host.GetInstalledWindowsOcrLanguages();
         if (installed.Count == 0) InstalledLangsList.Items.Add("（未检测到可用语言包）");
         else foreach (string lang in installed) InstalledLangsList.Items.Add(lang);
+    }
+
+    private void RefreshWindowsOcrLanguages_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            host.RefreshWindowsOcrLanguages();
+            RefreshWindowsOcrLanguages();
+        }
+        catch (Exception ex)
+        {
+            ShowFeedback($"无法刷新 Windows OCR 语言包：{ex.Message}", isError: true);
+        }
     }
 
     private void MoveLangUp_Click(object sender, RoutedEventArgs e)
@@ -1152,9 +1193,15 @@ public partial class MainWindow : Window
         string dst = GlossaryTargetBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(src) || string.IsNullOrWhiteSpace(dst))
         { ShowFeedback("请填写完整的原文术语和目标译文", isError: true); return; }
-        var srcLang = Enum.Parse<DetectedLanguage>(GetSelectedTag(GlossarySrcLangCombo));
-        var dstLang = Enum.Parse<DetectedLanguage>(GetSelectedTag(GlossaryDstLangCombo));
-        host.UpsertGlossaryEntry(new GlossaryEntry(src, dst, srcLang, dstLang));
+        if (!Enum.TryParse<DetectedLanguage>(GetSelectedTag(GlossarySrcLangCombo), out var srcLang) ||
+            !Enum.TryParse<DetectedLanguage>(GetSelectedTag(GlossaryDstLangCombo), out var dstLang) || srcLang == dstLang)
+        { ShowFeedback("请选择两种不同的原文与目标语言", isError: true); return; }
+        try
+        {
+            host.UpsertGlossaryEntry(new GlossaryEntry(src, dst, srcLang, dstLang));
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.IO.IOException or UnauthorizedAccessException)
+        { ShowFeedback($"词条保存失败：{ex.Message}", isError: true); return; }
         RefreshGlossary();
         ShowFeedback($"词条「{src} → {dst}」已热生效");
     }
@@ -1163,11 +1210,15 @@ public partial class MainWindow : Window
     {
         if (GlossaryGrid.SelectedItem is not GlossaryEntry entry)
         { ShowFeedback("请先选中要删除的词条", isError: true); return; }
-        if (host.RemoveGlossaryEntry(entry.Source, entry.SourceLang, entry.TargetLang))
+        try
         {
-            RefreshGlossary();
-            ShowFeedback($"已删除词条「{entry.Source}」");
+            if (!host.RemoveGlossaryEntry(entry.Source, entry.SourceLang, entry.TargetLang))
+            { ShowFeedback("未找到要删除的词条", isError: true); return; }
         }
+        catch (Exception ex) when (ex is ArgumentException or System.IO.IOException or UnauthorizedAccessException)
+        { ShowFeedback($"词条删除失败：{ex.Message}", isError: true); return; }
+        RefreshGlossary();
+        ShowFeedback($"已删除词条「{entry.Source}」");
     }
 
     // ==================== HELPERS & ANIMATED TOAST ====================
@@ -1191,6 +1242,7 @@ public partial class MainWindow : Window
 
     private void ShowFeedback(string message, bool isError = false)
     {
+        if (isExiting) return;
         toastTimer.Stop();
         ToastDot.Fill = new SolidColorBrush(isError ? Color.FromRgb(255, 69, 58) : Color.FromRgb(48, 209, 88));
         FeedbackBannerText.Text = message;

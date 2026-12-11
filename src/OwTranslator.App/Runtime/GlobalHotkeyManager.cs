@@ -28,6 +28,7 @@ public sealed class GlobalHotkeyManager : IDisposable
     private readonly int ownerThread = Environment.CurrentManagedThreadId;
     private readonly HashSet<HotkeyChord> registered = [];
     private Dictionary<int, HotkeyAction> actions = [];
+    private HotkeySettings? boundSettings;
     private bool disposed;
 
     public GlobalHotkeyManager(nint hwnd) : this(hwnd, new Win32Registrar()) { }
@@ -88,6 +89,12 @@ public sealed class GlobalHotkeyManager : IDisposable
     // The ID belongs to the chord, so swapping actions needs no unregister/register gap.
     private static int Id(HotkeyChord chord) => 0x2000 + (int)((chord.Modifiers << 8) | chord.VirtualKey);
 
+    public bool IsFullyBound(HotkeySettings settings)
+    {
+        CheckThread();
+        return !disposed && boundSettings == settings;
+    }
+
     public bool TryRebind(HotkeySettings settings, out string? error)
     {
         CheckThread();
@@ -140,12 +147,14 @@ public sealed class GlobalHotkeyManager : IDisposable
                 else
                 {
                     actions.Remove(id);
+                    boundSettings = null;
                     error += $" Restoring hotkey 0x{id:X} failed ({restore}).";
                 }
             }
             return false;
         }
         actions = requested.ToDictionary(pair => Id(pair.Key), pair => pair.Value.Action);
+        boundSettings = settings;
         error = null;
         return true;
     }

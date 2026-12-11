@@ -29,10 +29,12 @@ public sealed class OcrPatrolTests : IDisposable
         public long DisplayGeneration => 0;
         public void NotifyDisplayChanged() { }
         internal CaptureStatus Status = CaptureStatus.Captured;
+        internal Action? DuringCapture;
         internal int Calls;
         public ScreenCaptureResult Capture(CaptureSelection selection, long generation, long epoch)
         {
             Calls++;
+            DuringCapture?.Invoke();
             if (Status != CaptureStatus.Captured) return new(Status);
             byte[] pixels = [248, 189, 56, 0, 248, 189, 56, 0, 248, 189, 56, 0, 248, 189, 56, 0];
             return new(Status, new(4, 1, 16, pixels, nowMs(), generation, epoch));
@@ -83,5 +85,13 @@ public sealed class OcrPatrolTests : IDisposable
     }
 
     private Task<OcrPatrolResult> Tick() => patrol.TickAsync(selection, new());
+    [Fact]
+    public async Task DesktopFailureFromAnInvalidatedSelectionDoesNotPauseNewSelection()
+    {
+        capturer.Status = CaptureStatus.DesktopUnavailable;
+        capturer.DuringCapture = () => pipeline.InvalidateCaptureGeneration();
+        Assert.Null((await Tick()).CaptureStatus);
+    }
+
     public void Dispose() { pipeline.Dispose(); gate.Dispose(); }
 }

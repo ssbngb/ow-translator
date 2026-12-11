@@ -5,7 +5,7 @@ using OwTranslator.Core.Pipeline;
 
 namespace OwTranslator.Ocr.OneOcr;
 
-public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable
+public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposable
 {
     private readonly Func<IWorkerProcess?> launch;
     private readonly Action markIncompatible;
@@ -16,11 +16,14 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable
     private readonly CancellationTokenSource lifetime = new();
     private volatile IWorkerProcess? worker;
     private Stream? pipe;
-    private volatile OcrEngineState state = OcrEngineState.Ready;
+    private volatile OcrEngineState state = OcrEngineState.Recovering;
+    private volatile bool needsStartup = true;
     private volatile string? lastFailure;
     private uint requestId;
     private bool previousFault, crashInSequence;
     private int disposed;
+    private readonly object disposeSync = new();
+    private Task? disposal;
 
     public OneOcrWorkerClient(string appExe, OneOcrRuntimeLocator? locator = null)
     {
@@ -48,6 +51,7 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable
     }
 
     public OcrEngineState State => state;
+    public bool NeedsStartup => needsStartup && disposed == 0;
     public int? WorkerProcessId => worker?.Id;
     public string? LastFailure => lastFailure;
 
@@ -146,6 +150,7 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable
     {
         while (pipe is null && state != OcrEngineState.OcrUnavailable)
         {
+            needsStartup = false;
             state = OcrEngineState.Recovering;
             try
             {
@@ -161,7 +166,7 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 StopWorker();
-                state = OcrEngineState.Ready;
+                needsStartup = true;
                 throw;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception
@@ -187,7 +192,7 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable
                 StopWorker();
                 if (ct.IsCancellationRequested)
                 {
-                    state = OcrEngineState.Ready;
+                    needsStartup = true;
                     ct.ThrowIfCancellationRequested();
                 }
                 lastFailure = timeout ? "OCR worker startup timed out." : DescribeFailure("OCR handshake", ex, exit);
@@ -274,7 +279,7 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable
     }
 
     private static bool IsConnectionFailure(Exception ex) =>
-        ex is OperationCanceledException or ObjectDisposedException or IOException or InvalidDataException or JsonException;
+        ex is OperationCanceledException or ObjectDisposedException or IOException or InvalidDataException or JsonException or Win32Exception;
 
     private void DropPipe()
     {
@@ -290,11 +295,18 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable
         old?.Dispose();
     }
 
-    public void Dispose()
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-        lifetime.Cancel();
-        slot.Wait();
+        lock (disposeSync) return new(disposal ??= StopAsync());
+    }
+
+    private async Task StopAsync()
+    {
+        Interlocked.Exchange(ref disposed, 1);
+        await lifetime.CancelAsync().ConfigureAwait(false);
+        await slot.WaitAsync().ConfigureAwait(false);
         try
         {
             StopWorker();

@@ -14,7 +14,8 @@ public sealed record ReplyBarSnapshot(long SessionId, ReplyBarState State, Foreg
 }
 
 public sealed class ReplyBarController(ITranslator translator, IReplyClipboard clipboard, IForegroundWindowService foreground,
-    Func<long> policyGeneration, Action<string, long> recordCopiedReply, Func<long> nowMs, TimeProvider clock) : IDisposable
+    Func<long> policyGeneration, Action<string, long> recordCopiedReply, Func<long> nowMs, TimeProvider clock,
+    Action<Action>? dispatchNotification = null) : IDisposable
 {
     private readonly object sync = new();
     private ReplyBarState state;
@@ -190,13 +191,14 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
 
     public void CancelByEsc() => Close(null, external: false);
     public void OnExternalDeactivate() => Close(null, external: true);
+    internal void OnExternalDeactivate(long expectedSession) => Close(null, external: true, expectedSession);
 
-    private void Close(long? toastSession, bool external)
+    private void Close(long? toastSession, bool external, long? expectedSession = null)
     {
         CancellationTokenSource? old;
         lock (sync)
         {
-            if (disposed || state == ReplyBarState.Hidden ||
+            if (disposed || expectedSession.HasValue && session != expectedSession || state == ReplyBarState.Hidden ||
                 (toastSession.HasValue && (session != toastSession || state != ReplyBarState.CopiedToast))) return;
             old = RenewSession(open: false);
             state = ReplyBarState.Hidden;
@@ -236,7 +238,12 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
         finally { source.Dispose(); }
     }
 
-    private void Publish() => StateChanged?.Invoke(Snapshot);
+    private void Publish()
+    {
+        var snapshot = Snapshot;
+        if (dispatchNotification == null) StateChanged?.Invoke(snapshot);
+        else dispatchNotification(() => StateChanged?.Invoke(snapshot));
+    }
 
     public void Dispose()
     {

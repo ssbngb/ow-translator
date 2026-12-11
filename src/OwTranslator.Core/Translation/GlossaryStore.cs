@@ -17,16 +17,31 @@ public sealed class GlossaryStore
     public GlossaryStore(string? path = null)
     {
         this.path = path is null ? null : Path.GetFullPath(path);
-        if (this.path is not null && File.Exists(this.path))
+        snapshot = BuiltIn.Value;
+        if (this.path is null) return;
+        try
         {
             using var stream = File.OpenRead(this.path);
             var saved = JsonSerializer.Deserialize<GlossaryEntry[]>(stream) ?? throw new JsonException("Invalid glossary.");
-            foreach (var entry in saved) Validate(entry);
+            HashSet<GlossaryEngine.Key> keys = [];
+            foreach (var entry in saved)
+            {
+                Validate(entry);
+                if (!keys.Add(GlossaryEngine.GetKey(entry.Source, entry.SourceLang, entry.TargetLang)))
+                    throw new JsonException("Duplicate glossary entry.");
+            }
             snapshot = new GlossaryEngine(saved);
         }
-        else snapshot = BuiltIn.Value;
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        {
+            string backup = AtomicJsonFile.Quarantine(this.path);
+            RecoveryNotice = $"自定义词典损坏，已备份为 {backup}，并恢复内置词典。";
+        }
     }
 
+    public string? RecoveryNotice { get; }
     public GlossaryEngine Snapshot => Volatile.Read(ref snapshot);
 
     public void Upsert(GlossaryEntry entry)
@@ -61,6 +76,7 @@ public sealed class GlossaryStore
 
     private static void Validate(GlossaryEntry entry)
     {
+        ArgumentNullException.ThrowIfNull(entry);
         ArgumentException.ThrowIfNullOrWhiteSpace(entry.Source);
         ArgumentException.ThrowIfNullOrWhiteSpace(entry.Translation);
         if (entry.SourceLang == entry.TargetLang || !Languages.Contains(entry.SourceLang) || !Languages.Contains(entry.TargetLang))

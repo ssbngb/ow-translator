@@ -31,8 +31,7 @@ public static class OneOcrWorkerHost
         SetErrorMode(0x0001 | 0x0002 | 0x8000);
         OneOcrNativeEngine engine;
         try { engine = new(runtime); }
-        catch (Exception ex) when (IsNativeBindingFailure(ex)) { return NativeFailureExit; }
-        catch (Exception) { return InitializationFailureExit; }
+        catch (Exception ex) { return InitializationExitCode(ex); }
         using (engine)
         {
             try { return await ListenAsync(args[1], engine.Recognize, CancellationToken.None).ConfigureAwait(false); }
@@ -74,6 +73,9 @@ public static class OneOcrWorkerHost
     private static bool IsNativeBindingFailure(Exception ex) =>
         ex is EntryPointNotFoundException or DllNotFoundException or BadImageFormatException or
             MarshalDirectiveException or AccessViolationException or SEHException;
+
+    internal static int InitializationExitCode(Exception ex) =>
+        IsNativeBindingFailure(ex) || ex is OneOcrNativeStatusException ? NativeFailureExit : InitializationFailureExit;
 
     [DllImport("kernel32")]
     private static extern uint SetErrorMode(uint mode);

@@ -66,21 +66,25 @@ internal sealed class WindowsOcrLineFusion
     {
         var prefix = ChatLinePrefixRecognizer.Recognize(text);
         int score = prefix.Kind is ChatLinePrefixKind.Player or ChatLinePrefixKind.System or ChatLinePrefixKind.VoiceWheel ? 4 : 0;
-        bool hangul = false, kana = false, han = false, inLatinWord = false;
-        int latinWords = 0;
+        bool hangul = false, inLatinWord = false;
+        int latinWords = 0, hanCount = 0, kanaCount = 0;
         foreach (var rune in prefix.Body.Normalize(NormalizationForm.FormKC).EnumerateRunes())
         {
             int c = rune.Value;
             hangul |= LanguageDetector.IsHangul(c);
-            kana |= LanguageDetector.IsKana(c);
-            han |= LanguageDetector.IsHan(c);
+            if (LanguageDetector.IsKana(c)) kanaCount++;
+            if (LanguageDetector.IsHan(c)) hanCount++;
             bool latin = Rune.IsLetter(rune) && LanguageDetector.IsLatin(c);
             if (latin && !inLatinWord) latinWords++;
             inLatinWord = latin;
             if (c == Rune.ReplacementChar.Value) score -= 3;
         }
         if (hangul) score += 3;
+        bool kana = kanaCount > 1 || kanaCount == 1 && (hanCount > 0 || latinWords == 0);
         if (kana) score += 3;
+        // A lone Han stroke in Latin text commonly comes from a misread I or l.
+        // A short standalone CJK reply still supplies script evidence.
+        bool han = hanCount > 1 || (hanCount == 1 && latinWords == 0);
         if (han) score += 3;
         score += Math.Min(latinWords, 2);
         string primary = language.Split('-')[0].ToLowerInvariant();

@@ -5,6 +5,8 @@ using Microsoft.Win32.SafeHandles;
 
 namespace OwTranslator.Ocr.Capture;
 
+internal sealed class WindowStackChangedException : Exception;
+
 public sealed class Win32WindowMonitor : IWindowMonitor
 {
     public DesktopCaptureState ReadState(CaptureSelection selection)
@@ -26,19 +28,18 @@ public sealed class Win32WindowMonitor : IWindowMonitor
             visible = IsWindowVisible(game) && !IsCloaked(game);
             if (identified && !minimized && visible)
             {
-                if (!GetClientRect(game, out var bounds)) throw LastError();
+                if (!GetClientRect(game, out var bounds)) throw WindowError(game);
                 Point origin = new();
-                if (!ClientToScreen(game, ref origin)) throw LastError();
+                if (!ClientToScreen(game, ref origin)) throw WindowError(game);
                 client = new(origin.X, origin.Y, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top);
                 var visited = new HashSet<nint> { game };
-                for (nint hwnd = GetWindow(game, 3 /* GW_HWNDPREV */); hwnd != 0; hwnd = GetWindow(hwnd, 3))
+                for (nint hwnd = GetPreviousWindow(game); hwnd != 0; hwnd = GetPreviousWindow(hwnd))
                 {
                     if (!visited.Add(hwnd) || visited.Count > 4096)
-                        throw new Win32Exception("Window stacking order changed during the guard.");
+                        throw new WindowStackChangedException();
                     if (hwnd != selection.ReplyBarWindow && hwnd != selection.TranslationOverlayWindow)
                         AddVisibleWindow(windows, hwnd);
                 }
-                if (Marshal.GetLastPInvokeError() != 0) throw LastError();
             }
         }
         var monitors = GetSystemMetrics(80 /* SM_CMONITORS */) > 1 ? ReadMonitors() : null;
@@ -77,9 +78,9 @@ public sealed class Win32WindowMonitor : IWindowMonitor
     {
         if (hwnd == 0 || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
         if (IsCloaked(hwnd)) return;
-        if (!GetWindowRect(hwnd, out var bounds)) throw LastError();
+        if (!GetWindowRect(hwnd, out var bounds)) throw WindowError(hwnd);
         int style = GetWindowLong(hwnd, -20 /* GWL_EXSTYLE */);
-        if (style == 0 && Marshal.GetLastPInvokeError() != 0) throw LastError();
+        if (style == 0 && Marshal.GetLastPInvokeError() != 0) throw WindowError(hwnd);
         byte alpha = 255;
         uint flags = 0;
         bool queried = (style & CaptureWindow.LayeredStyle) != 0 &&
@@ -89,6 +90,25 @@ public sealed class Win32WindowMonitor : IWindowMonitor
     }
 
     private static Win32Exception LastError() => new(Marshal.GetLastPInvokeError());
+
+    internal static nint GetPreviousWindow(nint hwnd)
+    {
+        nint previous = GetWindow(hwnd, 3 /* GW_HWNDPREV */);
+        if (previous == 0)
+        {
+            int error = Marshal.GetLastPInvokeError();
+            if (error == 1400 || !IsWindow(hwnd)) throw new WindowStackChangedException();
+            if (error != 0) throw new Win32Exception(error);
+        }
+        return previous;
+    }
+
+    private static Exception WindowError(nint hwnd)
+    {
+        int error = Marshal.GetLastPInvokeError();
+        return error == 1400 /* ERROR_INVALID_WINDOW_HANDLE */ || !IsWindow(hwnd)
+            ? new WindowStackChangedException() : new Win32Exception(error);
+    }
 
     private static bool IsCloaked(nint hwnd) =>
         DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, out int cloaked, sizeof(int)) == 0 && cloaked != 0;
@@ -106,6 +126,7 @@ public sealed class Win32WindowMonitor : IWindowMonitor
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool EnumDisplayMonitors(nint dc, nint clip, MonitorCallback callback, nint data);
     [DllImport("user32.dll")] private static extern bool IsIconic(nint hwnd);
+    [DllImport("user32.dll")] private static extern bool IsWindow(nint hwnd);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);
     [DllImport("user32.dll", SetLastError = true)] private static extern nint GetWindow(nint hwnd, uint command);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool GetClientRect(nint hwnd, out NativeRect rect);

@@ -6,6 +6,95 @@ namespace OwTranslator.Core.Tests;
 
 public sealed class ConfigStoreTests
 {
+    [Theory]
+    [InlineData(ProxyMode.Direct)]
+    [InlineData(ProxyMode.System)]
+    [InlineData(ProxyMode.Http)]
+    [InlineData(ProxyMode.Socks5)]
+    public void CredentialBearingProxyCannotBeSavedAndLegacyFileIsSanitized(ProxyMode mode)
+    {
+        string folder = Directory.CreateTempSubdirectory().FullName;
+        string path = Path.Combine(folder, "config.json");
+        string scheme = mode == ProxyMode.Socks5 ? "socks5" : "http";
+        string uri = $"{scheme}://name:private-password@localhost:8080/";
+        try
+        {
+            var store = new ConfigStore(path);
+            Assert.Throws<ArgumentException>(() => store.Save(new() { Proxy = new(mode, new Uri(uri)) }));
+            Assert.False(File.Exists(path));
+            File.WriteAllText(path, $$"""{"Proxy":{"Mode":{{(int)mode}},"Address":"{{uri}}"},"MaxVisibleLines":4}""");
+            var config = store.Load();
+            Assert.NotNull(store.RecoveryNotice);
+            Assert.Equal(4, config.MaxVisibleLines);
+            Assert.Equal(mode, config.Proxy.Mode);
+            Assert.Equal($"{scheme}://localhost:8080/", config.Proxy.Address!.AbsoluteUri);
+            Assert.DoesNotContain("private-password", File.ReadAllText(path));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("{")]
+    [InlineData("null")]
+    [InlineData("""{"Hotkeys":null}""")]
+    [InlineData("""{"Filters":null}""")]
+    [InlineData("""{"TranslationMode":999}""")]
+    public void UnreadableSettingsPreserveOriginalAndUseDefaults(string bad)
+    {
+        string folder = Directory.CreateTempSubdirectory().FullName;
+        string path = Path.Combine(folder, "config.json");
+        try
+        {
+            File.WriteAllText(path, bad);
+            var store = new ConfigStore(path);
+            Assert.Equal(TranslationMode.Free, store.Load().TranslationMode);
+            Assert.NotNull(store.RecoveryNotice);
+            Assert.Equal(bad, File.ReadAllText(Assert.Single(Directory.GetFiles(folder, "config.json.corrupt-*"))));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("%%%")]
+    [InlineData("bm90IGEgd2luZG93cyBjcmVkZW50aWFs")]
+    public void LostDpapiKeyRetainsSettingsAndAllowsReplacement(string encrypted)
+    {
+        string folder = Directory.CreateTempSubdirectory().FullName;
+        string path = Path.Combine(folder, "config.json");
+        try
+        {
+            File.WriteAllText(path, $$"""{"MaxVisibleLines":4,"Model":"custom-model","ProtectedApiKey":"{{encrypted}}"}""");
+            var store = new ConfigStore(path);
+            var config = store.Load();
+            Assert.Equal((4, "custom-model", ""), (config.MaxVisibleLines, config.Model, config.ApiKey));
+            Assert.Contains("API Key", store.RecoveryNotice);
+            Assert.Contains(encrypted, File.ReadAllText(path));
+            store.Save(config with { ApiKey = "replacement" });
+            Assert.Equal("replacement", store.Load().ApiKey);
+            Assert.Null(store.RecoveryNotice);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public void DisabledMalformedLegacyAddressCannotRetainCredentials()
+    {
+        string folder = Directory.CreateTempSubdirectory().FullName;
+        string path = Path.Combine(folder, "config.json");
+        try
+        {
+            const string malformed = "user:private-password@proxy";
+            var store = new ConfigStore(path);
+            Assert.Throws<ArgumentException>(() => store.Save(new() { Proxy = new(ProxyMode.Direct, new Uri(malformed)) }));
+            File.WriteAllText(path, $$"""{"Proxy":{"Mode":0,"Address":"{{malformed}}"},"MaxVisibleLines":4}""");
+            var loaded = store.Load();
+            Assert.Null(loaded.Proxy.Address);
+            Assert.Equal(4, loaded.MaxVisibleLines);
+            Assert.DoesNotContain("private-password", File.ReadAllText(path));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     [Fact]
     public void NewAndOlderFilesReceiveDefaultsAndSavedCredentialsRoundTripWithDpapi()
     {

@@ -9,6 +9,7 @@ public interface IWinRtOcrBackend
 {
     int MaxImageDimension { get; }
     IReadOnlyList<string> AvailableLanguages { get; }
+    void RefreshAvailableLanguages() { }
     string? ResolveLanguage(string configuredTag) =>
         AvailableLanguages.FirstOrDefault(tag => tag.Equals(configuredTag, StringComparison.OrdinalIgnoreCase));
 

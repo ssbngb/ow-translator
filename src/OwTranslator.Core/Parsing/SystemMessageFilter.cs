@@ -8,6 +8,10 @@ public static partial class SystemMessageFilter
     private const string Actor = @"(?:\[[^\[\]\r\n]+\]|[^\s\[\]():：]+)";
     private const string Target = @"(?<hero>[\p{L}\p{N}][\p{L}\p{N}\p{M}\p{Pd}.:：'’・ ·]*?)";
     private const string Ending = @"[.!。！]?\z";
+    private const string PreviousHero = @"[\p{L}\p{N}][\p{L}\p{N}\p{M}\p{Pd}.:：'’・ ·]*";
+    private const string ChinesePrevious = @"(?:\s*[（(]\s*原[为為]\s*[:：]?\s*" + PreviousHero + @"\s*[）)])?";
+    private const string KoreanPrevious = @"(?:\s*[（(]\s*이전\s*[:：]\s*" + PreviousHero + @"\s*[）)])?";
+    private const string JapanesePrevious = @"(?:\s*[（(]\s*変更前\s*[:：]\s*" + PreviousHero + @"\s*[）)])?";
     private const RegexOptions IgnoreCase = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
 
     [GeneratedRegex("^" + Actor + @"\s+(?:has\s+)?(?:joined|left|entered|exited)\s+(?:the\s+)?" +
@@ -33,17 +37,18 @@ public static partial class SystemMessageFilter
     private static partial Regex EnglishHeroChange();
 
     [GeneratedRegex("^" + Actor + @"\s*(?:切[换換](?:[为為]了?|成了?|至)|更[换換]了?英雄(?:[为為]|成|至)?|[变變]更英雄(?:[为為]|至))\s*" +
-        Target + Ending)]
+        Target + ChinesePrevious + Ending)]
     private static partial Regex ChineseHeroChange();
 
     [GeneratedRegex("^" + Actor + @"\s*(?:님[이가]?|[이가])?\s*(?:영웅을\s*)?" +
-        Target + @"(?:으)?로\s*(?:영웅을\s*)?변경(?:했습니다|하였습니다|함)" + Ending)]
+        Target + @"(?:으)?로\s*(?:영웅을\s*)?변경(?:했습니다|하였습니다|함)" + KoreanPrevious + Ending)]
     private static partial Regex KoreanHeroChange();
 
-    [GeneratedRegex("^" + Actor + @"\s*[がは]\s*(?:ヒーローを)?" + Target + @"に変更しました" + Ending)]
+    [GeneratedRegex("^" + Actor + @"\s*[がは]\s*(?:ヒーローを)?" + Target + @"に変更しました" + JapanesePrevious + Ending)]
     private static partial Regex JapaneseHeroChange();
 
-    [GeneratedRegex("^" + Actor + @"\s*(?:영웅을\s*변경|に変更しました)\s+" + Target + Ending)]
+    [GeneratedRegex("^" + Actor + @"\s*(?:영웅을\s*변경\s+" + Target + KoreanPrevious +
+        @"|に変更しました\s+" + Target + JapanesePrevious + ")" + Ending)]
     private static partial Regex HeroAfterVerb();
 
     public static bool IsCompleteSystemEvent(string text)

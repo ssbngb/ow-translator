@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ui="clr-namespace:OwTranslator.App.UI"
         Title="OW Translator"
-        Icon="pack://application:,,,/Resources/app.ico"
+        Icon="pack://application:,,,/OwTranslator.App;component/Resources/app.ico"
         Width="980"
         Height="680"
         MinWidth="880"
@@ -96,6 +96,10 @@
                         <TextBlock Text="现在使用" Style="{StaticResource LargePageTitle}" />
 
                         <!-- Conditional Alerts -->
+                        <Border x:Name="RecoveryNoticeBanner" Visibility="Collapsed" Margin="0,0,0,14" Padding="14,10" CornerRadius="12"
+                                Background="{DynamicResource BannerDemoBgBrush}" BorderBrush="{DynamicResource BannerDemoBorderBrush}" BorderThickness="1">
+                            <TextBlock x:Name="RecoveryNoticeText" Foreground="{DynamicResource BannerDemoTextBrush}" TextWrapping="Wrap" />
+                        </Border>
                         <Border x:Name="DemoWarningBanner" Visibility="Collapsed" Margin="0,0,0,14" Padding="14,10" CornerRadius="12"
                                 Background="{DynamicResource BannerDemoBgBrush}" BorderBrush="{DynamicResource BannerDemoBorderBrush}" BorderThickness="1">
                             <TextBlock Foreground="{DynamicResource BannerDemoTextBrush}" FontSize="12.5" FontWeight="Medium" TextWrapping="Wrap"
@@ -621,7 +625,10 @@
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0">
-                                        <TextBlock Text="本机已装 Windows OCR 语言包" Style="{StaticResource FieldLabel}" />
+                                        <DockPanel>
+                                            <Button DockPanel.Dock="Right" HorizontalAlignment="Right" Style="{StaticResource SecondaryButton}" Content="刷新" Padding="10,4" Click="RefreshWindowsOcrLanguages_Click" />
+                                            <TextBlock Text="本机已装 Windows OCR 语言包" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" />
+                                        </DockPanel>
                                         <ListBox x:Name="InstalledLangsList" Height="92" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="2">
@@ -683,8 +690,8 @@
                                         <ComboBoxItem Content="韩" Tag="Korean" />
                                         <ComboBoxItem Content="日" Tag="Japanese" />
                                     </ComboBox>
-                                    <Button Grid.Column="8" Style="{StaticResource PrimaryButton}" Content="保存" Padding="12,7" FontSize="12.5" Click="SaveGlossaryEntry_Click" />
-                                    <Button Grid.Column="10" Style="{StaticResource DangerButton}" Content="删除" Padding="10,7" FontSize="12.5" Click="DeleteGlossaryEntry_Click" />
+                                    <Button x:Name="SaveGlossaryEntryButton" Grid.Column="8" Style="{StaticResource PrimaryButton}" Content="保存" Padding="12,7" FontSize="12.5" Click="SaveGlossaryEntry_Click" />
+                                    <Button x:Name="DeleteGlossaryEntryButton" Grid.Column="10" Style="{StaticResource DangerButton}" Content="删除" Padding="10,7" FontSize="12.5" Click="DeleteGlossaryEntry_Click" />
                                 </Grid>
 
                                 <DataGrid x:Name="GlossaryGrid" Height="230" SelectionChanged="GlossaryGrid_SelectionChanged">

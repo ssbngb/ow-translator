@@ -9,8 +9,8 @@
         ShowInTaskbar="False"
         Topmost="True"
         ResizeMode="NoResize"
-        Width="504"
-        Height="104">
+        Width="{x:Static ui:ReplyBarWindow.PreferredWidthDip}"
+        Height="{x:Static ui:ReplyBarWindow.PreferredHeightDip}">
     <Border x:Name="CardRoot" Margin="8" CornerRadius="14" Background="{DynamicResource ReplyBarBgBrush}"
             BorderBrush="{DynamicResource ReplyBarBorderBrush}" BorderThickness="1"
             RenderTransformOrigin="0.5,0.5">

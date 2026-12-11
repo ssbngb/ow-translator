@@ -13,7 +13,8 @@
         Focusable="False"
         IsHitTestVisible="False">
     <Grid x:Name="RootGrid" VerticalAlignment="Bottom">
-        <ScrollViewer VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+        <ScrollViewer x:Name="LinesScroll" VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled" Focusable="False"
+                      ScrollChanged="LinesScroll_ScrollChanged">
             <ItemsControl x:Name="LinesList" Focusable="False">
                 <ItemsControl.ItemTemplate>
                     <DataTemplate>

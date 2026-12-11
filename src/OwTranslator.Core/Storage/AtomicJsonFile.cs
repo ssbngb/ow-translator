@@ -6,6 +6,13 @@ internal static class AtomicJsonFile
 {
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
+    internal static string Quarantine(string path)
+    {
+        string backup = $"{path}.corrupt-{DateTime.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid():N}";
+        File.Move(path, backup);
+        return Path.GetFileName(backup);
+    }
+
     internal static void Write<T>(string path, T value)
     {
         string directory = Path.GetDirectoryName(Path.GetFullPath(path))!;

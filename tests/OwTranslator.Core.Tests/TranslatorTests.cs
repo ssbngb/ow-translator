@@ -122,7 +122,7 @@ public sealed class TranslatorTests
     [Fact]
     public async Task HotGlossaryChangeInvalidatesL1AndDamagedPlaceholdersUseNextLane()
     {
-        int edgePosts = 0, memoryGets = 0;
+        int edgePosts = 0, memoryGets = 0, originalRetries = 0;
         var store = new GlossaryStore();
         using var gate = new PolicyGate(new AppConfig(), (_, _) => new Handler(async (req, ct) =>
         {
@@ -135,7 +135,9 @@ public sealed class TranslatorTests
                 return Reply("""{"responseData":{"translatedText":"请用⟪OW0⟫"},"responseStatus":200}""");
             }
             edgePosts++;
-            Assert.Contains("⟪OW0⟫", Uri.UnescapeDataString(await req.Content!.ReadAsStringAsync(ct)));
+            var fields = System.Web.HttpUtility.ParseQueryString(await req.Content!.ReadAsStringAsync(ct));
+            if (fields["text"] == "please use shatter") originalRetries++;
+            else Assert.Equal("please use ⟪OW0⟫", fields["text"]);
             return Reply("""[{"translations":[{"text":"请用OW0"}]}]""");
         }));
         var hybrid = new HybridTranslator(gate, store);
@@ -147,7 +149,36 @@ public sealed class TranslatorTests
         Assert.Equal(1, memoryGets);
         store.Upsert(new("shatter", "裂地击", DetectedLanguage.English, DetectedLanguage.Chinese));
         Assert.Equal("请用裂地击", (await Run())!.Text);
-        Assert.Equal((2, 2), (edgePosts, memoryGets));
+        Assert.Equal((4, 2, 2), (edgePosts, memoryGets, originalRetries));
+    }
+
+    [Theory]
+    [InlineData(400, true)]
+    [InlineData(600, false)]
+    public async Task RawTextRetrySharesDeadlineAndCachesOnlyTheAcceptedTranslation(int retryMs, bool succeeds)
+    {
+        var clock = new DelayedTimerClock();
+        List<string> texts = [];
+        using var gate = new PolicyGate(new(), (_, _) => new Handler(async (req, ct) =>
+        {
+            Assert.Equal("cn.bing.com", req.RequestUri!.Host);
+            if (req.Method == HttpMethod.Get) return Reply(Page());
+            var fields = System.Web.HttpUtility.ParseQueryString(await req.Content!.ReadAsStringAsync(ct));
+            texts.Add(fields["text"]!);
+            clock.Elapse(TimeSpan.FromMilliseconds(texts.Count == 1 ? 450 : retryMs));
+            return Reply(texts.Count == 1 ? """[{"translations":[{"text":"OW0"}]}]"""
+                : """[{"translations":[{"text":"请使用裂地猛击"}]}]""");
+        }), timeProvider: clock);
+        var hybrid = new HybridTranslator(gate, new GlossaryStore(), clock);
+        var request = Request(gate, "please use shatter");
+        var result = await hybrid.TranslateAsync(request, TimeSpan.FromSeconds(1), default);
+        if (succeeds)
+        {
+            Assert.Equal(new TranslationResult("请使用裂地猛击", ProviderId.EdgeFree), result);
+            Assert.Equal(result, await hybrid.TranslateAsync(request, TimeSpan.FromSeconds(1), default));
+        }
+        else Assert.Null(result);
+        Assert.Equal(new[] { "please use ⟪OW0⟫", "please use shatter" }, texts);
     }
 
     [Fact]
@@ -195,7 +226,7 @@ public sealed class TranslatorTests
         clock.Advance(TimeSpan.FromMilliseconds(1));
         await Translate(3);
         Assert.Equal(2, gets);
-        gate.UpdatePolicy(config);
+        gate.UpdatePolicy(config with { EnableGoogleFallback = true });
         await Translate(4);
         Assert.Equal((3, 4), (gets, posts));
     }
@@ -215,7 +246,7 @@ public sealed class TranslatorTests
     [InlineData("challenge with HTTP 200", 3)]
     [InlineData("forbidden", 6)]
     [InlineData("unauthorized", 6)]
-    [InlineData("broken placeholder", 3)]
+    [InlineData("broken placeholder", 6)]
     [InlineData("empty", 3)]
     public async Task BingProtocolFailureFallsBackAndOpensCircuit(string fault, int expectedPosts)
     {
@@ -267,7 +298,7 @@ public sealed class TranslatorTests
         hybrid.ProviderObserved += events.Add;
         for (int i = 0; i < 4; i++)
             Assert.Null(await hybrid.TranslateAsync(Request(gate, "please use shatter"), TimeSpan.FromSeconds(3), default));
-        Assert.Equal(expectedPosts == 0 ? 3 : expectedPosts == 6 ? 6 : 1, gets);
+        Assert.Equal(expectedPosts == 0 ? 3 : fault is "forbidden" or "unauthorized" ? 6 : 1, gets);
         Assert.Equal(expectedPosts, posts);
         Assert.Equal(new[] { ProviderOutcome.Failed, ProviderOutcome.Failed, ProviderOutcome.CoolingDown, ProviderOutcome.CoolingDown },
             events.Where(e => e.Provider == ProviderId.EdgeFree).Select(e => e.Outcome));

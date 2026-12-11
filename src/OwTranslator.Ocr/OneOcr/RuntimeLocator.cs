@@ -122,9 +122,14 @@ public sealed class OneOcrRuntimeLocator
             foreach (var package in packages.OrderByDescending(p => new Version(p.Id.Version.Major,
                          p.Id.Version.Minor, p.Id.Version.Build, p.Id.Version.Revision)))
             {
-                var v = package.Id.Version;
-                if (FindRuntimeDirectory(package.InstalledLocation.Path) is { } installed)
-                    return (installed, $"{v.Major}.{v.Minor}.{v.Build}.{v.Revision}");
+                try
+                {
+                    var v = package.Id.Version;
+                    if (FindRuntimeDirectory(package.InstalledLocation.Path) is { } installed)
+                        return (installed, $"{v.Major}.{v.Minor}.{v.Build}.{v.Revision}");
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException
+                    or System.Runtime.InteropServices.COMException) { /* Try the next registered version. */ }
             }
         }
         catch (Exception e) when (e is UnauthorizedAccessException or System.Runtime.InteropServices.COMException or IOException
@@ -133,13 +138,26 @@ public sealed class OneOcrRuntimeLocator
             // Some unpackaged hosts cannot enumerate the package catalog.
         }
         string apps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
-        var candidates = Directory.GetDirectories(apps, "Microsoft.ScreenSketch_*_x64__8wekyb3d8bbwe")
+        return FindWindowsAppsRuntime(apps) ??
+            throw new FileNotFoundException("No complete OneOCR runtime was found in Snipping Tool or runtimes/oneocr.");
+    }
+
+    internal static (string Source, string Version)? FindWindowsAppsRuntime(string apps)
+    {
+        string[] directories;
+        try
+        {
+            directories = Directory.GetDirectories(apps, "Microsoft.ScreenSketch_*_x64__8wekyb3d8bbwe",
+                new EnumerationOptions { IgnoreInaccessible = true });
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException) { return null; }
+        var candidates = directories
             .Select(path => (Path: path, Version: Version.TryParse(Path.GetFileName(path).Split('_')[1], out var v) ? v : null))
             .Where(x => x.Version != null).OrderByDescending(x => x.Version);
         foreach (var candidate in candidates)
             if (FindRuntimeDirectory(candidate.Path) is { } dir)
                 return (dir, candidate.Version!.ToString());
-        throw new FileNotFoundException("No complete OneOCR runtime was found in Snipping Tool or runtimes/oneocr.");
+        return null;
     }
 
     private static bool Complete(string dir) => RuntimeFiles.All(name => File.Exists(Path.Combine(dir, name)));
@@ -148,9 +166,17 @@ public sealed class OneOcrRuntimeLocator
     {
         string preferred = Path.Combine(package, "SnippingTool");
         if (Complete(preferred)) return preferred;
-        return Directory.EnumerateFiles(package, RuntimeFiles[0], SearchOption.AllDirectories)
-            .Order(StringComparer.OrdinalIgnoreCase).Select(Path.GetDirectoryName)
-            .FirstOrDefault(dir => dir != null && Complete(dir));
+        try
+        {
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint
+            };
+            return Directory.EnumerateFiles(package, RuntimeFiles[0], options)
+                .Order(StringComparer.OrdinalIgnoreCase).Select(Path.GetDirectoryName)
+                .FirstOrDefault(dir => dir != null && Complete(dir));
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException) { return null; }
     }
 
     private static string FingerprintOf(string dir)

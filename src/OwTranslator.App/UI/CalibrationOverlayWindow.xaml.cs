@@ -13,6 +13,7 @@ namespace OwTranslator.App.UI;
 public partial class CalibrationOverlayWindow : Window
 {
     private readonly AppRuntimeHost host;
+    private readonly GameWindowLocator games = new();
     private readonly bool demoMode;
     private readonly PhysicalRect virtualDesktop;
     private bool isDragging;
@@ -124,8 +125,7 @@ public partial class CalibrationOverlayWindow : Window
         }
         else if (!demoMode)
         {
-            var locator = new GameWindowLocator();
-            var game = locator.Find();
+            var game = games.Find();
             if (game == null || game.IsMinimized)
                 errorMsg = "未检测到可见的 Overwatch.exe 游戏窗口（如无游戏调试，请先在仪表盘切换「演示模式」）";
             else if (!game.ClientRect.Contains(rect))

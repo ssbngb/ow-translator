@@ -88,6 +88,20 @@ public sealed class ReplyBarControllerTests : IDisposable
     }
 
     [Fact]
+    public void ReopeningFromTheFocusedReplyBarRestoresTheOriginalWindowOnEscape()
+    {
+        foreground.Current = 12;
+        controller.SetForegroundState(ForegroundState.GameForeground);
+        controller.Open(foreground.Current);
+        foreground.Current = 23;
+        controller.SetForegroundState(ForegroundState.ReplyBarForeground);
+        controller.Open(foreground.Current);
+        controller.CancelByEsc();
+        Assert.Equal([(nint)12], foreground.Restores);
+        Assert.Equal(ForegroundState.GameForeground, controller.Snapshot.ForegroundState);
+    }
+
+    [Fact]
     public async Task DraftAndFailedTranslationSurviveExternalSwitchAndRetryRecordsOnlyAtSuccess()
     {
         controller.SetDraft("草稿");

@@ -6,8 +6,7 @@ namespace OwTranslator.Core.Tests;
 
 public sealed class RuntimeLocatorTests : IDisposable
 {
-    private readonly string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "OWTranslator", "oneocr", "test-" + Guid.NewGuid().ToString("N"));
+    private readonly string root = Path.Combine(Path.GetTempPath(), "OWTranslator-oneocr-" + Guid.NewGuid().ToString("N"));
     private readonly string source, cache;
     private readonly OneOcrRuntimeLocator locator;
 
@@ -44,6 +43,18 @@ public sealed class RuntimeLocatorTests : IDisposable
         reopened.ClearIncompatible(next.Fingerprint);
         Assert.False(locator.IsIncompatible(next.Fingerprint));
         Assert.True(locator.IsIncompatible(first.Fingerprint));
+    }
+
+    [Fact]
+    public void MissingWindowsAppsOrIncompleteNewestPackageDoesNotBlockFallback()
+    {
+        string apps = Path.Combine(root, "WindowsApps");
+        Assert.Null(OneOcrRuntimeLocator.FindWindowsAppsRuntime(apps));
+        Directory.CreateDirectory(Path.Combine(apps, "Microsoft.ScreenSketch_2.0.0.0_x64__8wekyb3d8bbwe"));
+        string older = Directory.CreateDirectory(Path.Combine(apps,
+            "Microsoft.ScreenSketch_1.0.0.0_x64__8wekyb3d8bbwe", "Tools", "Ocr")).FullName;
+        foreach (var file in Directory.GetFiles(source)) File.Copy(file, Path.Combine(older, Path.GetFileName(file)));
+        Assert.Equal((older, "1.0.0.0"), OneOcrRuntimeLocator.FindWindowsAppsRuntime(apps)!.Value);
     }
 
     [Fact]

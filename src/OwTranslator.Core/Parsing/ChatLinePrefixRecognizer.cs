@@ -21,7 +21,7 @@ public static partial class ChatLinePrefixRecognizer
         "System", "系统", "系統", "시스템", "システム"
     };
 
-    [GeneratedRegex(@"^\[(?<name>[^\[\]():：\r\n]+)\]\s*\((?<hero>[^()\r\n]+)\)\s*[:：]")]
+    [GeneratedRegex(@"^[\[［](?<name>[^\[\]［］()（）:：\r\n]+)[\]］]\s*[（(](?<hero>[^()（）\r\n]+)[）)]\s*[:：]")]
     private static partial Regex VoiceWheel();
 
     [GeneratedRegex(@"^(?:[\[(](?<name>[^\[\]():：\r\n]+)[\])]|\[(?<name>[^\[\]():：\r\n]+))\s*[:：]")]

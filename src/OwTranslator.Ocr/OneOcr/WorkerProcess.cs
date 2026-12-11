@@ -1,5 +1,3 @@
-using System.ComponentModel;
-using System.Diagnostics;
 using System.IO.Pipes;
 using System.Text.Json;
 
@@ -27,7 +25,7 @@ internal sealed class WorkerProcess : IWorkerProcess
     {
         var descriptor = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(runtime));
         guard = JobObjectGuard.Start(exe, $"--oneocr-worker {pipeName} {descriptor}");
-        Id = guard.Process.Id;
+        Id = guard.ProcessId;
     }
 
     public async Task<Stream> ConnectAsync(CancellationToken ct)
@@ -36,12 +34,12 @@ internal sealed class WorkerProcess : IWorkerProcess
         using var race = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
-            Task exit = guard.Process.WaitForExitAsync(race.Token);
+            Task<int> exit = guard.WaitForExitAsync(race.Token);
             Task connect = pipe.ConnectAsync(race.Token);
             if (await Task.WhenAny(exit, connect).ConfigureAwait(false) == exit)
             {
                 ct.ThrowIfCancellationRequested();
-                throw new WorkerExitedException(guard.Process.ExitCode);
+                throw new WorkerExitedException(await exit.ConfigureAwait(false));
             }
             await connect.ConfigureAwait(false);
             return pipe;
@@ -54,20 +52,8 @@ internal sealed class WorkerProcess : IWorkerProcess
         finally { race.Cancel(); }
     }
 
-    public async Task<int> WaitForExitAsync(CancellationToken ct)
-    {
-        await guard.Process.WaitForExitAsync(ct).ConfigureAwait(false);
-        return guard.Process.ExitCode;
-    }
+    public Task<int> WaitForExitAsync(CancellationToken ct) => guard.WaitForExitAsync(ct);
 
-    public void Dispose()
-    {
-        try
-        {
-            if (!guard.Process.HasExited) guard.Process.Kill(entireProcessTree: true);
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or AggregateException)
-        { /* Closing the job also terminates every surviving member. */ }
-        finally { guard.Dispose(); }
-    }
+    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE terminates every surviving member.
+    public void Dispose() => guard.Dispose();
 }
