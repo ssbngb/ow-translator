@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using OwTranslator.Core.Models;
+using OwTranslator.Core.Pipeline;
 
 namespace OwTranslator.Core.Parsing;
 
@@ -59,7 +60,8 @@ public sealed partial class SelfEchoFilter
             int index = recent.FindIndex(entry =>
                 message.FirstObservedAtMs >= entry.CopiedAtMs &&
                 unchecked((ulong)(message.FirstObservedAtMs - entry.CopiedAtMs)) <= WindowMs &&
-                string.Equals(normalized, entry.Body, StringComparison.OrdinalIgnoreCase));
+                (string.Equals(normalized, entry.Body, StringComparison.OrdinalIgnoreCase) ||
+                    !suggestBinding && OcrRowMatch.SameHangulJamoSkeleton(normalized, entry.Body)));
             if (index < 0)
                 return new(message);
             if (suggestBinding)

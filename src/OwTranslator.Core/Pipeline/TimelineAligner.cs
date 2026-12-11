@@ -250,7 +250,10 @@ public sealed class TimelineAligner
     private static bool CanAnchorTailScroll(MatchRow old, MatchRow shifted, MatchRow bottom) =>
         SamePlayerHistoryText(old, shifted) ||
         OcrRowMatch.SameHistorySlot(old.Value, bottom.Value) && old.Sender == shifted.Sender &&
-            old.IsVariantOf(shifted);
+            old.IsVariantOf(shifted, stationary: false);
+
+    private static bool IsUnanchoredLocal(MatchRow row) =>
+        row.Value.Status == MessageStatus.SkippedLocal && row.Value.PlayerRowAnchor.IsEmpty;
 
     private static Alignment AlignRecentRows(MatchRow[] prior, MatchRow[] visible, double yOffset, int[]? residuals = null,
         bool allowShiftedTop = false)
@@ -260,29 +263,39 @@ public sealed class TimelineAligner
         // end for equal coverage so an identical copy below the old rows stays new.
         Span<Alignment> alignments = stackalloc Alignment[prior.Length + 1];
         alignments.Clear();
+        int anchoredRowCount = 0;
+        for (int k = 0; k < visible.Length; k++)
+            if (!IsUnanchoredLocal(visible[k])) anchoredRowCount++;
+        bool precedingOnlyUnanchored = true;
         Alignment best = default;
         for (int j = 0; j < visible.Length; j++)
         {
             Alignment diagonal = default;
             var current = visible[j];
+            bool currentUnanchoredLocal = IsUnanchoredLocal(current);
+            bool soleAnchoredRow = anchoredRowCount == 1 && !currentUnanchoredLocal;
             for (int i = 0; i < prior.Length; i++)
             {
                 var old = prior[i];
                 bool sameSlot = OcrRowMatch.SameHistorySlot(old.Value, current.Value, yOffset);
                 bool samePlayerText = SamePlayerHistoryText(old, current);
+                bool singleCompatible = CompatibleColor(old, current) && old.Sender == current.Sender;
+                bool soleJamoEquivalent = soleAnchoredRow && old.Value.Status == current.Value.Status &&
+                    singleCompatible && OcrRowMatch.SameHangulJamoSkeleton(old.Body, current.Body);
                 bool residual = residuals != null && residuals[j] == i;
                 bool exact = samePlayerText || old.Value.Status == current.Value.Status && OcrRowMatch.Exact(old.Value, current.Value);
-                Alignment matched = (exact && (yOffset == 0 || sameSlot) || residual || sameSlot && old.IsVariantOf(current))
+                Alignment matched = (exact && (yOffset == 0 || sameSlot) || residual ||
+                        sameSlot && old.IsVariantOf(current, yOffset == 0) || soleJamoEquivalent)
                     ? new(diagonal.Length + 1, diagonal.Exact + (exact || residual ? 1 : 0), j + 1)
                     : default;
                 diagonal = alignments[i + 1];
                 alignments[i + 1] = Stronger(matched, Stronger(diagonal, alignments[i]));
-                // A sole surviving player row can come from anywhere in the active view.
-                // With multiple visible rows, keep the stronger interior-anchor requirement.
-                bool singleCompatible = CompatibleColor(old, current) && old.Sender == current.Sender;
-                bool anchored = matched.Length >= 2 || residual && j == 0 ||
-                    visible.Length == 1 && samePlayerText && singleCompatible ||
-                    j == 0 && (yOffset == 0
+                // A sole surviving player row can come from anywhere in the active view,
+                // even when an unanchored Ambiguous/SkippedLocal line sits above it.
+                // With multiple player rows, keep the stronger interior-anchor requirement.
+                bool anchored = matched.Length >= 2 || residual && precedingOnlyUnanchored ||
+                    soleAnchoredRow && singleCompatible && (samePlayerText || soleJamoEquivalent) ||
+                    precedingOnlyUnanchored && (yOffset == 0
                         ? singleCompatible && (sameSlot || exact && visible.Length == 1 && i == 0 && current.Value.PlayerRowAnchor.IsEmpty)
                         : sameSlot && (allowShiftedTop && singleCompatible && samePlayerText ||
                             i == prior.Length - 1 && visible.Length > 1 && CanAnchorTailScroll(old, current, visible[^1])));
@@ -290,6 +303,7 @@ public sealed class TimelineAligner
                     (matched.End < best.End || matched.End == best.End && matched.Exact > best.Exact)))
                     best = matched;
             }
+            if (!currentUnanchoredLocal) precedingOnlyUnanchored = false;
         }
         return best;
 
@@ -433,7 +447,7 @@ public sealed class TimelineAligner
             }
         }
 
-        internal bool IsVariantOf(MatchRow other)
+        internal bool IsVariantOf(MatchRow other, bool stationary)
         {
             if (Value.Status != other.Value.Status || Value.SenderName == null || other.Value.SenderName == null ||
                 !CanIgnoreHistoryColor(this, other)) return false;
@@ -444,6 +458,8 @@ public sealed class TimelineAligner
                 return a.Text == b.Text && SenderEdit.IsOneEditFrom(other.SenderEdit, sender: true);
             return a.Text == b.Text || Value.HasWrappedBody && StartsWithCompleteWords(a.Text, b.Text) ||
                 other.Value.HasWrappedBody && StartsWithCompleteWords(b.Text, a.Text) ||
+                OcrRowMatch.SameHangulJamoSkeleton(a.Text, b.Text) ||
+                stationary && OcrRowMatch.IsStationaryHangulJamoDrop(a.Text, b.Text) ||
                 a.IsOneEditFrom(b);
         }
 
@@ -557,4 +573,69 @@ internal static class OcrRowMatch
     private static bool AreSimilarGlyphs(Rune a, Rune b) =>
         a.Value is '0' or 'O' or 'o' && b.Value is '0' or 'O' or 'o' ||
         a.Value is '1' or 'I' or 'l' && b.Value is '1' or 'I' or 'l';
+
+    internal static bool SameHangulJamoSkeleton(string first, string second)
+    {
+        Span<int> a = stackalloc int[16];
+        Span<int> b = stackalloc int[16];
+        return TryFoldHangulConsonants(first, a, out int countA) &&
+            TryFoldHangulConsonants(second, b, out int countB) &&
+            countA >= 2 && countA == countB && a[..countA].SequenceEqual(b[..countB]);
+    }
+
+    internal static bool IsStationaryHangulJamoDrop(string first, string second)
+    {
+        Span<int> a = stackalloc int[16];
+        Span<int> b = stackalloc int[16];
+        if (!TryFoldHangulConsonants(first, a, out int countA) ||
+            !TryFoldHangulConsonants(second, b, out int countB) ||
+            Math.Min(countA, countB) < 1 || Math.Abs(countA - countB) != 1)
+            return false;
+        var shorter = countA < countB ? a[..countA] : b[..countB];
+        var longer = countA < countB ? b[..countB] : a[..countA];
+        return longer[..shorter.Length].SequenceEqual(shorter) || longer[1..].SequenceEqual(shorter);
+    }
+
+    private static bool TryFoldHangulConsonants(string text, Span<int> buffer, out int count)
+    {
+        count = 0;
+        if (string.IsNullOrEmpty(text)) return false;
+        foreach (Rune rune in text.EnumerateRunes())
+        {
+            if (count >= buffer.Length || !TryFoldBareHangulConsonant(rune.Value, out int choseong))
+                return false;
+            buffer[count++] = choseong;
+        }
+        return count > 0;
+    }
+
+    private static bool TryFoldBareHangulConsonant(int cp, out int choseong)
+    {
+        if (cp is >= 0x1100 and <= 0x1112)
+        {
+            choseong = cp - 0x1100;
+            return true;
+        }
+        if (cp is >= 0xAC00 and <= 0xD7A3)
+        {
+            int offset = cp - 0xAC00;
+            // Open neutral-vowel 'ㅡ' syllables (e.g., 즈/스/그) are common OCR reads for bare jamo (ㅈ/ㅅ/ㄱ).
+            if ((offset % 588) / 28 == 18 && offset % 28 == 0)
+            {
+                choseong = offset / 588;
+                return true;
+            }
+            choseong = -1;
+            return false;
+        }
+        choseong = cp switch
+        {
+            0x3131 => 0, 0x3132 => 1, 0x3134 => 2, 0x3137 => 3, 0x3138 => 4,
+            0x3139 => 5, 0x3141 => 6, 0x3142 => 7, 0x3143 => 8, 0x3145 => 9,
+            0x3146 => 10, 0x3147 => 11, 0x3148 => 12, 0x3149 => 13, 0x314A => 14,
+            0x314B => 15, 0x314C => 16, 0x314D => 17, 0x314E => 18,
+            _ => -1
+        };
+        return choseong >= 0;
+    }
 }

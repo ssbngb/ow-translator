@@ -196,4 +196,21 @@ public sealed class SelfEchoFilterTests
         for (int i = 1; i < 6; i++)
             Assert.Equal(MessageStatus.SuppressedSelfEcho, replay.Append("Kim", $"reply number {i}", 1100 + 10 * i).Message.Status);
     }
+
+    [Theory]
+    [InlineData("봄속에", "ㅈㅅ", "ㅈㅅ", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("봄속에", "ㅈㅅ", "ㅈ스", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("봄속에", "ㅈㅅ", "즈스", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("봄속에", "ㄱㄱ", "그그", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("봄속에", "ㅈㅅ", "스", MessageStatus.Pending)]
+    [InlineData("봄속에", "ㅈㅅ", "ㄱㄱ", MessageStatus.Pending)]
+    [InlineData("봄속에", "ㅈㅅ", "죄송", MessageStatus.Pending)]
+    [InlineData("Other", "ㅈㅅ", "즈스", MessageStatus.Pending)]
+    public void HangulJamoReplySuppressesNeutralVowelOcrJitterOnlyForBoundName(
+        string sender, string copied, string observed, MessageStatus expected)
+    {
+        var replay = new Replay { Settings = MySettings with { DisplayName = "봄속에#1234" } };
+        replay.Copy(copied, 1000);
+        Assert.Equal(expected, replay.Append(sender, observed, 1050).Message.Status);
+    }
 }

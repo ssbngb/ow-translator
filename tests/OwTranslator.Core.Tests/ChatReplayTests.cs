@@ -643,4 +643,107 @@ public class ChatReplayTests
         Assert.Equal(new long[] { 1, 2, 3 }, consensus.Timeline.Messages.Select(m => m.Seq));
         Assert.Empty(Observe(scrolled));
     }
+
+    [Fact]
+    public void StationaryShortHangulJamoJitterDoesNotReplayAndPreservesRealChanges()
+    {
+        long clock = 1000;
+        var consensus = new MultiFrameConsensus(() => clock);
+        var settings = new FilterSettings();
+
+        IReadOnlyList<CommitResult> Observe(params (string Text, int Y)[] screen)
+        {
+            var frame = new CaptureFrame(1, 1, 4, new byte[4], clock, 0, 0);
+            Assert.True(consensus.BeginFrame(frame));
+            clock += 100;
+            var ocr = screen.Select(row => new OcrLine(row.Text,
+                new RectD(10, row.Y, 160, row.Y + 20), ChatChannel.Team, 1));
+            var visible = LineMerger.Merge(ocr)
+                .Select(line => OwChatParser.Parse(line, settings)).OfType<ParsedMessage>().ToArray();
+            return consensus.CompleteFrame(frame, visible, settings);
+        }
+
+        // Real post-match OCR sequence for "[봄속에]: ㅈㅅ" oscillating in place.
+        string[] jitterSequence = ["[봄속에]: ㅈ스", "[봄속에]: 즈스", "[봄속에]: 스", "[봄속에]: 즈스", "[봄속에]: ㅈㅅ", "[봄속에]: 즈스"];
+        Assert.Empty(Observe((jitterSequence[0], 200)));
+        Assert.Equal(1, Assert.Single(Observe((jitterSequence[0], 200))).Message.Seq);
+        for (int i = 1; i < jitterSequence.Length; i++)
+        {
+            Assert.Empty(Observe((jitterSequence[i], 200)));
+            Assert.Empty(Observe((jitterSequence[i], 200)));
+        }
+
+        // Scroll up + genuine new repeat at bottom must still commit.
+        Assert.Empty(Observe(("[봄속에]: 즈스", 175), ("[봄속에]: ㅈㅅ", 200)));
+        var scrolledRepeat = Assert.Single(Observe(("[봄속에]: 즈스", 175), ("[봄속에]: ㅈㅅ", 200))).Message;
+        Assert.Equal(2, scrolledRepeat.Seq);
+        Assert.Equal("ㅈㅅ", scrolledRepeat.Body);
+
+        // Distinct Hangul consonants and distinct digits at the same slot remain separate messages.
+        var distinctConsensus = new MultiFrameConsensus(() => clock);
+        IReadOnlyList<CommitResult> ObserveDistinct(string text)
+        {
+            var frame = new CaptureFrame(1, 1, 4, new byte[4], clock, 0, 0);
+            Assert.True(distinctConsensus.BeginFrame(frame));
+            clock += 100;
+            var ocr = new[] { new OcrLine(text, new RectD(10, 200, 160, 220), ChatChannel.Team, 1) };
+            var visible = LineMerger.Merge(ocr)
+                .Select(line => OwChatParser.Parse(line, settings)).OfType<ParsedMessage>().ToArray();
+            return distinctConsensus.CompleteFrame(frame, visible, settings);
+        }
+
+        Assert.Empty(ObserveDistinct("[봄속에]: ㅈㅅ"));
+        Assert.Equal(1, Assert.Single(ObserveDistinct("[봄속에]: ㅈㅅ")).Message.Seq);
+        Assert.Empty(ObserveDistinct("[봄속에]: ㄱㄱ"));
+        Assert.Equal(2, Assert.Single(ObserveDistinct("[봄속에]: ㄱㄱ")).Message.Seq);
+        Assert.Empty(ObserveDistinct("[봄속에]: 1hp"));
+        Assert.Equal(3, Assert.Single(ObserveDistinct("[봄속에]: 1hp")).Message.Seq);
+        Assert.Empty(ObserveDistinct("[봄속에]: 2hp"));
+        Assert.Equal(4, Assert.Single(ObserveDistinct("[봄속에]: 2hp")).Message.Seq);
+    }
+
+    [Fact]
+    public void AmbiguousWheelRowAboveStationaryPlayerRowDoesNotReplayOrResetHistory()
+    {
+        long clock = 1000;
+        var consensus = new MultiFrameConsensus(() => clock);
+        var settings = new FilterSettings();
+
+        IReadOnlyList<CommitResult> Observe(params (string Text, int Y)[] screen)
+        {
+            var frame = new CaptureFrame(1, 1, 4, new byte[4], clock, 0, 0);
+            Assert.True(consensus.BeginFrame(frame));
+            clock += 100;
+            var ocr = screen.Select(row => new OcrLine(row.Text,
+                new RectD(10, row.Y, 260, row.Y + 20), ChatChannel.Team, 1));
+            var visible = LineMerger.Merge(ocr)
+                .Select(line => OwChatParser.Parse(line, settings)).OfType<ParsedMessage>().ToArray();
+            return consensus.CompleteFrame(frame, visible, settings);
+        }
+
+        // Initial lone player row commits once.
+        Assert.Empty(Observe(("[봄속에]: 즈스", 200)));
+        Assert.Equal(1, Assert.Single(Observe(("[봄속에]: 즈스", 200))).Message.Seq);
+
+        // An Ambiguous colon-wheel line appears above and jitters across frames.
+        Assert.Empty(Observe(("救星 (安娜)：敌方末日铁拳睡在这里！", 150), ("[봄속에]: 즈스", 200)));
+        Assert.Empty(Observe(("救星 (安娜)：敌方末日铁拳睡在这里！", 150), ("[봄속에]: 즈스", 200)));
+        Assert.Empty(Observe(("救星 (安娜)：敌方末日铁拳睡在这里!", 150), ("[봄속에]: 즈스", 200)));
+        Assert.Empty(Observe(("救星 (安娜)：敌方末日铁拳睡在这里!", 150), ("[봄속에]: 즈스", 200)));
+
+        // The player row briefly drops out for 2 frames while only the jittered Ambiguous line stays visible.
+        Assert.Empty(Observe(("救星 (安娜)：敌方未日铁拳睡在这里！", 150)));
+        var localOnly = Observe(("救星 (安娜)：敌方未日铁拳睡在这里！", 150));
+        Assert.All(localOnly, commit => Assert.Equal(MessageStatus.SkippedLocal, commit.Message.Status));
+
+        // The player row returns (and shifts downward in the post-match overlay with jamo jitter) — must NOT re-commit as Pending.
+        Assert.Empty(Observe(("救星 (安娜)：敌方末日铁拳睡在这里！", 190), ("[봄속에]: ㅈ스", 240)));
+        Assert.Empty(Observe(("救星 (安娜)：敌方末日铁拳睡在这里！", 190), ("[봄속에]: ㅈ스", 240)));
+        Assert.Empty(Observe(("救星 (安娜)：敌方末日铁拳睡在这里！", 190), ("[봄속에]: 즈스", 240)));
+        Assert.Empty(Observe(("救星 (安娜)：敌方末日铁拳睡在这里！", 190), ("[봄속에]: 즈스", 240)));
+
+        var pending = consensus.Timeline.Messages.Where(m => m.Status == MessageStatus.Pending).ToArray();
+        Assert.Single(pending);
+        Assert.Equal("즈스", pending[0].Body);
+    }
 }

@@ -132,7 +132,10 @@ public sealed class MultiFrameConsensus
             AddBetweenAnchors(pending.Count, visible.Count);
             pending = next;
             var results = PublishConfirmedPrefix(settings, out int lastPublishedEnd);
-            Timeline.RememberVisiblePrefix(visible, Math.Max(known, lastPublishedEnd), known == 0 ? results.Count : 0);
+            bool hasAnchoredNewView = results.Any(c =>
+                c.Message.Status != MessageStatus.SkippedLocal || !string.IsNullOrEmpty(c.Message.SenderName));
+            Timeline.RememberVisiblePrefix(visible, Math.Max(known, lastPublishedEnd),
+                known == 0 && hasAnchoredNewView ? results.Count : 0);
             deferredObservation = pending.Any(c => c.Confirmed != null) ? visible.ToArray() : null;
             return results;
 

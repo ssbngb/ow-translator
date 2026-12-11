@@ -362,6 +362,9 @@ public sealed class ParserTests
     [InlineData("Mercy (霧子)對Kim（士兵：76）說：你好！")]
     [InlineData("Mercy (黑影)正 在 等 待 復 活！(7 秒)")]
     [InlineData("Kim (安娜) 我的終極技能準備好了！")]
+    [InlineData("Da3 (瑞稀) 的终极技能 (护魂结界) 已就绪！")]
+    [InlineData("Da3 (瑞稀) 的终极技能 (护魂结界) 官 已就绪！")]
+    [InlineData("Da3 (瑞稀) 的终极技能 (护魂结界) 正在充能：85%")]
     [InlineData("[Kim] (士兵:76): 需要治疗")]
     [InlineData("[Kim] (Soldier 76): I need healing")]
     public void ColonlessAndOcrVariantQuickCommandsAreFilteredAndDoNotMerge(string text)
@@ -373,6 +376,19 @@ public sealed class ParserTests
         var rows = LineMerger.Merge(lines);
         Assert.Equal(2, rows.Count);
         Assert.Equal(ChatLinePrefixKind.VoiceWheel, ChatLinePrefixRecognizer.Recognize(text).Kind);
+        Assert.Equal("push left", OwChatParser.Parse(rows[0], new FilterSettings())?.Body);
+        Assert.Null(OwChatParser.Parse(rows[1], new FilterSettings()));
+    }
+
+    [Fact]
+    public void WrappedChineseUltimateReadyWheelDoesNotMergeIntoPlayerChat()
+    {
+        var rows = LineMerger.Merge([
+            new OcrLine("[A]: push left", new RectD(0, 0, 100, 20), ChatChannel.Team, 1),
+            new OcrLine("Da3 (瑞稀) 的终极技能 (护魂结界) 官 已就", new RectD(0, 21, 240, 41), ChatChannel.Team, 1),
+            new OcrLine("绪！", new RectD(0, 42, 40, 62), ChatChannel.Team, 1)
+        ]);
+        Assert.Equal(2, rows.Count);
         Assert.Equal("push left", OwChatParser.Parse(rows[0], new FilterSettings())?.Body);
         Assert.Null(OwChatParser.Parse(rows[1], new FilterSettings()));
     }

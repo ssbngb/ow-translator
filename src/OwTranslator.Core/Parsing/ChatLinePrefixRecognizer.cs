@@ -31,7 +31,7 @@ public static partial class ChatLinePrefixRecognizer
     [GeneratedRegex(@"^(?<open>[\[［【（(])?(?<name>(?>[^\[\]［］()（）【】:：\r\n]+))(?:(?<close>[\]］)）】])[^\S\r\n]*)?[（(](?<hero>[^()（）\r\n]+)[）)]")]
     private static partial Regex WheelVariantPrefix();
 
-    private const int WheelActionTimeoutMs = 50;
+    private const int WheelActionTimeoutMs = 150;
     private const string TargetNickname = @"[^\s\[\]［］()（）:：\r\n][^\[\]［］()（）:：\r\n]{0,47}?";
     private const string TargetHero = @"(?:\s*[（(][^()（）\r\n]{1,32}[）)])?";
     private const string ChineseTarget = @"(?:目[标標][点點]|[这這][里裡]|[这這][边邊]|[载載]具|[运運][载載]目[标標]|[敌敵]人|[敌敵]方)";
@@ -44,7 +44,7 @@ public static partial class ChatLinePrefixRecognizer
         @"正在(?:[赶趕][来來]|[进進]攻|防守|撤退|倒[计計][时時]|[监監][视視]|盯防|前[进進]|[冲衝][锋鋒])|" +
         @"(?:想要|希望)(?:[进進]攻|攻[击擊]|防守|集合|撤退|推[车車]|占[点點]|[护護]送|停下|占[领領])" + ChineseTarget + @"?|" +
         @"(?:我)?需要(?:治[疗療]者?|[帮幫]助|支援|[护護]盾|增益)|" +
-        @"(?:我的)?[终終][极極]技能(?:快要?[准準][备備]好了|[准準][备備]好了|已就[绪緒]|(?:正在)?充能(?:\s*[:：]?\s*[0-9０-９]{1,3}[%％])?)|" +
+        @"(?:我?的)?[终終][极極]技能(?:[（(][^()（）\r\n]{1,20}[）)])?[^\r\n]{0,4}?(?:快要?[准準][备備]好了|[准準][备備]好了|已就[绪緒]|(?:正在)?充能(?:\s*[:：]?\s*[0-9０-９]{1,3}[%％])?)|" +
         @"[发發][现現]了?[敌敵](?:人|方)|[标標][记記]了" + ChineseTarget + @"|我上了|我跟[着著]你|我?[准準][备備]好了|" +
         @"跟我[来來]|到我[这這][儿兒]?[来來]|快[来來]集合|向前推[进進]|[继繼][续續]攻[击擊]|撤退|回撤|" +
         @"(?:倒[计計][时時]|倒[数數])(?:\s*[:：]?\s*" + ChineseCountdown + @")?|" +
