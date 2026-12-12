@@ -12,6 +12,40 @@ namespace OwTranslator.Core.Tests;
 public sealed class ConfigStoreTests
 {
     [Fact]
+    public void PreviousDefaultHotkeysMigrateOnLoadAndArePersisted()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        File.WriteAllText(path, """
+            {"Hotkeys":{"Reply":"F6","Calibrate":"F7","Pause":"F8","ToggleOverlay":"F9"}}
+            """);
+        var store = new ConfigStore(path);
+
+        var config = store.Load();
+
+        Assert.Equal(new HotkeySettings("F5", "F6", "F7", "F8"), config.Hotkeys);
+        var savedHotkeys = JsonNode.Parse(File.ReadAllText(path))!["Hotkeys"]!;
+        Assert.Equal("F5", savedHotkeys["Reply"]!.GetValue<string>());
+        Assert.Equal("F6", savedHotkeys["Calibrate"]!.GetValue<string>());
+        Assert.Equal("F7", savedHotkeys["Pause"]!.GetValue<string>());
+        Assert.Equal("F8", savedHotkeys["ToggleOverlay"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void HotkeyMigrationPreservesBindingsThatDifferFromPreviousDefaults()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        File.WriteAllText(path, """
+            {"Hotkeys":{"Reply":"Ctrl+R","Calibrate":"F7","Pause":"Alt+P","ToggleOverlay":"F9"}}
+            """);
+
+        var config = new ConfigStore(path).Load();
+
+        Assert.Equal(new HotkeySettings("Ctrl+R", "F6", "Alt+P", "F8"), config.Hotkeys);
+    }
+
+    [Fact]
     public void V013ConfigKeepsSavedModelAndMigratesAnchorAndSafeDefaults()
     {
         var folder = Directory.CreateTempSubdirectory();

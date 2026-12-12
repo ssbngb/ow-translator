@@ -200,7 +200,7 @@
                                 <StackPanel>
                                     <TextBlock Text="聊天选区" Foreground="{DynamicResource TextTertiaryBrush}" FontSize="11.5" FontWeight="SemiBold" />
                                     <TextBlock x:Name="TileCaptureValue" Text="未框选" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="16" FontWeight="Bold" Margin="0,5,0,3" />
-                                    <TextBlock x:Name="TileCaptureSub" Text="按 F7 框选聊天区域" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11.5" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock x:Name="TileCaptureSub" Text="按 F6 框选聊天区域" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11.5" TextTrimming="CharacterEllipsis" />
                                 </StackPanel>
                             </Border>
 
@@ -833,14 +833,14 @@
                     <!-- Live Status Readout -->
                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                         <TextBlock x:Name="DockStatusTitle" Text="未启动监控" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" />
-                        <TextBlock x:Name="DockStatusSub" Text="按 F7 框选聊天区后启动" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="DockStatusSub" Text="按 F6 框选聊天区后启动" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                     </StackPanel>
 
                     <!-- Instant Action Pills -->
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button Style="{StaticResource GhostButton}" Content="清空" FontSize="12" Padding="9,6" Click="ClearHistoryButton_Click" />
-                        <Button Style="{StaticResource SecondaryButton}" Content="框选 F7" FontSize="12" Padding="11,6" Margin="4,0,0,0" Click="CalibrateButton_Click" />
-                        <Button Style="{StaticResource SecondaryButton}" Content="回话 F6" FontSize="12" Padding="11,6" Margin="6,0,0,0" Click="QuickReplyButton_Click" />
+                        <Button Style="{StaticResource SecondaryButton}" Content="框选 F6" FontSize="12" Padding="11,6" Margin="4,0,0,0" Click="CalibrateButton_Click" />
+                        <Button Style="{StaticResource SecondaryButton}" Content="回话 F5" FontSize="12" Padding="11,6" Margin="6,0,0,0" Click="QuickReplyButton_Click" />
                         <Button x:Name="DockOverlayToggleBtn" Style="{StaticResource SecondaryButton}" Content="悬浮窗：开" FontSize="12" Padding="11,6" Margin="6,0,0,0" Click="QuickOverlayToggleButton_Click" />
                         <Button x:Name="DockPauseBtn" Style="{StaticResource SecondaryButton}" Content="暂停" FontSize="12" Padding="11,6" Margin="6,0,0,0" Visibility="Collapsed" Click="PauseResumeButton_Click" />
                         <Button x:Name="DockStartStopBtn" Style="{StaticResource PrimaryButton}" Content="启动监控" FontSize="13" Padding="18,7" Margin="8,0,0,0" Click="QuickMonitorButton_Click" />

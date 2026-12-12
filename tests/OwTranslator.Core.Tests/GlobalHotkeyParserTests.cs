@@ -59,12 +59,12 @@ public sealed class GlobalHotkeyParserTests
         var api = new Registrar();
         using var manager = new GlobalHotkeyManager((nint)5, api);
         Assert.True(manager.TryRebind(new(), out var error), error);
-        int firstId = api.Find("F6");
-        Assert.True(manager.TryRebind(new(Reply: "F7", Calibrate: "F6"), out error), error);
+        int firstId = api.Find("F5");
+        Assert.True(manager.TryRebind(new(Reply: "F6", Calibrate: "F5"), out error), error);
         Assert.Equal(4, api.RegisterCalls);
         Assert.True(manager.TryGetAction(firstId, out var action));
         Assert.Equal(HotkeyAction.Calibrate, action);
-        Assert.True(manager.TryRebind(new(Reply: "F7", Calibrate: "Ctrl+T"), out error), error);
+        Assert.True(manager.TryRebind(new(Reply: "F6", Calibrate: "Ctrl+T"), out error), error);
         Assert.False(manager.TryGetAction(firstId, out _));
         manager.Dispose();
         Assert.Empty(api.Keys);
@@ -91,7 +91,7 @@ public sealed class GlobalHotkeyParserTests
         var api = new Registrar();
         using var manager = new GlobalHotkeyManager((nint)7, api);
         Assert.True(manager.TryRebind(new(), out _));
-        int reply = api.Find("F6");
+        int reply = api.Find("F5");
         api.BlockedKey = 0x42;
         Assert.False(manager.TryRebind(new(Reply: "Alt+A", Calibrate: "Ctrl+B"), out var error));
         Assert.Contains("Ctrl+B", error);
@@ -110,7 +110,7 @@ public sealed class GlobalHotkeyParserTests
         var api = new Registrar();
         using var manager = new GlobalHotkeyManager((nint)9, api);
         Assert.True(manager.TryRebind(new(), out _));
-        int reply = api.Find("F6"), calibrate = api.Find("F7");
+        int reply = api.Find("F5"), calibrate = api.Find("F6");
         api.FailRelease = calibrate;
         Assert.False(manager.TryRebind(new(Reply: "Alt+A", Calibrate: "Ctrl+B"), out var error));
         Assert.Contains("5", error);
@@ -127,7 +127,7 @@ public sealed class GlobalHotkeyParserTests
         var api = new Registrar();
         using var manager = new GlobalHotkeyManager((nint)9, api);
         Assert.True(manager.TryRebind(new(), out _));
-        int oldReply = api.Find("F6");
+        int oldReply = api.Find("F5");
         api.FailRelease = oldReply;
         var next = new HotkeySettings(Reply: "Alt+A");
         Assert.True(manager.TryRebind(next, () => true, out var error));

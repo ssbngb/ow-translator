@@ -451,7 +451,7 @@ public partial class MainWindow : Window
 
         DockStartStopBtn.Content = running ? "停止监控" : "启动监控";
         DockPauseBtn.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
-        DockPauseBtn.Content = needsCalibration ? "需重新框选 F7" : paused ? "继续 F8" : "暂停 F8";
+        DockPauseBtn.Content = needsCalibration ? "需重新框选 F6" : paused ? "继续 F7" : "暂停 F7";
         DockPauseBtn.IsEnabled = status.MonitoringState != MonitoringState.Calibrating;
 
         var (dockTitle, heroHeadline, color) = status.MonitoringState switch
@@ -531,8 +531,8 @@ public partial class MainWindow : Window
         {
             return reason switch
             {
-                CaptureStatus.ClientSizeChanged => "游戏分辨率已变化，请按 F7 重新框选聊天区域。",
-                CaptureStatus.DisplayChanged => "显示器配置已变化，请按 F7 重新确认选区。",
+                CaptureStatus.ClientSizeChanged => "游戏分辨率已变化，请按 F6 重新框选聊天区域。",
+                CaptureStatus.DisplayChanged => "显示器配置已变化，请按 F6 重新确认选区。",
                 CaptureStatus.GameMinimized => "游戏已最小化，恢复窗口后自动继续（历史已保留）。",
                 CaptureStatus.InvalidSelection => "当前选区超出边界或尺寸限制，请重新框选。",
                 CaptureStatus.ReplyBarIntersects => "回话条弹出期间已自动暂停抓屏。",
@@ -546,11 +546,11 @@ public partial class MainWindow : Window
         return status.MonitoringState switch
         {
             MonitoringState.Monitoring => cfg.DemoMode
-                ? "演示模式实时巡检中 · 悬浮窗严格零遮挡 · 按 F6 快速回话"
-                : "已锁定 Overwatch.exe 客户区 · 按 F6 安全回话，按 F8 暂停",
+                ? "演示模式实时巡检中 · 悬浮窗严格零遮挡 · 按 F5 快速回话"
+                : "已锁定 Overwatch.exe 客户区 · 按 F5 安全回话，按 F7 暂停",
             MonitoringState.WaitingForGame => "未检测到守望先锋窗口（无游戏调试可在右侧切「演示模式」）。",
-            MonitoringState.WaitingForSelection => "点击底栏「框选 F7」标定聊天区域即可开始翻译。",
-            MonitoringState.Paused => "按 F8 即可恢复监控，已有聊天历史不会重复翻译。",
+            MonitoringState.WaitingForSelection => "点击底栏「框选 F6」标定聊天区域即可开始翻译。",
+            MonitoringState.Paused => "按 F7 即可恢复监控，已有聊天历史不会重复翻译。",
             _ => "框选聊天区域后点击下方「启动监控」，即可自动翻译队友发言。"
         };
     }
@@ -589,7 +589,7 @@ public partial class MainWindow : Window
         else
         {
             TileCaptureValue.Text = "未框选";
-            TileCaptureSub.Text = "按 F7 框选游戏聊天区域";
+            TileCaptureSub.Text = "按 F6 框选游戏聊天区域";
         }
     }
 
@@ -727,7 +727,7 @@ public partial class MainWindow : Window
         {
             if (!HasActiveSelection(host.Config))
             {
-                ShowFeedback("请先按 F7 或点击底栏「框选 F7」标定聊天区域。", isError: true);
+                ShowFeedback("请先按 F6 或点击底栏「框选 F6」标定聊天区域。", isError: true);
                 return;
             }
             host.StartMonitoring();
@@ -752,7 +752,7 @@ public partial class MainWindow : Window
         if (status.MonitoringState == MonitoringState.Stopped) { host.StartMonitoring(); return; }
         if (status is { MonitoringState: MonitoringState.Paused, PauseReason: not null })
         {
-            ShowFeedback("请按 F7 重新框选聊天区域");
+            ShowFeedback("请按 F6 重新框选聊天区域");
             return;
         }
         host.TogglePause();
