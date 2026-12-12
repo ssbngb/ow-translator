@@ -504,7 +504,7 @@ public class ChatReplayTests
     }
 
     [Fact]
-    public void IdenticalTextCanBeNewAfterAnUnrelatedViewWasConfirmed()
+    public void PreviouslyCommittedTextReappearingAloneAfterAnUnrelatedViewIsNotReplayed()
     {
         long capturedAt = 0;
         var consensus = new MultiFrameConsensus(() => capturedAt);
@@ -526,9 +526,42 @@ public class ChatReplayTests
         Assert.Empty(Observe(intervening));
         Assert.Equal(2, Assert.Single(Observe(intervening)).Message.Seq);
         Assert.Empty(Observe(repeated));
-        Assert.Equal(3, Assert.Single(Observe(repeated)).Message.Seq);
+        Assert.Empty(Observe(repeated));
+        Assert.Equal(new long[] { 1, 2 }, consensus.Timeline.Messages.Select(message => message.Seq));
     }
 
+    [Fact]
+    public void PreviouslyCommittedTextAfterKnownAnchorIsARealNewMessage()
+    {
+        long capturedAt = 0;
+        var consensus = new MultiFrameConsensus(() => capturedAt);
+        var settings = new FilterSettings();
+
+        IReadOnlyList<CommitResult> Observe(params (string Text, int Y)[] rows)
+        {
+            capturedAt += 100;
+            var frame = new CaptureFrame(1, 1, 4, new byte[4], capturedAt, 0, 0);
+            Assert.True(consensus.BeginFrame(frame));
+            var visible = rows.Select(row => OwChatParser.Parse(new(new(row.Text,
+                new(0, row.Y, 150, row.Y + 20), ChatChannel.Team, 1)), settings)).OfType<ParsedMessage>().ToArray();
+            return consensus.CompleteFrame(frame, visible, settings);
+        }
+
+        const string repeated = "[Kim]: group up";
+        const string anchor = "[Lee]: take the right stairs";
+        (string, int)[] initial = [(repeated, 75)];
+        (string, int)[] intervening = [(anchor, 75)];
+        (string, int)[] repeatedAfterAnchor = [(anchor, 75), (repeated, 100)];
+
+        Assert.Empty(Observe(initial));
+        Assert.Equal(1, Assert.Single(Observe(initial)).Message.Seq);
+        Assert.Empty(Observe(intervening));
+        Assert.Equal(2, Assert.Single(Observe(intervening)).Message.Seq);
+        Assert.Empty(Observe(repeatedAfterAnchor));
+        var added = Assert.Single(Observe(repeatedAfterAnchor)).Message;
+        Assert.Equal(3, added.Seq);
+        Assert.Equal("group up", added.Body);
+    }
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

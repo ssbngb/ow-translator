@@ -373,8 +373,9 @@ public sealed class PipelineCoordinatorTests : IDisposable
 
         await Rows(("[PolicyOld]: 旧策略正文", ChatChannel.Team));
         policy.UpdatePolicy(config with { Model = "changed-model" });
-        await Rows(("[CurrentNick]: watch left from the high ground", ChatChannel.Team));
-        Assert.Equal(2, (await Current()).GetArrayLength());
+        const string afterPolicyChange = "watch right from the high ground";
+        await Rows(($"[CurrentNick]: {afterPolicyChange}", ChatChannel.Team));
+        Assert.Equal(2, (await Current(afterPolicyChange)).GetArrayLength());
         await Rows(("[EpochOld]: 旧对局正文", ChatChannel.Team));
         subject.ResetEpoch();
         const string firstAfterReset = "hold the new corner after regrouping";

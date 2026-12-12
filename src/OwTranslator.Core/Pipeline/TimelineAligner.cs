@@ -86,6 +86,8 @@ public sealed class TimelineAligner
             var observed = FindOverlap(lastView.Rows, (i, j) => ExactHistoryText(lastView.Rows[i], currentRows[j]));
             if (observed.Length > best.Length) best = observed;
         }
+        if (best.End == 0 && MatchesPreviousHistory(currentRows[0]))
+            best = new(1, 1, 1);
         Alignment exactScroll = default;
         Alignment gappedScroll = default;
         if (TryRecoverPreviousView(currentRows, activeHistory) is { Length: > 0 } recovered)
@@ -160,11 +162,17 @@ public sealed class TimelineAligner
         bool MatchesHistory(int i, int j)
         {
             Entry entry = history[historyStart + i];
-            var row = currentRows[j];
-            return ExactHistoryText(entry.Row, row) ||
-                entry.Row.Value.Status == row.Value.Status && entry.Row.Sender == row.Sender &&
-                entry.FirstSpelling == row.Value.Body &&
-                (entry.Row.Value.Channel == row.Value.Channel || CanIgnoreHistoryColor(entry.Row, row));
+            return MatchesHistoryEntry(entry, currentRows[j]);
+        }
+
+        bool MatchesPreviousHistory(MatchRow row)
+        {
+            for (int i = history.Count - 1; i >= 0; i--)
+            {
+                Entry entry = history[i];
+                if (entry.Row.Value.Channel == row.Value.Channel && MatchesHistoryEntry(entry, row)) return true;
+            }
+            return false;
         }
 
         Alignment FindOverlap(MatchRow[] prior, Func<int, int, bool> matches)
@@ -195,6 +203,12 @@ public sealed class TimelineAligner
             return default;
         }
     }
+
+    private static bool MatchesHistoryEntry(Entry entry, MatchRow row) =>
+        ExactHistoryText(entry.Row, row) ||
+        entry.Row.Value.Status == row.Value.Status && entry.Row.Sender == row.Sender &&
+        entry.FirstSpelling == row.Value.Body &&
+        (entry.Row.Value.Channel == row.Value.Channel || CanIgnoreHistoryColor(entry.Row, row));
 
     // Only a recognized player prefix supplies an anchor. Color can change
     // between observations of that same chat row.
