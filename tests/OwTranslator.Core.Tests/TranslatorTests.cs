@@ -277,6 +277,59 @@ public sealed class TranslatorTests
         Assert.Equal(5, hosts.Count);
     }
 
+    [Theory]
+    [InlineData(DetectedLanguage.Korean, "往右边高台走", " 往右边 高台走。 ", "오른쪽 고지대로 가요")]
+    [InlineData(DetectedLanguage.English, "往右边高台走！", " 往右边 高台走。 ", "Move to the high ground on the right")]
+    public async Task OutgoingSourceEchoFallsBackOrRetriesWithoutCaching(DetectedLanguage target,
+        string input, string echoed, string translated)
+    {
+        int aiCalls = 0, edgeCalls = 0;
+        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = true };
+        using var gate = new PolicyGate(config, (_, _) => new Handler((request, _) =>
+        {
+            if (request.RequestUri!.Host == "api.deepseek.com")
+                return Task.FromResult(Reply(AiCompletion(++aiCalls == 1 ? echoed : translated)));
+            if (request.Method == HttpMethod.Get) return Task.FromResult(Reply(Page()));
+            edgeCalls++;
+            return Task.FromResult(Reply(JsonSerializer.Serialize(new[] { new { translations = new[] { new { text = translated } } } })));
+        }));
+        var translator = new HybridTranslator(gate, new GlossaryStore());
+        var request = new TranslationRequest(input, DetectedLanguage.Chinese, target, TranslationDirection.Outgoing,
+            gate.Snapshot.Generation);
+        Task<TranslationResult?> Run() => translator.TranslateAsync(request, HybridTranslator.RequestBudget(config), default);
+
+        Assert.Equal(new(translated, ProviderId.EdgeFree), await Run());
+        Assert.Equal(new(translated, ProviderId.OpenAiCompatible), await Run());
+        Assert.Equal(2, aiCalls);
+        Assert.Equal(1, edgeCalls);
+    }
+
+    [Fact]
+    public async Task FreeReplyFallsBackWhenPrimaryProviderEchoesTheChineseInput()
+    {
+        const string input = "往右边高台走";
+        var config = new AppConfig { TranslationMode = TranslationMode.Free };
+        using var gate = new PolicyGate(config, (_, _) => new Handler((request, _) =>
+        {
+            if (request.RequestUri!.Host == "cn.bing.com" && request.Method == HttpMethod.Get)
+                return Task.FromResult(Reply(Page()));
+            if (request.RequestUri!.Host == "cn.bing.com")
+                return Task.FromResult(Reply(JsonSerializer.Serialize(new[] { new { translations = new[] { new { text = input } } } })));
+            if (request.RequestUri!.Host == "api.mymemory.translated.net")
+                return Task.FromResult(Reply(JsonSerializer.Serialize(new
+                {
+                    responseData = new { translatedText = "오른쪽 고지대로 가요" }, responseStatus = 200
+                })));
+            return Task.FromResult(Reply("", HttpStatusCode.BadGateway));
+        }));
+        var translator = new HybridTranslator(gate, new GlossaryStore());
+        var request = new TranslationRequest(input, DetectedLanguage.Chinese, DetectedLanguage.Korean,
+            TranslationDirection.Outgoing, gate.Snapshot.Generation);
+
+        var result = await translator.TranslateAsync(request, HybridTranslator.RequestBudget(config), default);
+        Assert.Equal(new("오른쪽 고지대로 가요", ProviderId.MyMemory), result);
+    }
+
     [Fact]
     public async Task InvalidAiResponsesExposeProviderFailureAndCooldownDespiteHttpSuccess()
     {

@@ -25,6 +25,23 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         => new(original.Direction, original.SourceLang, original.PrimarySourceLang, original.TargetLang, service.Id, service.CacheIdentity(config),
             glossary.GlossaryVersionHash, Spaces().Replace(original.Text.Normalize(NormalizationForm.FormKC).Trim(), " "));
 
+    private static bool IsOutgoingSourceEcho(TranslationRequest request, string response)
+    {
+        if (request.Direction != TranslationDirection.Outgoing || request.SourceLang == request.TargetLang)
+            return false;
+
+        static string Identity(string text)
+        {
+            var identity = new StringBuilder(text.Length);
+            foreach (Rune rune in text.Normalize(NormalizationForm.FormKC).EnumerateRunes())
+                if (Rune.IsLetterOrDigit(rune)) identity.Append(rune.ToString());
+            return identity.ToString();
+        }
+
+        string source = Identity(request.Text);
+        return source.Length > 0 && string.Equals(source, Identity(response), StringComparison.OrdinalIgnoreCase);
+    }
+
     internal TranslationResult? FindCached(RemoteTranslator service, TranslationRequest request, AppConfig config,
         GlossaryEngine glossary, TranslationBudget budget, CancellationToken ct)
     {
@@ -105,6 +122,12 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                         // case-folded and split copies of this request's marker.
                         if (text != null && protectedPhrase.HasArtifact(text)) text = null;
                     }
+                }
+                if (!string.IsNullOrWhiteSpace(text) && IsOutgoingSourceEcho(original, text))
+                {
+                    text = null;
+                    countFailure = false;
+                    rejectedContent = true;
                 }
                 if (!string.IsNullOrWhiteSpace(text))
                 {
