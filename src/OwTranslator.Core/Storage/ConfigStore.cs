@@ -47,6 +47,15 @@ public sealed class ConfigStore(string? path = null)
             bool sanitize = SanitizeProxy(root);
             bool migrated = false;
             var config = ReadConfig(root, validate: false);
+            if (config.Hotkeys is { } configuredHotkeys)
+            {
+                var migratedHotkeys = MigratePreviousDefaultHotkeys(configuredHotkeys);
+                if (migratedHotkeys != configuredHotkeys)
+                {
+                    config = config with { Hotkeys = migratedHotkeys };
+                    migrated = true;
+                }
+            }
             if (config.HasAcceptedPrivacyNotice && !root.ContainsKey(nameof(AppConfig.EnableAiContext)))
             {
                 config = config with { EnableAiContext = false };
@@ -95,6 +104,24 @@ public sealed class ConfigStore(string? path = null)
             return new();
         }
         finally { CryptographicOperations.ZeroMemory(original); }
+    }
+
+    private static HotkeySettings MigratePreviousDefaultHotkeys(HotkeySettings configured)
+    {
+        var previousDefaults = new HotkeySettings("F6", "F7", "F8", "F9");
+        var currentDefaults = new HotkeySettings();
+        static string Migrate(string value, string previousDefault, string currentDefault) =>
+            string.Equals(value?.Trim(), previousDefault, StringComparison.OrdinalIgnoreCase)
+                ? currentDefault
+                : value ?? "";
+
+        return configured with
+        {
+            Reply = Migrate(configured.Reply, previousDefaults.Reply, currentDefaults.Reply),
+            Calibrate = Migrate(configured.Calibrate, previousDefaults.Calibrate, currentDefaults.Calibrate),
+            Pause = Migrate(configured.Pause, previousDefaults.Pause, currentDefaults.Pause),
+            ToggleOverlay = Migrate(configured.ToggleOverlay, previousDefaults.ToggleOverlay, currentDefaults.ToggleOverlay)
+        };
     }
 
     private void RecoverMigration()

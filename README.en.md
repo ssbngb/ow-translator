@@ -22,9 +22,9 @@ Local ZH / EN / KO / JA OCR · 4-Side Click-Through HUD · Zero-Injection Reply 
 
 ## Screenshots
 
-**Non-overlapping Click-Through HUD & `F6` Reply Bar** — anchors outside the calibrated chat region, preserves player names and channel color bars, and supports optional original-text comparison and tactical callouts:
+**Non-overlapping Click-Through HUD & `F5` Reply Bar** — anchors outside the calibrated chat region, preserves player names and channel color bars, and supports optional original-text comparison and tactical callouts:
 
-![Click-through HUD overlay and F6 reply bar demo](docs/assets/overlay-reply-demo.png)
+![Click-through HUD overlay and F5 reply bar demo](docs/assets/overlay-reply-demo.png)
 
 **Main Companion UI · Live Dark / Light Theme Switching** — runtime telemetry cards, live translation sandbox, and in-memory match history:
 
@@ -36,7 +36,7 @@ Local ZH / EN / KO / JA OCR · 4-Side Click-Through HUD · Zero-Injection Reply 
 
 ## Highlights
 
-- **4-Language Bidirectional Translation**: Translates incoming **English, Korean, and Japanese** chat into Simplified Chinese in real time. Press `F6` to open the Reply Bar, translate Chinese into **EN / KO / JA** (auto-matching the last non-Chinese speaker by default), and paste manually in game with `Ctrl+V`.
+- **4-Language Bidirectional Translation**: Translates incoming **English, Korean, and Japanese** chat into Simplified Chinese in real time. Press `F5` to open the Reply Bar, translate Chinese into **EN / KO / JA** (auto-matching the last non-Chinese speaker by default), and paste manually in game with `Ctrl+V`.
 - **Fast & Confident Reply Workflow**: Briefly echoes the copied translation after copying; optional **editable preview confirmation** lets you review or edit the translation before pressing `Enter` a second time to copy. Includes **6 built-in offline tactical callouts** (customize and reorder up to 12; trigger by click or `Alt+5–9` without overwriting typed drafts) plus `Ctrl+Tab` / `Alt+1–4` language switching.
 - **4-Side Non-Overlapping Click-Through HUD**: Choose **Above, Below, Right, or Left** preference with automatic side fallback or hiding so original chat is never covered. Supports **fit-to-text** or **fixed-width** bars (`180–720 DIP`), an optional **original-text subline**, idle auto-fade, and per-resolution capture region memory (up to 16 game client sizes).
 - **In-Memory Match History**: Browse the latest **100** translated messages in the sidebar with keyword search, channel filters, and protected one-click copy for either the original body or translation. Stored strictly in memory and cleared on reset or exit.
@@ -69,8 +69,8 @@ Download the latest archive from **[GitHub Releases](https://github.com/ssbngb/o
 ### 3. Three Steps to Start
 
 1. **Launch & Review**: Run `OwTranslator.App.exe` and accept the first-launch privacy notice.
-2. **Calibrate Chat Box (`F7`)**: In game (or enable **Demo Mode** on the home page to test any desktop text), press `F7`, drag over the chat box, and confirm. Monitoring starts automatically and saves the region for the current game resolution.
-3. **Read & Reply**: Translations float outside the chat region (and remain searchable in the in-memory **Match History** panel). Press **`F6`** → type Chinese or click a tactical callout → paste the copied translation in game with `Ctrl+V` and send manually.
+2. **Calibrate Chat Box (`F6`)**: In game (or enable **Demo Mode** on the home page to test any desktop text), press `F6`, drag over the chat box, and confirm. Monitoring starts automatically and saves the region for the current game resolution.
+3. **Read & Reply**: Translations float outside the chat region (and remain searchable in the in-memory **Match History** panel). Press **`F5`** → type Chinese or click a tactical callout → paste the copied translation in game with `Ctrl+V` and send manually.
 
 ### Hotkeys Reference
 
@@ -78,10 +78,10 @@ Global hotkeys can be recorded directly in **Overlay & Filters** (`Backspace` / 
 
 | Shortcut | Scope | Action |
 | :---: | :---: | :--- |
-| `F6` | Global (customizable) | Open the Reply Bar |
-| `F7` | Global (customizable) | Calibrate chat region (saved per client resolution; auto-starts monitoring) |
-| `F8` | Global (customizable) | Pause / resume monitoring while keeping current history |
-| `F9` | Global (customizable) | Show / hide the floating translation HUD |
+| `F5` | Global (customizable) | Open the Reply Bar |
+| `F6` | Global (customizable) | Calibrate chat region (saved per client resolution; auto-starts monitoring) |
+| `F7` | Global (customizable) | Pause / resume monitoring while keeping current history |
+| `F8` | Global (customizable) | Show / hide the floating translation HUD |
 | `Enter` / `Esc` | Reply Bar | Translate & copy (or preview first, release & press again to copy when confirmation is enabled); `Esc` cancels anytime |
 | `Ctrl+Tab` / `Alt+1–4` | Reply Bar | Cycle target languages or jump directly to Auto / EN / KO / JA |
 | `Alt+5–9` | Reply Bar | Trigger the first 5 tactical callouts (preserving any typed draft) |
@@ -143,7 +143,7 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## Current Beta Status & Pending Sign-Offs
 
-Current release: **v0.2.1 (Beta)** (**1,040** automated tests passing; 15/15 negative release audit fixtures rejected). The latest hardening round addressed live-reported false-positive map/system/wheel translations, AI prompt-leakage and cache contamination, and duplicate re-translations across chat fade-out, post-match movement, channel color jitter, and Hangul consonant OCR jitter. The following items remain pending live sign-off (baseline details in the [Win11 Verification Report](docs/superpowers/verification/2026-12-10-win11-verification.md)):
+Current release: **v0.2.1 (Beta)** (**1,045** automated tests passing; 15/15 negative release audit fixtures rejected). The latest hardening round addressed live-reported false-positive map/system/wheel translations, AI prompt-leakage and cache contamination, and duplicate re-translations across chat fade-out, post-match movement, channel color jitter, and Hangul consonant OCR jitter. The following items remain pending live sign-off (baseline details in the [Win11 Verification Report](docs/superpowers/verification/2026-12-10-win11-verification.md)):
 
 - **OneOCR BBox Metric**: On the 56-item synthetic labeled replay at 1.5×, OneOCR scores **56/56** for channel and exact parsing, with zero missed, split, or extra lines. BBox P95 is `3.333 px` against the `≤ 1.5 px` target. Exact box-boundary conventions still need verification on independently annotated game frames.
 - **Pending Hardware Sign-Offs**: Extended live *Overwatch* match re-verification of the latest portable build and 60-second CPU/FPS benchmarks, unpackaged portable verification on target Windows 10 x64, real game-frame replay with all four Windows OCR language packs installed, mixed-DPI multi-monitor and real Chinese IME candidate-window interaction, cross-device clipboard sync, live Windows sign-in startup, and authorized live AI key connectivity.
@@ -155,7 +155,7 @@ Current release: **v0.2.1 (Beta)** (**1,040** automated tests passing; 15/15 neg
 Install the **.NET 10 SDK** on Windows x64 and run from the repository root:
 
 ```powershell
-# 1. Release build and full test suite (1,040 tests)
+# 1. Release build and full test suite (1,045 tests)
 dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 

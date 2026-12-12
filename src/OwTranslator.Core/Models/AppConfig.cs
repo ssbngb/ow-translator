@@ -116,8 +116,8 @@ public sealed record AppConfig
     public override string ToString() => $"OW Translator configuration ({TranslationMode})";
 }
 
-public sealed record HotkeySettings(string Reply = "F6", string Calibrate = "F7",
-    string Pause = "F8", string ToggleOverlay = "F9");
+public sealed record HotkeySettings(string Reply = "F5", string Calibrate = "F6",
+    string Pause = "F7", string ToggleOverlay = "F8");
 
 /// <summary>Physical pixels relative to the client area at calibration time.</summary>
 public sealed record CaptureAnchor(int X, int Y, int Width, int Height, int ClientWidth, int ClientHeight)
