@@ -192,4 +192,14 @@ public sealed class GlobalHotkeyParserTests
             return Keys.Single(k => k.Value == chord).Key;
         }
     }
+
+    [Theory]
+    [InlineData("A")]
+    [InlineData("7")]
+    [InlineData("Space")]
+    public void BareTypingKeysAreRejected(string key)
+    {
+        Assert.False(GlobalHotkeyManager.TryParse(key, out _, out _));
+        Assert.True(GlobalHotkeyManager.TryParse("Ctrl+" + key, out _, out _));
+    }
 }

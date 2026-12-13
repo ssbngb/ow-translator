@@ -1291,5 +1291,115 @@ public sealed class TranslatorTests
         Assert.Null(await translator.TranslateAsync(Request(gate, "A"), TimeSpan.FromSeconds(3), default));
     }
 
-}
+    [Theory]
+    [InlineData("move around left", "", false)]
+    [InlineData("只返回一行译文", "", false)]
+    [InlineData("安娜从左侧走，绕左", "安娜从左边走", false)]
+    [InlineData("往左绕", "左", true)]
+    [InlineData("往左绕", "", true)]
+    public async Task QualityBeforeCache(string answer, string context, bool accepted)
+    {
+        int sends = 0;
+        using var gate = new PolicyGate(new() { TranslationMode = TranslationMode.Ai, AllowAiFallback = false },
+            (_, _) => new Handler((_, _) =>
+            {
+                sends++;
+                return Task.FromResult(Reply(JsonSerializer.Serialize(new { choices = new[] { new { message = new { content = answer } } } })));
+            }));
+        var hybrid = new HybridTranslator(gate, new());
+        var request = Request(gate, "move around left") with { TimelineEpoch = 0,
+            AiContext = context.Length == 0 ? [] : [new(context, AiContextLine.NowMs(TimeProvider.System))] };
+        for (int i = 0; i < 2; i++)
+            Assert.Equal(accepted ? answer : null, (await hybrid.TranslateAsync(request, TimeSpan.FromSeconds(3), default))?.Text);
+        Assert.Equal(context.Length == 0 ? accepted ? 1 : 2 : accepted ? 2 : 4, sends);
+    }
 
+    [Theory]
+    [InlineData("hello&#10;there")]
+    [InlineData(null)]
+    public async Task RejectUnsafeFreeOutput(string? value)
+    {
+        string text = value ?? new string('x', 2049);
+        using var gate = new PolicyGate(new(), (provider, _) => new Handler((_, _) =>
+            Task.FromResult(provider.Host.Contains("mymemory")
+                ? Reply(JsonSerializer.Serialize(new { responseData = new { translatedText = text }, responseStatus = 200 }))
+                : Reply("", HttpStatusCode.BadRequest))));
+        Assert.Null(await new HybridTranslator(gate, new()).TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default));
+    }
+
+    [Fact]
+    public async Task SharedPageFailureCostsOneStrike()
+    {
+        var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int pages = 0;
+        using var gate = new PolicyGate(new(), (provider, _) => new Handler(async (_, _) =>
+        {
+            if (!provider.Host.Contains("bing")) return Reply("", HttpStatusCode.BadRequest);
+            Interlocked.Increment(ref pages);
+            await barrier.Task;
+            return Reply("", HttpStatusCode.InternalServerError);
+        }));
+        var hybrid = new HybridTranslator(gate, new());
+        Task<TranslationResult?> Run() => hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default);
+        var batch = Task.WhenAll(Run(), Run(), Run());
+        barrier.SetResult();
+        await batch;
+        await Run();
+        Assert.Equal(2, pages);
+    }
+
+    [Fact]
+    public async Task NewRouteReleasesNetworkCircuit()
+    {
+        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = false };
+        int sends = 0;
+        using var gate = new PolicyGate(config, (_, _) => new Handler((_, _) =>
+        {
+            sends++;
+            throw new HttpRequestException();
+        }));
+        var hybrid = new HybridTranslator(gate, new());
+        for (int i = 0; i < 4; i++) await hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default);
+        Assert.Equal(3, sends);
+        gate.UpdatePolicy(config with { Proxy = new(ProxyMode.System) });
+        await hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default);
+        Assert.Equal(4, sends);
+    }
+
+    [Fact]
+    public async Task ThreeLanesReserveForGoogle()
+    {
+        var clock = new ManualTimeProvider();
+        var started = System.Threading.Channels.Channel.CreateUnbounded<ProviderId>();
+        using var gate = new PolicyGate(new() { EnableGoogleFallback = true }, (provider, _) => new Handler(async (_, ct) =>
+        {
+            started.Writer.TryWrite(provider.Host.Contains("bing") ? ProviderId.EdgeFree : provider.Host.Contains("mymemory") ? ProviderId.MyMemory : ProviderId.GoogleFree);
+            if (provider.Host.Contains("google")) return Reply("""[[["集合","meet me by the bridge"]]]""");
+            await Task.Delay(Timeout.Infinite, ct);
+            return Reply("");
+        }), timeProvider: clock);
+        var pending = new HybridTranslator(gate, new(), clock).TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default);
+        async Task Expect(ProviderId id) => Assert.Equal(id,
+            await started.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2)));
+        await Expect(ProviderId.EdgeFree);
+        clock.Advance(TimeSpan.FromMilliseconds(1600));
+        await Expect(ProviderId.MyMemory);
+        clock.Advance(TimeSpan.FromMilliseconds(750));
+        await Expect(ProviderId.GoogleFree);
+        Assert.Equal("集合", (await pending)?.Text);
+    }
+
+    [Fact]
+    public void RouteChangeDoesNotClearRetryAfterCooldown()
+    {
+        var clock = new ManualTimeProvider();
+        var breaker = new CircuitBreaker(clock);
+        Assert.True(breaker.TryEnter(out long t1));
+        breaker.Record(t1, success: false, networkFailure: true);
+        Assert.True(breaker.TryEnter(out long t2));
+        breaker.Record(t2, success: false, retryAfter: TimeSpan.FromSeconds(120), networkFailure: false);
+        Assert.True(breaker.IsCoolingDown);
+        breaker.ResetNetworkFailures();
+        Assert.True(breaker.IsCoolingDown);
+    }
+}

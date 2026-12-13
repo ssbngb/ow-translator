@@ -202,6 +202,7 @@ internal static class LabeledReplay
     private static async Task<bool> EvaluateAsync(string name, IOcrEngine engine, IReadOnlyList<Scene> scenes,
         TextWriter output, double scale, double boxLimit, double rowLimit, double channelLimit, double parseLimit)
     {
+        var inkErrors = new List<double>();
         var residuals = new List<(string Script, Edges Edges)>();
         var scores = new List<Score>();
         int extras = 0, dropped = 0;
@@ -235,6 +236,8 @@ internal static class LabeledReplay
                     && messages[0].Message is { } msg && msg.Channel == label.Channel &&
                     msg.SenderName == label.Sender && msg.Body == label.Body;
                 Edges? residual = unique ? Residual(hits[0].BBox, label.Ink) : null;
+                if (unique && hits[0].InkBox is { } measured)
+                    inkErrors.Add(Residual(measured, label.Ink).MaxAbsolute);
                 if (residual is { } edge)
                 {
                     residuals.Add((label.Script, edge));
@@ -252,6 +255,9 @@ internal static class LabeledReplay
         bool passed = Passes(p95, rowErrors, extras, total, correctChannel, correctParse, boxLimit, rowLimit, channelLimit, parseLimit);
         output.WriteLine(FormattableString.Invariant(
             $"{name} {scale}x: bbox P95={p95:F3}px (n={boxes.Length}, max={boxLimit}px), row errors={rowErrors + extras}/{total} (max {rowLimit:P0}), channel={correctChannel}/{total} (min {channelLimit:P0}), exact parse={correctParse}/{total} (min {parseLimit:P0}): {(passed ? "PASS" : "FAIL")}"));
+        inkErrors.Sort();
+        if (inkErrors.Count != 0)
+            output.WriteLine(FormattableString.Invariant($"  InkBox shadow coverage={inkErrors.Count}/{total}, P95={inkErrors[(int)Math.Ceiling(.95 * inkErrors.Count) - 1]:F3}px (raw gate unchanged)"));
         if (residuals.Count > 0)
         {
             output.WriteLine(FormattableString.Invariant($"  {name} {scale}x signed edge P05/P50/P95 (actual minus ink, pixels)"));

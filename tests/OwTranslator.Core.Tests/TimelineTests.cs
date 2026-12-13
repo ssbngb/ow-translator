@@ -424,4 +424,88 @@ public sealed class TimelineTests
         consensus.CompleteFrame(frame, bodies.Select(Row).ToArray(), settings);
 
     private IReadOnlyList<CommitResult> Observe(params string[] bodies) => Complete(Start(), bodies);
+
+    private IReadOnlyList<CommitResult> Tick(params ParsedMessage[] rows)
+    {
+        now += 150;
+        return consensus.CompleteFrame(Start(), rows, settings);
+    }
+
+    private static ParsedMessage At(string body, int y = 0, int x = 0) =>
+        Row(body) with { PlayerRowAnchor = new(x, y, x + 180, y + 20) };
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FirstObservationSurvivesAlternation(bool korean)
+    {
+        var a = korean ? At("ㅈㅅ") : At("group up");
+        var b = korean ? At("즈스") : At("group up", x: 20) with { Channel = ChatChannel.Unknown };
+        for (int i = 0; i < 8; i++) Tick(i % 2 == 0 ? a : b);
+        var message = Assert.Single(consensus.Timeline.Messages);
+        Assert.Equal(250, message.FirstObservedAtMs);
+        Assert.Equal(a.Body, message.Body);
+        Assert.False(message.MayUseAsContext);
+    }
+
+    [Fact]
+    public void AlternatingPredecessorCannotStarveConfirmedTail()
+    {
+        long published = 0;
+        for (int i = 0; i < 20; i++)
+            if (Tick(At("top"), At(i % 2 == 0 ? "one" : "four", 25), At("stable end", 50))
+                .Any(c => c.Message.Body == "stable end")) published = now;
+        Assert.InRange(published, 500, 1000);
+        Assert.Equal(["top", "stable end"], consensus.Timeline.Messages.Select(m => m.Body));
+        Assert.Equal(250, consensus.Timeline.Messages.Last().FirstObservedAtMs);
+    }
+
+    [Fact]
+    public void PersistentSingleSlotEditRemainsAmbiguousUntilScroll()
+    {
+        Tick(At("heals"));
+        Tick(At("heals"));
+        Tick(At("deals"));
+        Tick(At("heals"));
+        Assert.Single(consensus.Timeline.Messages);
+        for (int i = 0; i < 4; i++) Tick(At("deals"));
+        Assert.Single(consensus.Timeline.Messages);
+        Assert.Equal(1, consensus.Timeline.AmbiguousEditCount);
+        Tick(At("heals", -25), At("deals"));
+        Tick(At("heals", -25), At("deals"));
+        Assert.Equal(["heals", "deals"], consensus.Timeline.Messages.Select(m => m.Body));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void RecoveredMiddleRespectsVisualCapacity(int capacity)
+    {
+        ChatMessage Line(long seq) => new(seq, "K", "hold", ChatChannel.Team, DetectedLanguage.English,
+            0, 0, MessageStatus.Translated, "等待") { RecoveredPosition = seq == 3 ? 1.5m : null };
+        foreach (var order in new[] { new long[] { 1, 2, 3 }, new long[] { 3, 2, 1 } })
+        {
+            var buffer = new OverlayLineBuffer(capacity);
+            foreach (long seq in order) buffer.Add(Line(seq));
+            Assert.Equal(new long[] { 1, 3, 2 }.TakeLast(capacity), buffer.Visible.Select(m => m.Seq));
+        }
+    }
+
+    [Fact]
+    public void FrameTracePreservesEvidenceAcrossScroll()
+    {
+        string[][] frames = [["push","push"], ["push","push"], ["push","push","need heals"],
+            ["push","need heals","group up"], ["need heals","group up"], ["group up","group up"], ["group up","group up"]];
+        var trace = new List<string>();
+        foreach (var frame in frames)
+        {
+            Observe(frame);
+            trace.Add(string.Join(",", consensus.Timeline.Messages.Select(m =>
+                $"{m.Seq}/{m.Body}/{m.FirstObservedAtMs}/{m.Channel}/{m.Status}")));
+        }
+        string[] expected = ["1/push/100/Team/Pending", "2/push/100/Team/Pending",
+            "3/need heals/300/Team/Pending", "4/group up/400/Team/Pending", "5/group up/600/Team/Pending"];
+        Assert.Equal(new[] { 0, 2, 2, 3, 4, 4, 5 }.Select(count => string.Join(",", expected.Take(count))), trace);
+    }
 }

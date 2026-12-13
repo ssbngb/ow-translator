@@ -184,4 +184,14 @@ public sealed class LineMergerTests
         rows = LineMerger.Merge([Line("[Kim]: please", 0), Line(call, 21)]);
         Assert.Equal("please " + call, OwChatParser.Parse(Assert.Single(rows), new())?.Body);
     }
+
+    [Fact]
+    public void HorizontalSignStaysOutsidePlayerBody()
+    {
+        var lines = LineMerger.Merge([Line("[K]: push", 0), Line("ON THE AIR", 0, left: 110)]);
+        Assert.Equal("push", lines.First().Prefix.Body);
+        Assert.Single(LineMerger.Merge([Line("[K]: push", 0), Line("the point", 0, left: 110)]));
+        Assert.Equal(2, LineMerger.Merge([Line("ON THE AIR", 0, left: 0), Line("the point", 0, left: 110)]).Count);
+        Assert.Equal(2, LineMerger.Merge([Line("WELCOME TO BUSAN", 0), Line("the point", 21)]).Count);
+    }
 }

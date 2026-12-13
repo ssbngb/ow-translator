@@ -213,4 +213,20 @@ public sealed class SelfEchoFilterTests
         replay.Copy(copied, 1000);
         Assert.Equal(expected, replay.Append(sender, observed, 1050).Message.Status);
     }
+
+    [Fact]
+    public void EchoDoesNotSurviveEpoch()
+    {
+        var consensus = new MultiFrameConsensus(() => 500);
+        consensus.SelfEchoFilter.RecordCopiedReply(Reply, 0);
+        consensus.Reset(1);
+        foreach (long at in new long[] { 250, 500 })
+        {
+            var frame = new CaptureFrame(1, 1, 4, new byte[4], at, consensus.CaptureGeneration, 1);
+            Assert.True(consensus.BeginFrame(frame));
+            var result = consensus.CompleteFrame(frame,
+                [new ParsedMessage("Kim", Reply, ChatChannel.Team, DetectedLanguage.English)], MySettings);
+            if (at == 500) Assert.Equal(MessageStatus.Pending, Assert.Single(result).Message.Status);
+        }
+    }
 }

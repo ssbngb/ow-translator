@@ -905,4 +905,67 @@ public sealed class PipelineCoordinatorTests : IDisposable
         call.Reply.SetResult(new("allowed", ProviderId.EdgeFree));
         Assert.Equal(MessageStatus.Translated, (await item.Completion.WaitAsync(TimeSpan.FromSeconds(5))).Status);
     }
+
+    [Fact]
+    public async Task ResidualOnlyAlignsAndNeverEntersTransport()
+    {
+        OcrLine[] rows = [new("]: lost sender text", new(0, 0, 160, 20), ChatChannel.Team, 1)];
+        Assert.Empty(ObserveRows(rows));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var item = Assert.Single(ObserveRows(rows));
+        Assert.Equal(MessageStatus.SkippedLocal, (await item.Completion.WaitAsync(TimeSpan.FromSeconds(1))).Status);
+        Assert.False(translator.Calls.Reader.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task LateClipboardAcceptanceCannotCrossEpoch()
+    {
+        long original = pipeline.TimelineEpoch;
+        pipeline.ResetEpoch();
+        pipeline.RecordCopiedReply(original, "request 1", pipeline.NowMs);
+        var item = Assert.Single(Commit(1));
+        Assert.Null(item.Commit.SuggestedDisplayName);
+        (await Next()).Reply.SetResult(null);
+        await item.Completion;
+    }
+
+    [Fact]
+    public async Task BurstReservesLocalAndSkipsDoomedFourthWave()
+    {
+        var requests = Channel.CreateUnbounded<TaskCompletionSource<HttpResponseMessage>>();
+        using var policy = new PolicyGate(new() { TranslationMode = TranslationMode.Ai, AllowAiFallback = true,
+            EnableAiContext = false }, (_, _) => new WaveHandler(requests), timeProvider: clock);
+        using var subject = new PipelineCoordinator(policy, new HybridTranslator(policy, new(), clock), clock);
+        var rows = Enumerable.Range(1, 20).Select(i => new OcrLine(i == 20 ? "[Kim]: group up" : $"[Kim]: remote line {i}",
+            new RectD(0, 30 * i, 180, 30 * i + 20), ChatChannel.Team, 1)).ToArray();
+        Assert.Empty(ObserveRows(rows, subject));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var commits = ObserveRows(rows, subject);
+        Assert.Equal(20, commits.Count);
+        for (int wave = 0; wave < 3; wave++)
+        {
+            List<TaskCompletionSource<HttpResponseMessage>> batch = [];
+            for (int i = 0; i < 3; i++)
+                batch.Add(await requests.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3)));
+            clock.Advance(TimeSpan.FromMilliseconds(2300));
+            foreach (var reply in batch) reply.SetResult(new(HttpStatusCode.OK)
+                { Content = new StringContent("""{"choices":[{"message":{"content":"绕左"}}]}""") });
+        }
+        var messages = await Task.WhenAll(commits.Select(c => c.Completion)).WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(MessageStatus.Translated, messages[^1].Status);
+        Assert.Equal(10, messages.Count(m => m.Status == MessageStatus.Translated));
+        Assert.False(requests.Reader.TryRead(out _));
+        Assert.Equal(20, messages.Select(m => m.Seq).Distinct().Count());
+        Assert.Equal(subject.Visible.OrderBy(m => m.DisplayOrder), subject.Visible);
+    }
+
+    private sealed class WaveHandler(Channel<TaskCompletionSource<HttpResponseMessage>> requests) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var result = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            requests.Writer.TryWrite(result);
+            return result.Task.WaitAsync(ct);
+        }
+    }
 }

@@ -191,4 +191,22 @@ public sealed class OverlayLayoutCalculatorTests
         Assert.True(Work.Contains(overlay.PhysicalBounds));
         Assert.False(capture.Intersects(overlay.PhysicalBounds));
     }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(1.25)]
+    [InlineData(1.5)]
+    [InlineData(2)]
+    public void ReplyUsesClearUpperEdge(double scale)
+    {
+        int Px(int value) => (int)(value * scale);
+        int x = scale == 1 ? 0 : -Px(1920);
+        var work = new PhysicalRect(x, 0, Px(1920), Px(1080));
+        var capture = new PhysicalRect(x + Px(100), Px(400), Px(500), Px(240));
+        var (hud, reply) = OverlayLayoutCalculator.Calculate(capture, work, scale, scale,
+            OverlayPosition.Below, 280, 504, 168, preferredWidthDip: 420);
+        Assert.False(capture.Intersects(hud.PhysicalBounds));
+        Assert.False(hud.PhysicalBounds.Intersects(reply.PhysicalBounds));
+        Assert.True(reply.PhysicalBounds.Bottom <= capture.Y);
+    }
 }

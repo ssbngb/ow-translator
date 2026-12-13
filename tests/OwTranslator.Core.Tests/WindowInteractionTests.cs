@@ -113,6 +113,7 @@ public sealed class WindowInteractionTests
                 Assert.True(host.Config.Filters.EnableTeam);
                 Assert.Equal("MercyMain", host.Config.Filters.DisplayName);
                 Assert.Equal(TranslationMode.LocalOnly, host.Config.TranslationMode);
+                MeasureGlossarySearch(main);
                 CheckGlossaryEdits(main, host, glossary);
                 CheckOverlayUpdates();
                 CheckDefaultEndpointConfirmation(main, host, configPath);
@@ -127,8 +128,12 @@ public sealed class WindowInteractionTests
                     Hotkeys = new("Ctrl+Alt+Shift+F6", "Ctrl+Alt+Shift+F7", "Ctrl+Alt+Shift+F8", "Ctrl+Alt+Shift+F9")
                 });
                 main.Show();
+                CheckDesktopAndSandbox(main);
+                CheckProbeDraftVersion(main);
                 CheckHotkeyRollback(main, host, configPath);
                 CheckFocusedHotkeyMessages(main, host, application);
+                CheckBindingFailure(main, host, configPath);
+                CheckDraftIsolation(main, host, configPath);
                 CheckConnectivityDraft(main, host, configPath);
                 main.ClearApiKeyButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 main.AiApiKeyBox.Password = "synthetic-replacement";
@@ -150,6 +155,15 @@ public sealed class WindowInteractionTests
     private static void CheckHotkeyRollback(MainWindow main, AppRuntimeHost host, string path)
     {
         var old = host.Config.Hotkeys;
+        var saved = host.Config;
+        var bytes = File.ReadAllBytes(path);
+        main.SaveWithHotkeys(saved with
+        {
+            Hotkeys = old with { Reply = old.Pause },
+            Filters = saved.Filters with { EnableTeam = !saved.Filters.EnableTeam }
+        }, "Conflict");
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+        Assert.Equal(saved, host.Config);
         var next = old with { Reply = "Ctrl+Alt+Shift+F10" };
         Assert.False(RegisterHotKey(0, 901, 7, 0x75));
         using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -170,6 +184,7 @@ public sealed class WindowInteractionTests
         main.SaveWithHotkeys(host.Config with { Hotkeys = next }, "Saved");
         Assert.Contains($"{next.Reply} 回话", main.HotkeySummaryText.Text);
         Assert.Contains(next.Reply, main.TrayTooltip);
+        Assert.Contains(next.Reply, main.DockReplyBtn.Content.ToString());
         Assert.DoesNotContain(old.Reply, main.TrayTooltip);
         Assert.Equal(next, new ConfigStore(path).Load().Hotkeys);
         main.SaveWithHotkeys(host.Config with { Hotkeys = old }, "Restored");
@@ -371,6 +386,9 @@ public sealed class WindowInteractionTests
             PumpUntil(reply.Dispatcher, () => host.ReplyBar.Snapshot.State == ReplyBarState.CopiedToast &&
                 reply.InputBox.IsReadOnly);
             Assert.Equal("edited result", writer.Text);
+        var dashboard = Assert.IsType<MainWindow>(main);
+        PumpUntil(main.Dispatcher, () => dashboard.FeedbackBannerText.Text.Contains("已复制"));
+        Assert.DoesNotContain("edited result", dashboard.FeedbackBannerText.Text);
             Assert.Equal(1, writer.AcceptedCount);
             RaiseReplyKey(reply, Key.Enter, keyUp: true);
 
@@ -892,7 +910,130 @@ public sealed class WindowInteractionTests
             overlay.UpdateConfig(new AppConfig { MaxVisibleLines = 2, ShowOriginalInOverlay = true });
             Assert.Equal("msg", Assert.IsType<TranslationOverlayWindow.OverlayLineItem>(overlay.LinesList.Items[0]).OriginalBody);
             Assert.True(overlay.MeasureDesiredHeight(300) > translatedOnlyHeight);
+            var handle = typeof(TranslationOverlayWindow).GetField("hwnd",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var original = overlay.WindowHandle;
+            try
+            {
+                handle.SetValue(overlay, (nint)0);
+                overlay.UpdateCaptureRect(capture, displayChanged: true);
+                Assert.False(overlay.IsVisible);
+            }
+            finally { handle.SetValue(overlay, original); }
         }
         finally { overlay.Close(); }
+    }
+
+    private static void CheckBindingFailure(MainWindow main, AppRuntimeHost host, string path)
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var field = typeof(AppRuntimeHost).GetField("suggestedName", flags)!;
+        field.SetValue(host, "NewName");
+        typeof(MainWindow).GetMethod("OnSuggestedDisplayNameChanged", flags)!.Invoke(main, ["NewName"]);
+        PumpUntil(main.Dispatcher, () => main.SuggestedNameBanner.Visibility == Visibility.Visible);
+        var button = ((Grid)main.SuggestedNameBanner.Child).Children.OfType<StackPanel>().Single().Children.OfType<Button>().First();
+        string? prior = host.Config.Filters.DisplayName;
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(prior, host.Config.Filters.DisplayName);
+        Assert.Equal(Visibility.Visible, main.SuggestedNameBanner.Visibility);
+        host.ClearHistory();
+        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(prior, new ConfigStore(path).Load().Filters.DisplayName);
+        Assert.Equal(Visibility.Collapsed, main.SuggestedNameBanner.Visibility);
+    }
+
+    private static void CheckDraftIsolation(MainWindow main, AppRuntimeHost host, string path)
+    {
+        host.UpdateConfig(host.Config with { TranslationMode = TranslationMode.Free });
+        main.ModeAiRadio.IsChecked = true;
+        main.AiTimeoutBox.Clear();
+        main.AiModelBox.Text = "unsaved";
+        main.ModeLocalRadio.IsChecked = true;
+        bool saved = main.SaveTranslationSettings();
+        var original = host.Config.Theme;
+        var changed = original == AppTheme.Light ? main.ThemeDarkRadio : main.ThemeLightRadio;
+        changed.IsChecked = true;
+        string draft = main.AiModelBox.Text;
+        var active = host.Config.Theme;
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            (original == AppTheme.Light ? main.ThemeLightRadio : main.ThemeDarkRadio).IsChecked = true;
+        Assert.Equal((true, TranslationMode.LocalOnly, "unsaved", active),
+            (saved, new ConfigStore(path).Load().TranslationMode, draft, ThemeManager.CurrentTheme));
+        Assert.Equal(active, host.Config.Theme);
+        main.AiTimeoutBox.Text = host.Config.AiTimeoutMs.ToString();
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(3, false)]
+    [InlineData(4, false)]
+    public void PlacementMustBeReadBack(int scenario, bool expected)
+    {
+        PhysicalRect target = new(0, 0, 100, 100), capture = new(0, 100, 100, 100);
+        int moves = 0;
+        Assert.Equal(expected, TranslationOverlayWindow.TryPlaceAndVerify(target, capture,
+            () => scenario == 4 ? null : moves == 2 && scenario == 1 ? target : capture,
+            () => ++moves > 1 && scenario != 2));
+        Assert.Equal(2, moves);
+    }
+
+    private static void MeasureGlossarySearch(MainWindow main)
+    {
+        var filter = typeof(MainWindow).GetMethod("ApplyGlossaryFilter",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.CreateDelegate<Action>(main);
+        int count = main.GlossaryGrid.Items.Count;
+        var bytes = AllocationTests.Measure($"search{count}", 30, filter);
+        Assert.Equal(count, main.GlossaryGrid.Items.Count);
+        Assert.True(bytes < 500_000, $"allocated {bytes}");
+    }
+
+    private static void CheckDesktopAndSandbox(MainWindow main)
+    {
+        int revision = main.DisplayRevision;
+        for (int i = 0; i < 20; i++) main.OnDisplayMessage(0x001a);
+        PumpUntil(main.Dispatcher, () => main.DisplayRevision > revision);
+        Assert.Equal(revision + 1, main.DisplayRevision);
+        int calls = 0;
+        var first = new TaskCompletionSource<SandboxTranslation>();
+        CancellationToken token = default;
+        Task<SandboxTranslation> Send(string input, CancellationToken ct)
+        {
+            calls++;
+            if (input == "A") { token = ct; return first.Task; }
+            return Task.FromResult(new SandboxTranslation(null, null));
+        }
+        main.SandboxInputBox.Text = "A";
+        var a = main.RunSandboxAsync(Send);
+        for (int i = 0; i < 20; i++) Assert.True(main.RunSandboxAsync(Send).IsCompleted);
+        Assert.Equal(1, calls);
+        main.SandboxInputBox.Text = "B";
+        Assert.True(token.IsCancellationRequested);
+        var b = main.RunSandboxAsync(Send);
+        PumpUntil(main.Dispatcher, () => b.IsCompletedSuccessfully);
+        Assert.Contains("拦截", main.SandboxResultText.Text);
+        first.SetException(new IOException());
+        PumpUntil(main.Dispatcher, () => a.IsCompletedSuccessfully);
+        Assert.Contains("拦截", main.SandboxResultText.Text);
+        Assert.Equal(2, calls);
+    }
+
+    private static void CheckProbeDraftVersion(MainWindow main)
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        main.ModeAiRadio.IsChecked = true;
+        main.AiBaseUrlBox.Text = $"http://{listener.LocalEndpoint}";
+        main.AiModelBox.Text = "versionA";
+        main.TestConnectivityBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        PumpUntil(main.Dispatcher, listener.Pending);
+        using var client = listener.AcceptTcpClient();
+        main.AiModelBox.Text = "versionB";
+        main.AiModelBox.Text = "versionA";
+        client.GetStream().Write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"u8);
+        PumpUntil(main.Dispatcher, () => main.TestConnectivityBtn.IsEnabled);
+        Assert.Empty(main.ConnectivityResultText.Text);
+        main.ModeLocalRadio.IsChecked = true;
     }
 }

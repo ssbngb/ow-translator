@@ -125,4 +125,40 @@ public class OcrImagingTests
         pixel[2] = (byte)r;
         pixel[3] = 0;
     }
+
+    [Fact]
+    public void TwoColumnsAreNotLanguageAlternatives()
+    {
+        var fusion = new OwTranslator.Ocr.WinOcr.WindowsOcrLineFusion();
+        fusion.AddLanguage("en", 0, [new("hello", new(0, 0, 100, 20))]);
+        fusion.AddLanguage("ko", 1, [new("안녕", new(500, 0, 620, 20))]);
+        Assert.Equal(2, fusion.Result().Count);
+    }
+
+    [Fact]
+    public void BackgroundVotesCannotOutvoteInteriorInk()
+    {
+        var frame = Frame(34, 14);
+        for (int y = 0; y < 14; y++)
+            for (int x = 0; x < 34; x++)
+                if (x >= 7 && x < 27 && y >= 5 && y < 10) SetPixel(frame, x, y, 56, 189, 248);
+                else SetPixel(frame, x, y, 255, 170, 0);
+        var line = ChannelColorSampler.Apply(frame, new("hello", new(2, 2, 32, 12)));
+        Assert.Equal(ChatChannel.Team, line.Channel);
+        Assert.Equal(new RectD(2, 2, 32, 12), line.BBox);
+        Assert.Equal(new RectD(7, 5, 27, 10), line.InkBox);
+        Assert.Equal(ChatChannel.All, ChannelColorSampler.Apply(frame, line, false, false).Channel);
+    }
+
+    [Fact]
+    public void ReusableScaleBufferPreservesEveryPixel()
+    {
+        var frame = Frame(501, 251, 2016);
+        new Random(71).NextBytes(frame.BgraData);
+        var expected = OcrImagePreprocessor.Resize(frame, 1.5);
+        var buffer = new byte[expected.BgraData.Length];
+        var actual = OcrImagePreprocessor.ResizeInto(frame, 1.5, buffer);
+        Assert.Same(buffer, actual.BgraData);
+        Assert.Equal(expected.BgraData, actual.BgraData);
+    }
 }

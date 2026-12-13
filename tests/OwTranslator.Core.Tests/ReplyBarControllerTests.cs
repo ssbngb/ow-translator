@@ -311,4 +311,71 @@ public sealed class ReplyBarControllerTests : IDisposable
     private Task<int> NextAttempt() => clipboard.Attempted.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
 
     public void Dispose() => controller.Dispose();
+
+    [Fact]
+    public async Task FailureKeepsTargetUntilExplicitRetranslation()
+    {
+        controller.SetLastSpeakerLanguage(DetectedLanguage.Korean);
+        clipboard.Results.Enqueue(ClipboardWriteResult.Failed);
+        var send = controller.SubmitAsync("草稿");
+        translator.Calls[0].Result.SetResult(new("ko", ProviderId.LocalGlossary));
+        await send;
+        controller.OnExternalDeactivate();
+        controller.SetLastSpeakerLanguage(DetectedLanguage.Japanese);
+        controller.Open(12);
+        Assert.Equal(DetectedLanguage.Korean, controller.Snapshot.AutoTarget);
+        var change = controller.RetranslatePreviewAsync(DetectedLanguage.Japanese);
+        Assert.Equal(2, translator.Calls.Count);
+        translator.Calls[1].Result.SetResult(new("ja", ProviderId.LocalGlossary));
+        await change;
+        await controller.RetryCopy();
+        Assert.Equal(["ko"], clipboard.Attempts);
+        await controller.ConfirmPreviewAsync();
+        Assert.Equal(["ko", "ja"], clipboard.Attempts);
+    }
+
+    [Fact]
+    public async Task UnexpectedTranslatorErrorRestoresEditing()
+    {
+        var task = controller.SubmitAsync("草稿");
+        translator.Calls.Single().Result.SetException(new InvalidOperationException());
+        await task;
+        Assert.Equal(ReplyBarState.TranslationFailed, controller.Snapshot.State);
+        Assert.Equal("草稿", controller.Snapshot.Draft);
+        Assert.Empty(clipboard.Attempts);
+    }
+
+    [Fact]
+    public async Task ReservedCopyCannotBeAcceptedTwiceOrRetriedOnReopen()
+    {
+        var gate = new ReservationClipboard();
+        using var bar = new ReplyBarController(translator, gate, foreground, () => 5,
+            (text, at) => echoes.Add((text, at)), () => 100, time);
+        bar.Open(1);
+        var task = bar.SubmitAsync("草稿");
+        translator.Calls.Single().Result.SetResult(new("yes", ProviderId.LocalGlossary));
+        await gate.Reserved.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        bar.OnExternalDeactivate();
+        bar.Open(1);
+        gate.Accept.SetResult();
+        await task;
+        Assert.Single(echoes);
+        Assert.Null(bar.Snapshot.RetryText);
+    }
+
+    private sealed class ReservationClipboard : IReplyClipboard
+    {
+        public TaskCompletionSource Reserved = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Accept = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ClipboardWriteResult TrySetText(nint owner, string text) => throw new NotSupportedException();
+        public async Task<ClipboardWriteResult> TrySetTextAsync(nint owner, string text, Func<bool> reserve, Action? accepted = null)
+        {
+            if (!reserve()) return ClipboardWriteResult.Cancelled;
+            Reserved.SetResult();
+            await Accept.Task;
+            accepted!();
+            accepted();
+            return ClipboardWriteResult.Success;
+        }
+    }
 }

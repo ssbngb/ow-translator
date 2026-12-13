@@ -101,4 +101,22 @@ public sealed class PatrolTests
         hit = false;
         Assert.False(Poll(4900, 5));
     }
+
+    [Fact]
+    public void MissedGridStrokeTriggersBoundedCheck()
+    {
+        var scheduler = new AdaptivePatrolScheduler();
+        var engine = new object();
+        CaptureFrame Image(long ms) => new(501, 251, 2016, new byte[2016 * 251], ms, 0, 0);
+        var first = Image(0);
+        Assert.True(scheduler.TryBegin(engine, first, false));
+        scheduler.Finish(engine, first);
+        var same = Image(750);
+        same.BgraData[3] = same.BgraData[2015] = 255;
+        Assert.False(scheduler.TryBegin(engine, same, false));
+        var changed = Image(1500);
+        for (int y = 234; y < 250; y++) changed.BgraData[y * 2016 + 4] = 255;
+        Assert.Equal(PixelDiffDetector.Signature(first), PixelDiffDetector.Signature(changed));
+        Assert.True(scheduler.TryBegin(engine, changed, false));
+    }
 }

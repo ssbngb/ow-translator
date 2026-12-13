@@ -485,4 +485,80 @@ public sealed class WorkerClientTests
             exit.TrySetResult(0);
         }
     }
+
+    [Fact]
+    public async Task UnexpectedSetupFailureSelectsFallback()
+    {
+        using var rig = new Rig(Behavior.Success);
+        await rig.Client.StartAsync();
+        using var client = new OneOcrWorkerClient(() => throw new InvalidOperationException("private"),
+            () => Assert.Fail(), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+        await client.StartAsync();
+        Assert.Same(rig.Client, new OcrRuntimeManager(client, rig.Client).ActiveEngine);
+        Assert.Equal(OcrEngineState.OcrUnavailable, client.State);
+        Assert.DoesNotContain("private", client.LastFailure);
+    }
+
+    [Fact]
+    public async Task LateSetupIsReapedBeforeRetry()
+    {
+        var clock = new ManualTimeProvider();
+        var late = new TestWorker(Behavior.Success);
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int starts = 0;
+        using var client = new OneOcrWorkerClient(() =>
+        {
+            if (++starts == 1)
+            {
+                entered.SetResult();
+                release.Wait(TimeSpan.FromSeconds(3));
+                return late;
+            }
+            Assert.True(late.Disposed);
+            return new TestWorker(Behavior.Success);
+        }, () => Assert.Fail(), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1), clock);
+        var startup = client.StartAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        clock.Advance(TimeSpan.FromSeconds(5));
+        release.Set();
+        await startup.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(2, starts);
+        Assert.Equal(OcrEngineState.Ready, client.State);
+    }
+
+    [Fact]
+    public async Task TwoRejectedFramesKeepLiveConnection()
+    {
+        int starts = 0, calls = 0, marks = 0;
+        using var client = new OneOcrWorkerClient(() =>
+        {
+            starts++;
+            return new RejectingWorker(() => ++calls);
+        }, () => marks++, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+        for (int i = 0; i < 2; i++)
+        {
+            await Assert.ThrowsAsync<OcrFrameDroppedException>(() => client.RecognizeAsync(Pixel));
+            Assert.Equal(OcrEngineState.Ready, client.State);
+        }
+        Assert.Equal("ok", Assert.Single(await client.RecognizeAsync(Pixel)).Text);
+        Assert.Equal((1, 3, 0), (starts, calls, marks));
+    }
+
+    private sealed class RejectingWorker(Func<int> count) : IWorkerProcess
+    {
+        private readonly CancellationTokenSource stop = new();
+        public int? Id => null;
+        public Task<int> WaitForExitAsync(CancellationToken ct) => Task.FromResult(0);
+        public async Task<Stream> ConnectAsync(CancellationToken ct)
+        {
+            string name = Guid.NewGuid().ToString("N");
+            _ = OneOcrWorkerHost.ListenAsync(name, (_, _, _) =>
+                count() <= 2 ? throw new OneOcrNativeStatusException(5) : [new("ok", new(0, 0, 1, 1))], stop.Token);
+            var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, OneOcrWorkerHost.Options);
+            await pipe.ConnectAsync(ct);
+            return pipe;
+        }
+        public void Dispose() { stop.Cancel(); stop.Dispose(); }
+    }
 }

@@ -397,4 +397,50 @@ public sealed class GlossaryTests
         Assert.True(cache.TryGet(1, out var value));
         Assert.Equal("A", value);
     }
+
+    [Theory]
+    [InlineData("use ＮＡＮＯ now", English)]
+    [InlineData("tank  diff now", English)]
+    [InlineData("방벽이 없어", Korean)]
+    public void InlineNormalizationMatchesWholePhrase(string input, DetectedLanguage source)
+    {
+        var phrase = new GlossaryStore().Snapshot.Protect(input, source, Chinese);
+        Assert.Contains("⟪OWX", phrase.Text);
+        Assert.True(phrase.TryRestore(phrase.Text, out var translated));
+        Assert.NotEqual(input, translated);
+    }
+
+    [Fact]
+    public void CompoundAndBrokenDuplicateAreNotTerms()
+    {
+        var engine = new GlossaryStore().Snapshot;
+        Assert.Equal("大招牌", engine.Protect("大招牌", Chinese, English).Text);
+        Assert.Contains("⟪OWX", engine.Protect("大招全交", Chinese, English).Text);
+        Assert.Contains("⟪OWX", engine.Protect("炮台拆掉", Chinese, English).Text);
+        Assert.Contains("⟪OWX", engine.Protect("辅助别送", Chinese, English).Text);
+        var term = engine.Protect("nano", English, Chinese);
+        Assert.False(term.TryRestore(term.Text + term.Text[..9], out _));
+    }
+
+    [Fact]
+    public void PatchRoundTripsRemovedBuiltInAndOverrides()
+    {
+        using var fixture = new GlossaryIoFixture();
+        var store = fixture.Store;
+        var en = DetectedLanguage.English;
+        var zh = DetectedLanguage.Chinese;
+        Assert.True(store.Remove("gg", en, zh));
+        var first = store.Snapshot.Entries.First();
+        store.Upsert(first with { Translation = "替换" });
+        store.Upsert(new("custom patch", "新增", en, zh));
+        Assert.Equal(3, store.Export(fixture.ExternalPath, true));
+        var other = new GlossaryStore();
+        other.Import(fixture.ExternalPath);
+        Assert.True(other.Snapshot.TryTranslate("gg", en, zh, out _));
+        for (int i = 0; i < 2; i++)
+        {
+            other.Import(fixture.ExternalPath, applyRemovals: true);
+            Assert.Equal(store.Snapshot.GlossaryVersionHash, other.Snapshot.GlossaryVersionHash);
+        }
+    }
 }

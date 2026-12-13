@@ -26,12 +26,12 @@ public sealed class AppRuntimeHostTests : IDisposable
 
     public AppRuntimeHostTests() : this(null) { }
 
-    internal AppRuntimeHostTests(IReplyClipboard? nativeClipboard)
+    internal AppRuntimeHostTests(IReplyClipboard? nativeClipboard, int limit = 2600)
     {
         store = new(Path.Combine(folder, "config.json"));
         store.Save(new() { TranslationMode = TranslationMode.LocalOnly, CaptureAnchor = new(10, 12, 20, 10, 800, 600) });
         capture = new(clock);
-        windows = new(["ja-JP"], new Backend(), clock);
+        windows = new(["ja-JP"], new Backend(limit), clock);
         host = new(store, new GlossaryStore(Path.Combine(folder, "glossary.json")), clock, game, capture, windows,
             engine, () => new(-1920, -200, 3840, 1500), nativeClipboard ?? clipboard, new Foreground());
     }
@@ -520,7 +520,8 @@ public sealed class AppRuntimeHostTests : IDisposable
         internal int Calls;
         internal volatile byte Blue = 248;
         internal volatile CaptureStatus Status = CaptureStatus.Captured;
-        public long DisplayGeneration { get; private set; }
+        internal bool FailMetadata;
+        public long DisplayGeneration { get { if (FailMetadata) { FailMetadata = false; throw new InvalidOperationException(); } return field; } private set; }
         public void NotifyDisplayChanged() => DisplayGeneration++;
         public ScreenCaptureResult Capture(CaptureSelection selection, long generation, long epoch)
         {
@@ -550,9 +551,9 @@ public sealed class AppRuntimeHostTests : IDisposable
         }
     }
 
-    private sealed class Backend : IWinRtOcrBackend
+    private sealed class Backend(int limit) : IWinRtOcrBackend
     {
-        public int MaxImageDimension => 2600;
+        public int MaxImageDimension => limit;
         public IReadOnlyList<string> AvailableLanguages => ["ja-JP", "ko-KR"];
         public Task<IReadOnlyList<WindowsOcrLine>> RecognizeAsync(string language, ScaledOcrImage image, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<WindowsOcrLine>>([]);
@@ -578,5 +579,199 @@ public sealed class AppRuntimeHostTests : IDisposable
     {
         host.Dispose();
         Directory.Delete(folder, recursive: true);
+    }
+
+    [Fact]
+    public async Task MetadataFaultDoesNotStrandEngine()
+    {
+        capture.FailMetadata = true;
+        host.StartMonitoring();
+        await Until(() => capture.Calls > 0);
+    }
+
+    [Fact]
+    public async Task DemoToGameStartsConsentedWatcher()
+    {
+        host.UpdateConfig(host.Config with { HasAcceptedPrivacyNotice = true, AutoMonitorOnGameLaunch = true, DemoMode = true });
+        host.ConfigureAutoMonitoring();
+        host.UpdateConfig(host.Config with { DemoMode = false });
+        await Until(() => capture.Calls > 0);
+    }
+
+    [Fact]
+    public async Task HistoryAcceptanceDoesNotBlockStatusOrReset()
+    {
+        var blocked = new BlockedClipboard();
+        using var rig = new AppRuntimeHostTests(blocked);
+        rig.host.UpsertGlossaryEntry(new("hold", "等", DetectedLanguage.English, DetectedLanguage.Chinese));
+        rig.host.StartMonitoring();
+        await rig.Until(() => rig.host.History.Count == 1);
+        var entry = rig.host.History.Single();
+        var copy = Task.Run(() => rig.host.CopyHistoryAsync(entry, false));
+        try
+        {
+            await blocked.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await Task.Run(() =>
+            {
+                for (int i = 0; i < 20; i++)
+                {
+                    rig.clock.Advance(TimeSpan.FromMilliseconds(250));
+                    _ = rig.host.Status;
+                }
+                rig.host.ClearHistory();
+            }).WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        finally { blocked.Resume.Set(); }
+        Assert.True(await copy);
+        Assert.False(await rig.host.CopyHistoryAsync(entry, false));
+    }
+
+    private sealed class BlockedClipboard : IReplyClipboard
+    {
+        internal TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal ManualResetEventSlim Resume = new();
+        public ClipboardWriteResult TrySetText(nint owner, string text)
+        {
+            Started.TrySetResult();
+            return Resume.Wait(TimeSpan.FromSeconds(4)) ? ClipboardWriteResult.Success : ClipboardWriteResult.Failed;
+        }
+    }
+
+    [Fact]
+    public void LateTransportCannotRepopulateHealth()
+    {
+        ITranslatorDiagnostics sink = new AppRuntimeHost.Diagnostics(host);
+        var diagnostic = new TranslatorDiagnostic("localhost", "/", 200, 3);
+        sink.Record(0, ProviderId.GoogleFree, TransportErrorKind.None, diagnostic);
+        Assert.NotNull(host.Status.Providers.Google.LastTransport);
+        host.UpdateConfig(host.Config with { TranslationMode = TranslationMode.Free });
+        Assert.Null(host.Status.Providers.Google.LastTransport);
+        sink.Record(1, ProviderId.GoogleFree, TransportErrorKind.None, diagnostic with { StatusCode = 204 });
+        sink.Record(0, ProviderId.GoogleFree, TransportErrorKind.None, diagnostic);
+        Assert.Equal(204, host.Status.Providers.Google.LastTransport?.StatusCode);
+    }
+
+    [Fact]
+    public async Task QueuedLinesDiscardedAfterClear()
+    {
+        using var release = new ManualResetEventSlim();
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.StatusSnapshotChanged += _ => { blocked.TrySetResult(); release.Wait(TimeSpan.FromSeconds(5)); };
+        int stale = 0;
+        host.VisibleLinesChanged += lines => { if (lines.Count > 0) Interlocked.Increment(ref stale); };
+        host.UpsertGlossaryEntry(new("hold", "等", DetectedLanguage.English, DetectedLanguage.Chinese));
+        host.StartMonitoring();
+        try
+        {
+            await blocked.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await Until(() => host.VisibleLines.Count > 0);
+            host.StopMonitoring();
+            host.ClearHistory();
+        }
+        finally { release.Set(); }
+        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.HistoryChanged += () => drained.TrySetResult();
+        host.ClearHistory();
+        await drained.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(0, stale);
+    }
+
+    [Fact]
+    public async Task MixedSpeakerUsesPrimaryLanguage()
+    {
+        engine.Text = "[Ana]: Ana 뒤에 있어";
+        host.StartMonitoring();
+        await Until(() => host.LastSpeakerLanguage == DetectedLanguage.Korean);
+        Assert.Equal(DetectedLanguage.Korean, host.ReplyBar.Snapshot.AutoTarget);
+    }
+
+    [Fact]
+    public async Task OneOcrCalibratesWithoutWinRt()
+    {
+        using var rig = new AppRuntimeHostTests(null, 0);
+        PhysicalRect rect = new(-90, 110, 501, 251);
+        rig.host.SaveGameCaptureAnchor(rect);
+        rig.host.StartMonitoring();
+        await rig.Until(() => rig.engine.Calls >= 2);
+        rig.host.UpdateConfig(rig.host.Config with { OcrEngineMode = OcrEngineMode.WindowsOcr });
+        Assert.False(rig.host.ValidateSelectionRect(rect));
+        Assert.Equal(OcrEngineState.OcrUnavailable, rig.host.Status.OcrState);
+    }
+
+    [Fact]
+    public async Task BlockedHistoryConsumerCoalescesTenThousandResets()
+    {
+        int count = 0;
+        using var unblock = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.HistoryChanged += () =>
+        {
+            Interlocked.Increment(ref count);
+            entered.TrySetResult();
+            unblock.Wait(TimeSpan.FromSeconds(10));
+        };
+        host.ClearHistory();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        try
+        {
+            for (int i = 0; i < 10000; i++) host.ClearHistory();
+            host.ReplyBar.StateChanged += _ => drained.TrySetResult();
+            host.ReplyBar.Open(1);
+        }
+        finally { unblock.Set(); }
+        await drained.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.InRange(count, 1, 2);
+    }
+
+    [Fact]
+    public void DispatcherProjectionsHoldOnlyLatestPerKind()
+    {
+        var pending = new List<Action>();
+        var queue = new LatestActions(pending.Add);
+        var results = new List<int>();
+        for (int i = 0; i < 10000; i++)
+        {
+            int revision = i;
+            foreach (string key in new[] { "status", "visible", "history" })
+                queue.Post(key, () => results.Add(revision));
+        }
+        Assert.Equal(3, pending.Count);
+        foreach (var callback in pending) callback();
+        Assert.Equal([9999, 9999, 9999], results);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShutdownWaitsForSubscriberWithinBudget(bool timeout)
+    {
+        using var release = new ManualResetEventSlim();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.HistoryChanged += () => { started.TrySetResult(); release.Wait(TimeSpan.FromSeconds(8)); };
+        host.StartMonitoring();
+        host.ClearHistory();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        try
+        {
+            var completion = host.ShutdownCompletion;
+            host.Dispose();
+            host.Dispose();
+            Assert.Same(completion, host.ShutdownCompletion);
+            Assert.False(completion.IsCompleted);
+            if (!timeout) release.Set();
+            Assert.Equal(!timeout, await completion.WaitAsync(TimeSpan.FromSeconds(4)));
+            Assert.Throws<ObjectDisposedException>(() => host.UpdateConfig(host.Config));
+        }
+        finally { release.Set(); }
+    }
+
+    [Fact]
+    public void CalibrationRejectsOnlyUnmappedStrips()
+    {
+        PhysicalRect candidate = new(-100, -70, 200, 60);
+        PhysicalRect left = new(-500, -100, 500, 300);
+        Assert.True(host.ValidateSelectionRect(candidate, [left, new(0, -100, 300, 300)]));
+        Assert.False(host.ValidateSelectionRect(candidate, [left, new(2, -100, 300, 300)]));
     }
 }
