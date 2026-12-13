@@ -229,4 +229,49 @@ public sealed class SelfEchoFilterTests
             if (at == 500) Assert.Equal(MessageStatus.Pending, Assert.Single(result).Message.Status);
         }
     }
+
+    [Theory]
+    [InlineData("Kim#1234", "Kim", "좋은 팀이야", "종은 팀이야", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("Kim#1234", "Kim", "좋은 팀이야", "종은팀이야", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("Kim#1234", "Kim", "좋은 팀이야", "좋은팀이야", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("Kim#1234", "Kim", "너두", "넏우", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("Kim#1234", "Kim", "Good team!", "Good team !", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("推车公主＃1234", "推车 公主", "좋은 팀이야", "종은팀이야", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("봄속에#1234", "봄 속에", "좋은 팀이야", "종은 팀이야", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("Kim#1234", "Kim", "힐좀", "할좀", MessageStatus.Pending)]
+    [InlineData("Kim#1234", "Kim", "좋은 팀이야!", "좋은 팀이야?", MessageStatus.Pending)]
+    [InlineData("Kim#1234", "Kim", "좋은 1팀이야", "좋은 2팀이야", MessageStatus.Pending)]
+    [InlineData("Kim#1234", "Other", "좋은 팀이야", "종은 팀이야", MessageStatus.Pending)]
+    public void SelfEchoSuppressesHangulOcrJitterFullwidthTagAndCjkNameSpacing(
+        string displayName, string sender, string copied, string observed, MessageStatus expected)
+    {
+        var replay = new Replay { Settings = MySettings with { DisplayName = displayName } };
+        replay.Copy(copied, 1000);
+        Assert.Equal(expected, replay.Append(sender, observed, 1050).Message.Status);
+    }
+
+    [Fact]
+    public void SelfEchoUsesFirstEvidenceSpellingWhenConfirmationFrameJitters()
+    {
+        var replay = new Replay { Settings = MySettings with { DisplayName = "推车公主#1234" } };
+        replay.Copy("좋은 팀이야", 1000);
+        var frame1 = replay.Begin(1050);
+        Assert.Empty(replay.Consensus.CompleteFrame(frame1,
+            [new ParsedMessage("推车公主", "좋은 팀이야", ChatChannel.Team, DetectedLanguage.Korean)], replay.Settings));
+        var frame2 = replay.Begin(1100);
+        var commit = Assert.Single(replay.Consensus.CompleteFrame(frame2,
+            [new ParsedMessage("推车公主", "종은 팀이야", ChatChannel.Team, DetectedLanguage.Korean)], replay.Settings));
+        Assert.Equal(MessageStatus.SuppressedSelfEcho, commit.Message.Status);
+    }
+
+    [Fact]
+    public void UnboundUserStillGetsBindingSuggestionOnHangulOcrJitter()
+    {
+        var replay = new Replay { Settings = MySettings with { DisplayName = null } };
+        replay.Copy("좋은 팀이야", 1000);
+        var suggested = replay.Append("推车公主", "종은팀이야", 1050);
+        Assert.Equal(MessageStatus.Pending, suggested.Message.Status);
+        Assert.True(suggested.SuppressAutoTargetLangUpdate);
+        Assert.Equal("推车公主", suggested.SuggestedDisplayName);
+    }
 }

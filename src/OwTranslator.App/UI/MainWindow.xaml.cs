@@ -1143,7 +1143,17 @@ public partial class MainWindow : Window
             OverlayMaxWidthDip = Math.Round(OverlayWidthSlider.Value),
             FontSizeDip = Math.Round(FontSizeSlider.Value),
             OverlayOpacity = Math.Round(OpacitySlider.Value, 2),
-            IdleFadeSeconds = fade
+            IdleFadeSeconds = fade,
+            Filters = cfg.Filters with
+            {
+                EnableTeam = FilterTeamCheck.IsChecked == true,
+                EnableAll = FilterAllCheck.IsChecked == true,
+                EnableGroup = FilterGroupCheck.IsChecked == true,
+                EnableWhisper = FilterWhisperCheck.IsChecked == true,
+                EnableSystemFilter = FilterSystemCheck.IsChecked == true,
+                EnableSelfEchoFilter = FilterSelfEchoCheck.IsChecked == true,
+                DisplayName = string.IsNullOrWhiteSpace(DisplayNameBox.Text) ? null : DisplayNameBox.Text.Trim()
+            }
         };
     }
 

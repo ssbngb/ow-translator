@@ -1402,4 +1402,72 @@ public sealed class TranslatorTests
         breaker.ResetNetworkFailures();
         Assert.True(breaker.IsCoolingDown);
     }
+
+    [Fact]
+    public async Task IncomingAiPromptGuidesOcrTypoRecoveryAndSetsLowTemperatureOnlyForDeepSeek()
+    {
+        string? deepSeekIncomingPrompt = null, deepSeekOutgoingPrompt = null;
+        double? deepSeekTemp = null;
+        bool customHadTemp = false;
+
+        using var deepSeekGate = new PolicyGate(new() { TranslationMode = TranslationMode.Ai, AllowAiFallback = false },
+            (_, _) => new Handler(async (req, ct) =>
+            {
+                using var doc = JsonDocument.Parse(await req.Content!.ReadAsStringAsync(ct));
+                string sys = doc.RootElement.GetProperty("messages")[0].GetProperty("content").GetString()!;
+                string user = doc.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!;
+                if (doc.RootElement.TryGetProperty("temperature", out var temp)) deepSeekTemp = temp.GetDouble();
+                if (user == "종은 팀이야") deepSeekIncomingPrompt = sys;
+                else deepSeekOutgoingPrompt = sys;
+                return Reply(AiCompletion(user == "종은 팀이야" ? "好队伍" : "좋은 팀이야"));
+            }));
+        var deepSeek = new HybridTranslator(deepSeekGate, new GlossaryStore());
+        Assert.Equal("好队伍", (await deepSeek.TranslateAsync(
+            new("종은 팀이야", DetectedLanguage.Korean, DetectedLanguage.Chinese, TranslationDirection.Incoming, deepSeekGate.Snapshot.Generation),
+            TimeSpan.FromSeconds(3), default))?.Text);
+        Assert.Equal("좋은 팀이야", (await deepSeek.TranslateAsync(
+            new("好队伍啊", DetectedLanguage.Chinese, DetectedLanguage.Korean, TranslationDirection.Outgoing, deepSeekGate.Snapshot.Generation),
+            TimeSpan.FromSeconds(3), default))?.Text);
+
+        Assert.NotNull(deepSeekIncomingPrompt);
+        Assert.Contains("OCR", deepSeekIncomingPrompt, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("typo", deepSeekIncomingPrompt, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("OCR", deepSeekOutgoingPrompt!, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0.2, deepSeekTemp);
+
+        using var customGate = new PolicyGate(new()
+        {
+            TranslationMode = TranslationMode.Ai, AllowAiFallback = false, ApiBaseUrl = "https://example.test/v1"
+        }, (_, _) => new Handler(async (req, ct) =>
+        {
+            using var doc = JsonDocument.Parse(await req.Content!.ReadAsStringAsync(ct));
+            customHadTemp = doc.RootElement.TryGetProperty("temperature", out _);
+            return Reply(AiCompletion("好队伍"));
+        }));
+        var custom = new HybridTranslator(customGate, new GlossaryStore());
+        Assert.Equal("好队伍", (await custom.TranslateAsync(
+            new("종은 팀이야", DetectedLanguage.Korean, DetectedLanguage.Chinese, TranslationDirection.Incoming, customGate.Snapshot.Generation),
+            TimeSpan.FromSeconds(3), default))?.Text);
+        Assert.False(customHadTemp);
+    }
+
+    [Fact]
+    public async Task IncomingUntranslatedShortHangulEchoIsRejectedAndFallsBack()
+    {
+        using var gate = new PolicyGate(new() { TranslationMode = TranslationMode.Ai, AllowAiFallback = true },
+            (provider, _) => new Handler((req, _) =>
+            {
+                if (provider.Host == "api.deepseek.com") return Task.FromResult(Reply(AiCompletion("졸려")));
+                if (provider.Host == "cn.bing.com")
+                    return Task.FromResult(req.Method == HttpMethod.Get
+                        ? Reply(Page())
+                        : Reply("""[{"translations":[{"text":"졸려"}]}]"""));
+                return Task.FromResult(Reply("""{"responseData":{"translatedText":"困了"},"responseStatus":200}"""));
+            }));
+        var hybrid = new HybridTranslator(gate, new GlossaryStore());
+        var result = await hybrid.TranslateAsync(
+            new("졸려", DetectedLanguage.Korean, DetectedLanguage.Chinese, TranslationDirection.Incoming, gate.Snapshot.Generation),
+            TimeSpan.FromSeconds(4), default);
+        Assert.Equal(new TranslationResult("困了", ProviderId.MyMemory), result);
+    }
 }

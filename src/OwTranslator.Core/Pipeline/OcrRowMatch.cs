@@ -258,4 +258,137 @@ internal static class OcrRowMatch
         };
         return choseong >= 0;
     }
+
+    internal static string CollapseCjkSpaces(string text) => CollapseAdjacentSpaces(text, cjkAndHangul: true);
+
+    internal static string CollapseHangulSpaces(string text) => CollapseAdjacentSpaces(text, cjkAndHangul: false);
+
+    private static string CollapseAdjacentSpaces(string text, bool cjkAndHangul)
+    {
+        if (!text.Contains(' ')) return text;
+        var sb = new StringBuilder(text.Length);
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c == ' ' && sb.Length > 0 && i + 1 < text.Length &&
+                MatchesScript(sb[^1], cjkAndHangul) && MatchesScript(text[i + 1], cjkAndHangul))
+                continue;
+            sb.Append(c);
+        }
+        return sb.Length == text.Length ? text : sb.ToString();
+    }
+
+    private static bool MatchesScript(char c, bool cjkAndHangul) =>
+        LanguageDetector.IsHangul(c) || cjkAndHangul && (LanguageDetector.IsHan(c) || LanguageDetector.IsKana(c));
+
+    // Moves a single-consonant batchim onto a following silent-ㅇ syllable (e.g. 넏우 -> 너두, 곰아워 -> 고마워).
+    internal static string ResyllabifyHangulLiaison(string text)
+    {
+        if (text.Length < 2) return text;
+        StringBuilder? sb = null;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char curr = text[i];
+            if (i + 1 < text.Length && curr is >= '\uAC00' and <= '\uD7A3' && text[i + 1] is >= '\uAC00' and <= '\uD7A3')
+            {
+                int firstOffset = curr - 0xAC00;
+                int jong = firstOffset % 28;
+                int nextOffset = text[i + 1] - 0xAC00;
+                int nextCho = nextOffset / 588;
+                if (nextCho == 11 && TryJongseongToChoseong(jong, out int shiftedCho))
+                {
+                    sb ??= new StringBuilder(text.Length).Append(text, 0, i);
+                    sb.Append((char)(curr - jong));
+                    sb.Append((char)(0xAC00 + shiftedCho * 588 + nextOffset % 588));
+                    i++;
+                    continue;
+                }
+            }
+            sb?.Append(curr);
+        }
+        return sb?.ToString() ?? text;
+    }
+
+    private static bool TryJongseongToChoseong(int jongseong, out int choseong)
+    {
+        choseong = jongseong switch
+        {
+            1 => 0, 2 => 1, 4 => 2, 7 => 3, 8 => 5, 16 => 6, 17 => 7,
+            19 => 9, 20 => 10, 22 => 12, 23 => 14, 24 => 15, 25 => 16, 26 => 17, 27 => 18,
+            _ => -1
+        };
+        return choseong >= 0;
+    }
+
+    internal static bool IsHangulEchoMatch(string observed, string expected)
+    {
+        string a = CollapseHangulSpaces(NormalizeForMatch(observed));
+        string b = CollapseHangulSpaces(NormalizeForMatch(expected));
+        int syllablesA = CountHangulSyllables(a);
+        int syllablesB = CountHangulSyllables(b);
+        if (syllablesA == 0 && syllablesB == 0) return false;
+        if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase)) return true;
+        if (Math.Min(syllablesA, syllablesB) >= 2 &&
+            string.Equals(ResyllabifyHangulLiaison(a), ResyllabifyHangulLiaison(b), StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        int minSyllables = Math.Min(syllablesA, syllablesB);
+        if (minSyllables < 3) return false;
+
+        Rune[] runesA = a.ToUpperInvariant().Normalize(NormalizationForm.FormD).EnumerateRunes().ToArray();
+        Rune[] runesB = b.ToUpperInvariant().Normalize(NormalizationForm.FormD).EnumerateRunes().ToArray();
+        int minJamos = Math.Min(CountHangulRunes(runesA), CountHangulRunes(runesB));
+        if (minJamos < 7) return false;
+
+        int maxEdits = minSyllables >= 7 && minJamos >= 18 ? 2 : 1;
+        return HangulOnlyEditDistanceWithin(runesA, runesB, maxEdits);
+    }
+
+    private static int CountHangulSyllables(string text)
+    {
+        int count = 0;
+        foreach (char c in text)
+            if (c is >= '\uAC00' and <= '\uD7A3') count++;
+        return count;
+    }
+
+    private static int CountHangulRunes(Rune[] runes)
+    {
+        int count = 0;
+        foreach (Rune rune in runes)
+            if (LanguageDetector.IsHangul(rune.Value)) count++;
+        return count;
+    }
+
+    private static bool HangulOnlyEditDistanceWithin(Rune[] a, Rune[] b, int maxEdits)
+    {
+        if (Math.Abs(a.Length - b.Length) > maxEdits) return false;
+        int inf = maxEdits + 1;
+        int[] prev = new int[b.Length + 1];
+        int[] curr = new int[b.Length + 1];
+        prev[0] = 0;
+        for (int j = 1; j <= b.Length; j++)
+            prev[j] = LanguageDetector.IsHangul(b[j - 1].Value) && prev[j - 1] < inf ? prev[j - 1] + 1 : inf;
+
+        for (int i = 1; i <= a.Length; i++)
+        {
+            bool hangulA = LanguageDetector.IsHangul(a[i - 1].Value);
+            curr[0] = hangulA && prev[0] < inf ? prev[0] + 1 : inf;
+            int rowMin = curr[0];
+            for (int j = 1; j <= b.Length; j++)
+            {
+                bool hangulB = LanguageDetector.IsHangul(b[j - 1].Value);
+                int cost = a[i - 1] == b[j - 1]
+                    ? prev[j - 1]
+                    : hangulA && hangulB && prev[j - 1] < inf ? prev[j - 1] + 1 : inf;
+                if (hangulA && prev[j] < inf) cost = Math.Min(cost, prev[j] + 1);
+                if (hangulB && curr[j - 1] < inf) cost = Math.Min(cost, curr[j - 1] + 1);
+                curr[j] = cost;
+                if (cost < rowMin) rowMin = cost;
+            }
+            if (rowMin > maxEdits) return false;
+            (prev, curr) = (curr, prev);
+        }
+        return prev[b.Length] <= maxEdits;
+    }
 }

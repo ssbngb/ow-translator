@@ -443,4 +443,32 @@ public sealed class GlossaryTests
             Assert.Equal(store.Snapshot.GlossaryVersionHash, other.Snapshot.GlossaryVersionHash);
         }
     }
+
+    [Theory]
+    [InlineData("너두", Korean, Chinese, "你也是")]
+    [InlineData("너도", Korean, Chinese, "你也是")]
+    [InlineData("넏우", Korean, Chinese, "你也是")]
+    [InlineData("넏오", Korean, Chinese, "你也是")]
+    [InlineData("나도", Korean, Chinese, "我也是")]
+    [InlineData("나두", Korean, Chinese, "我也是")]
+    [InlineData("낟오", Korean, Chinese, "我也是")]
+    [InlineData("낟우", Korean, Chinese, "我也是")]
+    [InlineData("고마워", Korean, Chinese, "谢谢")]
+    [InlineData("곰아워", Korean, Chinese, "谢谢")]
+    [InlineData("좋은 팀이야", Korean, Chinese, "好队伍")]
+    [InlineData("좋은팀이야", Korean, Chinese, "好队伍")]
+    public void CommonKoreanRepliesAndLiaisonTyposResolveLocally(string input, DetectedLanguage source,
+        DetectedLanguage target, string expected)
+    {
+        var terms = new GlossaryStore().Snapshot;
+        Assert.True(terms.TryTranslate(input, source, target, out var actual));
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void HangulLiaisonFallbackDoesNotMatchNonGlossaryWords()
+    {
+        var terms = new GlossaryStore().Snapshot;
+        Assert.False(terms.TryTranslate("먹어", Korean, Chinese, out _));
+    }
 }

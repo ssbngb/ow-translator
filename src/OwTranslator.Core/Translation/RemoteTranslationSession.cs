@@ -27,22 +27,33 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         => new(original.Direction, original.SourceLang, original.PrimarySourceLang, original.TargetLang, service.Id, service.CacheIdentity(config),
             glossary.GlossaryVersionHash, Spaces().Replace(original.Text.Normalize(NormalizationForm.FormKC).Trim(), " "));
 
+    private static string LetterDigitIdentity(string text)
+    {
+        var identity = new StringBuilder(text.Length);
+        foreach (Rune rune in text.Normalize(NormalizationForm.FormKC).EnumerateRunes())
+            if (Rune.IsLetterOrDigit(rune)) identity.Append(rune.ToString());
+        return identity.ToString();
+    }
+
+    private static bool IsIncomingForeignEcho(TranslationRequest request, string response)
+    {
+        if (request.Direction != TranslationDirection.Incoming || request.TargetLang != DetectedLanguage.Chinese)
+            return false;
+        if (response.EnumerateRunes().Any(r => LanguageDetector.IsHan(r.Value))) return false;
+        if (!response.EnumerateRunes().Any(r => LanguageDetector.IsHangul(r.Value) || LanguageDetector.IsKana(r.Value)))
+            return false;
+        string source = LetterDigitIdentity(request.Text);
+        return source.Length > 0 && string.Equals(source, LetterDigitIdentity(response), StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool IsOutgoingSourceEcho(TranslationRequest request, string response)
     {
         if (request.Direction != TranslationDirection.Outgoing || request.SourceLang == request.TargetLang)
             return false;
 
-        static string Identity(string text)
-        {
-            var identity = new StringBuilder(text.Length);
-            foreach (Rune rune in text.Normalize(NormalizationForm.FormKC).EnumerateRunes())
-                if (Rune.IsLetterOrDigit(rune)) identity.Append(rune.ToString());
-            return identity.ToString();
-        }
-
-        string source = Identity(request.Text);
+        string source = LetterDigitIdentity(request.Text);
         if (source.Length == 0) return false;
-        string result = Identity(response);
+        string result = LetterDigitIdentity(response);
         if (string.Equals(source, result, StringComparison.OrdinalIgnoreCase)) return true;
         if (request.SourceLang is not (DetectedLanguage.Chinese or DetectedLanguage.Mixed)) return false;
         if (request.TargetLang == DetectedLanguage.Japanese &&
@@ -160,7 +171,8 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                     }
                 }
                 if (protectedEcho || !string.IsNullOrWhiteSpace(text) &&
-                    (!DisplayText.IsValid(original.Text, text, original.TargetLang) || IsOutgoingSourceEcho(original, text)))
+                    (!DisplayText.IsValid(original.Text, text, original.TargetLang) ||
+                        IsOutgoingSourceEcho(original, text) || IsIncomingForeignEcho(original, text)))
                 {
                     text = null;
                     countFailure = false;

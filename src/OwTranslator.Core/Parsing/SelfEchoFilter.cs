@@ -39,22 +39,24 @@ public sealed partial class SelfEchoFilter
     internal void Reset() { lock (sync) recent.Clear(); }
 
     // Called once while committing a newly assigned sequence under the timeline lock.
-    internal CommitResult ApplyCommitted(ChatMessage message, FilterSettings settings)
+    internal CommitResult ApplyCommitted(ChatMessage message, FilterSettings settings, string? firstSpelling = null)
     {
         string sender = TrimName(message.SenderName);
         if (sender.Length == 0)
             return new(message);
 
         string configured = TrimName(settings.DisplayName);
-        int tag = configured.IndexOf('#');
+        int tag = configured.IndexOfAny(['#', '＃']);
         if (tag >= 0)
             configured = TrimName(configured[..tag]);
 
         bool suggestBinding = configured.Length == 0;
-        if (!suggestBinding && !string.Equals(configured, sender, StringComparison.OrdinalIgnoreCase))
+        if (!suggestBinding && !MatchesSenderName(configured, sender))
             return new(message);
 
         string normalized = NormalizeBody(message.Body);
+        string? normalizedFirst = !string.IsNullOrEmpty(firstSpelling) && firstSpelling != message.Body
+            ? NormalizeBody(firstSpelling) : null;
         if (suggestBinding && normalized.EnumerateRunes().Count(rune => !Rune.IsWhiteSpace(rune)) < CandidateMinimumLength)
             return new(message);
         lock (sync)
@@ -62,8 +64,8 @@ public sealed partial class SelfEchoFilter
             int index = recent.FindIndex(entry =>
                 message.FirstObservedAtMs >= entry.CopiedAtMs &&
                 unchecked((ulong)(message.FirstObservedAtMs - entry.CopiedAtMs)) <= WindowMs &&
-                (string.Equals(normalized, entry.Body, StringComparison.OrdinalIgnoreCase) ||
-                    !suggestBinding && OcrRowMatch.SameHangulJamoSkeleton(normalized, entry.Body)));
+                (MatchesBody(normalized, entry.Body, suggestBinding) ||
+                    normalizedFirst != null && MatchesBody(normalizedFirst, entry.Body, suggestBinding)));
             if (index < 0)
                 return new(message);
             if (suggestBinding)
@@ -75,6 +77,22 @@ public sealed partial class SelfEchoFilter
             return new(message with { Status = MessageStatus.SuppressedSelfEcho, IsAiContextEligible = false });
         }
     }
+
+    private static bool MatchesSenderName(string configured, string sender)
+    {
+        if (string.Equals(configured, sender, StringComparison.OrdinalIgnoreCase))
+            return true;
+        return configured.Any(c => LanguageDetector.IsHan(c) || LanguageDetector.IsHangul(c) || LanguageDetector.IsKana(c)) &&
+            string.Equals(OcrRowMatch.CollapseCjkSpaces(configured), OcrRowMatch.CollapseCjkSpaces(sender),
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool MatchesBody(string observed, string copied, bool suggestBinding) =>
+        string.Equals(observed, copied, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(OcrRowMatch.NormalizeForMatch(observed), OcrRowMatch.NormalizeForMatch(copied),
+            StringComparison.OrdinalIgnoreCase) ||
+        !suggestBinding && OcrRowMatch.SameHangulJamoSkeleton(observed, copied) ||
+        OcrRowMatch.IsHangulEchoMatch(observed, copied);
 
     private static string NormalizeBody(string text) =>
         Whitespace().Replace(text.Normalize(NormalizationForm.FormKC).Trim(), " ");

@@ -59,6 +59,24 @@ public sealed partial class GlossaryEngine
 
     public bool TryTranslate(string text, DetectedLanguage source, DetectedLanguage target, out string translation)
     {
+        if (TryTranslateExact(text, source, target, out translation))
+            return true;
+        if (source is DetectedLanguage.Korean or DetectedLanguage.Unknown or DetectedLanguage.Mixed &&
+            text.Any(c => LanguageDetector.IsHangul(c)))
+        {
+            string resyllabified = OwTranslator.Core.Pipeline.OcrRowMatch.ResyllabifyHangulLiaison(text);
+            if (resyllabified != text && TryTranslateExact(resyllabified, source, target, out translation))
+                return true;
+            string compact = OwTranslator.Core.Pipeline.OcrRowMatch.CollapseHangulSpaces(resyllabified);
+            if (compact != resyllabified && compact != text && TryTranslateExact(compact, source, target, out translation))
+                return true;
+        }
+        translation = "";
+        return false;
+    }
+
+    private bool TryTranslateExact(string text, DetectedLanguage source, DetectedLanguage target, out string translation)
+    {
         var key = GetKey(text, source, target);
         if (source is not (DetectedLanguage.Unknown or DetectedLanguage.Mixed))
         {

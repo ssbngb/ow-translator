@@ -508,25 +508,25 @@
                         <Border Style="{StaticResource InsetGroupCard}" Margin="0,0,0,18">
                             <StackPanel>
                                 <WrapPanel Margin="16,13,16,8">
-                                    <CheckBox x:Name="FilterTeamCheck" Margin="0,0,10,6">
+                                    <CheckBox x:Name="FilterTeamCheck" Margin="0,0,10,6" Checked="OverlayAppearance_Changed" Unchecked="OverlayAppearance_Changed">
                                         <StackPanel Orientation="Horizontal">
                                             <Ellipse Width="8" Height="8" Fill="#38BDF8" Margin="0,0,6,0" VerticalAlignment="Center" />
                                             <TextBlock Text="队伍频道" />
                                         </StackPanel>
                                     </CheckBox>
-                                    <CheckBox x:Name="FilterAllCheck" Margin="0,0,10,6">
+                                    <CheckBox x:Name="FilterAllCheck" Margin="0,0,10,6" Checked="OverlayAppearance_Changed" Unchecked="OverlayAppearance_Changed">
                                         <StackPanel Orientation="Horizontal">
                                             <Ellipse Width="8" Height="8" Fill="#F97316" Margin="0,0,6,0" VerticalAlignment="Center" />
                                             <TextBlock Text="全局频道" />
                                         </StackPanel>
                                     </CheckBox>
-                                    <CheckBox x:Name="FilterGroupCheck" Margin="0,0,10,6">
+                                    <CheckBox x:Name="FilterGroupCheck" Margin="0,0,10,6" Checked="OverlayAppearance_Changed" Unchecked="OverlayAppearance_Changed">
                                         <StackPanel Orientation="Horizontal">
                                             <Ellipse Width="8" Height="8" Fill="#4ADE80" Margin="0,0,6,0" VerticalAlignment="Center" />
                                             <TextBlock Text="小队频道" />
                                         </StackPanel>
                                     </CheckBox>
-                                    <CheckBox x:Name="FilterWhisperCheck" Margin="0,0,0,6">
+                                    <CheckBox x:Name="FilterWhisperCheck" Margin="0,0,0,6" Checked="OverlayAppearance_Changed" Unchecked="OverlayAppearance_Changed">
                                         <StackPanel Orientation="Horizontal">
                                             <Ellipse Width="8" Height="8" Fill="#F472B6" Margin="0,0,6,0" VerticalAlignment="Center" />
                                             <TextBlock Text="私聊频道" />
@@ -535,9 +535,11 @@
                                 </WrapPanel>
                                 <Border Style="{StaticResource FullDivider}" />
                                 <CheckBox x:Name="FilterSystemCheck" Style="{StaticResource SwitchCheckBox}" Margin="16,12"
+                                          Checked="OverlayAppearance_Changed" Unchecked="OverlayAppearance_Changed"
                                           Content="过滤系统提示与语音轮盘（取消后仍不外发翻译或用作 AI 上下文）" />
                                 <Border Style="{StaticResource FullDivider}" />
                                 <CheckBox x:Name="FilterSelfEchoCheck" Style="{StaticResource SwitchCheckBox}" Margin="16,12"
+                                          Checked="OverlayAppearance_Changed" Unchecked="OverlayAppearance_Changed"
                                           Content="屏蔽自己刚发出的回话（开启主播保护模式建议关闭）" />
                                 <Border Style="{StaticResource FullDivider}" />
                                 <Grid Margin="16,12">
@@ -547,9 +549,9 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
                                         <TextBlock Text="我的游戏内显示名称" FontSize="13.5" Foreground="{DynamicResource TextPrimaryBrush}" />
-                                        <TextBlock Text="选填；支持 Name#1234，自动去除 # 编号后按可见名精确匹配" Style="{StaticResource MutedHint}" Margin="0,2,0,0" />
+                                        <TextBlock Text="选填；支持 Name#1234，自动去除 # 编号后匹配游戏内可见名" Style="{StaticResource MutedHint}" Margin="0,2,0,0" />
                                     </StackPanel>
-                                    <TextBox x:Name="DisplayNameBox" Grid.Column="1" VerticalAlignment="Center" />
+                                    <TextBox x:Name="DisplayNameBox" Grid.Column="1" VerticalAlignment="Center" TextChanged="OverlayAppearanceText_Changed" />
                                 </Grid>
                             </StackPanel>
                         </Border>

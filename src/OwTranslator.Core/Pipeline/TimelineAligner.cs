@@ -411,7 +411,7 @@ public sealed class TimelineAligner
             decimal left = before > 0 ? history[before - 1].Message.DisplayOrder.Position : right - 1;
             message = message with { RecoveredPosition = (left + right) / 2 };
         }
-        var result = echo.ApplyCommitted(message, settings);
+        var result = echo.ApplyCommitted(message, settings, firstSpelling);
         history.Insert(before < 0 ? history.Count : before, new(result.Message, new(confirmed), firstSpelling));
         return before < 0 ? result : result with { SuppressAutoTargetLangUpdate = true };
     }
