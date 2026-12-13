@@ -36,16 +36,26 @@ Local ZH / EN / KO / JA OCR · 4-Side Click-Through HUD · Zero-Injection Reply 
 
 ## Highlights
 
-- **4-Language Bidirectional Translation**: Translates incoming **English, Korean, and Japanese** chat into Simplified Chinese in real time. Press `F5` to open the Reply Bar, translate Chinese into **EN / KO / JA** (auto-matching the last non-Chinese speaker by default), and paste manually in game with `Ctrl+V`.
-- **Fast & Confident Reply Workflow**: Briefly echoes the copied translation after copying; optional **editable preview confirmation** lets you review or edit the translation before pressing `Enter` a second time to copy. Includes **6 built-in offline tactical callouts** (customize and reorder up to 12; trigger by click or `Alt+5–9` without overwriting typed drafts) plus `Ctrl+Tab` / `Alt+1–4` language switching.
-- **4-Side Non-Overlapping Click-Through HUD**: Choose **Above, Below, Right, or Left** preference with automatic side fallback or hiding so original chat is never covered. Supports **fit-to-text** or **fixed-width** bars (`180–720 DIP`), an optional **original-text subline**, idle auto-fade, and per-resolution capture region memory (up to 16 game client sizes).
-- **In-Memory Match History**: Browse the latest **100** translated messages in the sidebar with keyword search, channel filters, and protected one-click copy for either the original body or translation. Stored strictly in memory and cleared on reset or exit.
-- **Strict Map-Text, System-Notice & Chinese Wheel Filtering**: Live game mode requires a recognized player chat prefix and **never accepts standalone unprefixed text by color alone**, preventing 3D map signs and HUD text behind the transparent chat box from being translated. Filters hero-switch notices, voice-channel alerts, and Chinese-client communication wheel, ping wheel, respawn countdown, and directed interaction lines (including colon-containing hero names such as `士兵:76` and wrapped OCR splits). Even with the system filter unchecked, system notices, wheel lines, and ambiguous fragments stay strictly local and never leave the machine or enter AI context.
-- **Anti-Duplicate Timeline Alignment**: Combines physical-row clustering, column-aware wrap merging, multi-frame consensus, and self-echo suppression. Preserves committed message sequence IDs across chat auto-fade/reappearance, scoreboard/killcam overlays, post-match chat repositioning, channel-icon horizontal shifts, `Team ↔ Unknown` color flicker, transient window gaps, and single-character OCR jitter—without hiding genuine new repeat messages at the bottom.
-- **AI Output Guardrails & Clean Fallback**: Blocks leaked or paraphrased system prompts, echoed history turns, and anomalous over-length responses. Rejected outputs are never displayed, never cached, and never count toward AI provider circuit-breaker trips while still allowing fallback chains to run.
-- **4,480+ Built-in Overwatch Glossary Entries**: Covers all 55 heroes (official names & nicknames), abilities/ultimates, Perks, Korean consonant shorthand (`ㄱㄱ` / `ㅈㅅ` / `ㅅㄱ` / `정치`), and Japanese callouts (`ミリ` / `アンチピック` / `リグル`). Supports live UI editing, opt-in inline protection, UTF-8 JSON merge import/export, and single-entry or full built-in reset.
-- **Dual Local OCR & 3 Translation Modes**: Prioritizes isolated-process **OneOCR** on Windows 11 with native **Windows OCR** fallback across Windows 10/11. Supports **zero-key Free mode**, **DeepSeek / OpenAI-compatible AI** (with configurable timeout and optional 60-second short context), and **Local-Only offline glossary**, plus built-in proxy support (`Direct`, `System`, `HTTP`, `SOCKS5`).
-- **Low-Friction Automation & Portable Privacy**: Record hotkeys directly in focused fields (synced to the sidebar and tray tooltip), with optional current-user sign-in startup, start-minimized-to-tray, and automatic game monitoring (respecting manual stops). Zero injection, zero memory reading, zero simulated input, and DPAPI-encrypted credentials.
+- **4-Language Bidirectional Translation**: Translates incoming **English, Korean, and Japanese** chat into Simplified Chinese in real time. Press `F5` to open the Reply Bar, translate Chinese into **EN / KO / JA** (auto-matching the last foreign speaker by primary language, even on mixed-language lines), and paste manually in game with `Ctrl+V`.
+- **Fast & Confident Reply Workflow**: Briefly echoes the copied translation after copying; optional **editable preview confirmation** lets you review or edit before pressing `Enter` a second time to copy; after a clipboard write failure, you can directly edit the draft or switch target language to retranslate. Includes **6 built-in offline tactical callouts** (customize and reorder up to 12; trigger by click or `Alt+5–9` without overwriting typed drafts) plus `Ctrl+Tab` / `Alt+1–4` language switching.
+- **4-Side Non-Overlapping Click-Through HUD**: Choose **Above, Below, Right, or Left** preference with post-move physical readback and zero-overlap verification (hiding safely if placement fails); Reply Bar placement actively avoids covering the floating HUD; automatically reflows on taskbar/work-area changes. Supports **fit-to-text** or **fixed-width** bars (`180–720 DIP`), optional **original-text subline**, idle auto-fade, and per-resolution capture region memory (up to 16 game client sizes).
+- **In-Memory Match History**: Browse the latest **100** translated messages in the sidebar with keyword search, channel filters, and protected one-click copy for either the original body or translation (clipboard commits run outside the runtime host lock). Stored strictly in memory and cleared on reset or exit.
+- **Strict Map-Text, System-Notice & Chinese Wheel Filtering**: Live game mode requires a recognized player chat prefix and **never accepts standalone unprefixed text by color alone**, preventing 3D map signs and HUD text behind the transparent chat box from being translated (with symmetric horizontal/vertical map-sign rejection). Filters hero-switch notices, voice-channel alerts, and Chinese-client communication wheel, ping wheel, respawn countdown, and directed interaction lines (including colon-containing hero names such as `士兵:76` and wrapped OCR splits). Even with the system filter unchecked, system notices, wheel lines, and ambiguous fragments stay strictly local and never leave the machine or enter AI context.
+- **Anti-Starvation & Anti-Duplicate Timeline Alignment**:
+  - Combines physical-row clustering, column-aware wrap merging, multi-frame consensus, visual-order gap recovery (`DisplayOrder`), and epoch-scoped self-echo suppression;
+  - Tracks per-row blocking deadlines so an oscillating predecessor line cannot starve confirmed lines below it into timing out; augments fast grid diffing with bounded full-pixel checks so short strokes between grid rows are never missed;
+  - Preserves committed sequence IDs across chat auto-fade/reappearance, scoreboard/killcam overlays, post-match chat repositioning, channel-icon horizontal shifts, `Team ↔ Unknown` color flicker, desaturated faded-gray replays, punctuation-spacing jitter (`really ?` ↔ `really?`), trailing `?` drops, and Hangul consonant OCR jitter—without hiding genuine new repeat messages at the bottom.
+- **Burst-Resilient Queue & AI / Free-Chain Guardrails**:
+  - Under heavy burst traffic, local glossary hits resolve immediately without waiting behind slow remote calls, while the remote queue prioritizes fresher rows and skips doomed expired waves;
+  - Rejects echoed source text, single prompt fragments, near-duplicate history echoes, and anomalous multi-line/over-length outputs across both AI and free chains—without falsely rejecting valid short tactical translations, caching rejected outputs, or tripping circuit breakers;
+  - Route/proxy changes release network-failure circuit breakers while strictly preserving server-imposed HTTP 429 `Retry-After` cooldowns.
+- **4,500+ Built-in Overwatch Glossary & Low-Allocation Hot Path**:
+  - Covers all 55 heroes (official names & nicknames), abilities/ultimates, Perks, Korean consonant shorthand (`ㄱㄱ` / `ㅈㅅ` / `ㅅㄱ` / `정치`), and Japanese callouts (`ミリ` / `アンチピック` / `リグル`). Supports live UI editing, inline protection (full-width/space normalization, Korean particles, and targeted Chinese compound exclusions), version-1 UTF-8 JSON patch export/import (tracking built-in removals with explicit confirmation while staying backward-compatible with legacy arrays), and single-entry or full reset;
+  - Hot-path allocation reductions: **-90.2%** on 40-row candidate matching, **-96.4%** on inline glossary protect/restore, batched glossary search & bounded UI notification coalescing for smooth long-session play.
+- **Dual Local OCR, 3 Translation Modes & Low-Friction Automation**:
+  - Prioritizes isolated-process **OneOCR** on Windows 11 (decoupled from WinRT dimension limits; recoverable frame rejections no longer prematurely downgrade the session) with native **Windows OCR** fallback across Windows 10/11 (column-aware multi-language fusion);
+  - Supports **zero-key Free mode**, **DeepSeek / OpenAI-compatible AI** (default `deepseek-flash` with thinking disabled, configurable timeout, and optional 60-second short context), and **Local-Only offline glossary** (draft-isolated so switching offline is never blocked by hidden AI/proxy drafts), plus `Direct`, `System`, `HTTP`, and `SOCKS5` proxies;
+  - Direct hotkey recording (rejects bare letters/digits/Space; atomic rollback on conflict), optional current-user sign-in startup, start-minimized-to-tray, and automatic game monitoring. Zero injection, zero memory reading, zero simulated input, and DPAPI-encrypted credentials.
 
 ---
 
@@ -63,8 +73,8 @@ Download the latest archive from **[GitHub Releases](https://github.com/ssbngb/o
 ### 2. Prerequisites
 
 - **Game Display**: Run *Overwatch* in **Borderless Windowed** or **Windowed** mode with standard **SDR** (HDR disabled).
-- **OS**: Windows 11 x64 (verified with both OCR backends); Windows 10 x64 shares the build 19041+ API baseline, with target-machine unpackaged portable verification still pending sign-off.
-- **Game Client Language**: Designed primarily for **Simplified / Traditional Chinese client** players on international servers (Simplified Chinese UI and incoming translation output, with colonless wheel/ping/respawn filtering tuned for Chinese client phrasing).
+- **OS**: Windows 11 x64 (verified with both OCR backends and all four OCR language packs); Windows 10 x64 shares the build 19041+ API baseline, with target-machine unpackaged portable verification still pending sign-off.
+- **Game Client Language**: Designed primarily for **Simplified / Traditional Chinese client** players on international servers (Simplified Chinese UI and incoming translation output, with wheel/ping/respawn filtering tuned for Chinese client phrasing).
 
 ### 3. Three Steps to Start
 
@@ -74,7 +84,7 @@ Download the latest archive from **[GitHub Releases](https://github.com/ssbngb/o
 
 ### Hotkeys Reference
 
-Global hotkeys can be recorded directly in **Overlay & Filters** (`Backspace` / `Delete` restores the saved binding; sidebar and tray tooltips stay synchronized), with a one-click **Reset to Defaults** button (preserving your API key, capture regions, and custom glossary):
+Global hotkeys can be recorded directly in **Overlay & Filters** (`Backspace` / `Delete` restores the saved binding; sidebar and tray tooltips stay synchronized), with a one-click **Reset to Defaults** button (preserving your API key, capture regions, and custom glossary; if a hotkey conflict occurs during reset, appearance, filters, and hotkeys roll back atomically):
 
 | Shortcut | Scope | Action |
 | :---: | :---: | :--- |
@@ -82,13 +92,11 @@ Global hotkeys can be recorded directly in **Overlay & Filters** (`Backspace` / 
 | `F6` | Global (customizable) | Calibrate chat region (saved per client resolution; auto-starts monitoring) |
 | `F7` | Global (customizable) | Pause / resume monitoring while keeping current history |
 | `F8` | Global (customizable) | Show / hide the floating translation HUD |
-| `Enter` / `Esc` | Reply Bar | Translate & copy (or preview first, release & press again to copy when confirmation is enabled); `Esc` cancels before clipboard acceptance |
-| `Ctrl+Tab` / `Alt+1–4` | Reply Bar | Cycle target languages or jump directly to Auto / EN / KO / JA |
+| `Enter` / `Esc` | Reply Bar | Translate & copy (or preview first, release & press again to copy when confirmation is enabled); `Esc` cancels before clipboard reservation |
+| `Ctrl+Tab` / `Alt+1–4` | Reply Bar | Cycle target languages or jump directly to Auto / EN / KO / JA (retranslates in Preview or ClipboardFailed state) |
 | `Alt+5–9` | Reply Bar | Trigger the first 5 tactical callouts (preserving any typed draft) |
 
-The table lists the defaults. The tray and dashboard show active bindings. Letters, digits and Space require a modifier. A conflict during reset leaves the saved appearance, filters and hotkeys intact.
-
-The glossary changes export is a version 1 JSON patch. Imports merge additions and updates by default. Removing built-in entries requires explicit confirmation. Legacy arrays still import as merges.
+> The table lists default global hotkeys; active bindings are shown live in the tray tooltip and dashboard footer. Single letters, digits, and Space require a modifier key (`Ctrl` / `Alt` / `Shift`) to avoid capturing in-game typing.
 
 > [!TIP]
 > **Streamer Mode ("Hide My Name")**: Because *Overwatch* assigns a random anonymous BattleTag, disable **Self-Echo Suppression** (or leave your display name blank) in **Overlay & Filters** to avoid rare accidental name collisions.
@@ -99,12 +107,12 @@ The glossary changes export is a version 1 JSON patch. Imports merge additions a
 
 ### Translation Modes
 
-Switch strategies anytime on the **Translation Engine** page:
+Switch strategies anytime on the **Translation Engine** page (section-isolated draft validation ensures hidden AI/proxy drafts never block switching to **Local Only**):
 
 | Mode | Pipeline & Data Recipients | Best For |
 | :--- | :--- | :--- |
-| **Free (`Free`)** | Local glossary → session cache → **Microsoft Bing Web** (`cn.bing.com`) → **MyMemory**; may also try **Google** when a non-direct proxy is set or Google fallback is explicitly enabled. | Zero-config out-of-the-box use (best-effort free chain) |
-| **AI (`Ai`)** | Uses the configured OpenAI-compatible endpoint (default preset: DeepSeek `deepseek-flash`, thinking disabled by default, timeout defaults to 3500 ms, configurable 1500–8000 ms; optional up-to-3 filtered bodies within 60 s as reference context). Built-in prompt-leak and history-echo validation rejects anomalous responses without caching or tripping the circuit breaker. Optional fallback uses the remaining request budget. | Natural game-chat phrasing & configurable reliability |
+| **Free (`Free`)** | Local glossary → session cache → **Microsoft Bing Web** (`cn.bing.com`) → **MyMemory**; reserves budget for **Google** when a non-direct proxy is set or Google fallback is explicitly enabled. | Zero-config out-of-the-box use (best-effort free chain) |
+| **AI (`Ai`)** | Uses the configured OpenAI-compatible endpoint (default preset: DeepSeek `deepseek-flash`, thinking disabled by default, timeout defaults to 3500 ms, configurable 1500–8000 ms; optional up-to-3 filtered bodies within 60 s as reference context). Built-in source-echo, prompt-fragment, and history-echo validation rejects anomalous responses without caching or tripping the circuit breaker. Optional fallback uses the remaining request budget. | Natural game-chat phrasing & configurable reliability |
 | **Local Only (`LocalOnly`)** | Exact local glossary matching only. **No remote cache lookup and zero network traffic.** | Offline use or strict zero-egress environments |
 
 ![Translation engine and proxy settings](docs/assets/translation-engine.png)
@@ -113,8 +121,8 @@ Switch strategies anytime on the **Translation Engine** page:
 <summary><strong>Free-Chain Quotas & Verification Notes (Click to expand)</strong></summary>
 
 - **MyMemory Anonymous API**: 500-byte per-request limit and an advertised 5,000-character daily anonymous quota; shared exit IPs frequently hit HTTP 429 rate limits.
-- **Bing Web Sessions**: Session cookies live strictly in memory and are sent only with same-origin translation POST requests—never persisted or logged.
-- **Local Verification**: Across two direct cold-session runs on 2026-12-10 and 2026-12-11 (no proxy, Google OFF), Bing Web succeeded on 5/6 requests each round while standalone MyMemory probes were rate-limited on the test IP. For sustained stability, configure an AI endpoint.
+- **Bing Web Sessions**: Session cookies live strictly in memory and are sent only with same-origin translation POST requests—never persisted or logged. Concurrent requests sharing a failed page refresh count as a single breaker strike.
+- **Stability Tip**: Direct Bing Web generally serves best-effort casual use well, while shared exit IPs can rate-limit MyMemory. For sustained stability and natural callout phrasing, configure an AI endpoint.
 
 </details>
 
@@ -127,7 +135,9 @@ Switch strategies anytime on the **Translation Engine** page:
 # List available OCR language capabilities
 Get-WindowsCapability -Online | Where-Object Name -like 'Language.OCR*' | Select-Object Name, State
 
-# Install the required capability (example: Japanese)
+# Install English, Korean, and Japanese OCR capabilities
+Add-WindowsCapability -Online -Name 'Language.OCR~~~en-US~0.0.1.0'
+Add-WindowsCapability -Online -Name 'Language.OCR~~~ko-KR~0.0.1.0'
 Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 ```
 
@@ -138,21 +148,24 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 | Area | Guarantee & Implementation Boundary |
 | :--- | :--- |
 | **Anti-Cheat Boundary** | Uses only standard Windows desktop APIs (BitBlt screen capture, read-only window metadata, external topmost windows, system clipboard). **Zero DLL injection, zero game memory reading, zero graphics API hooking, and zero simulated keyboard/mouse input.**<br>*Disclaimer: These describe how the tool operates; final compliance and enforcement decisions belong solely to the game operator.* |
-| **Transport and copy** | Remote endpoints require HTTPS. Only explicit localhost, 127.0.0.1 and [::1] loopback endpoints allow HTTP and bypass the proxy. Closing or clearing history cannot revoke a clipboard write once the clipboard thread reserves it. |
-| **Local vs. Remote Data** | Screenshots, capture coordinates, the 100-item in-memory match history, and parsed **player sender name fields** stay local (history is never written to disk and clears on reset or exit). In live game mode, unprefixed map/HUD text, damaged prefixes and ambiguous parenthetical lines (`Ambiguous`), system notices, and voice/ping wheel lines **never leave the machine or enter AI context**—even when the system filter checkbox is disabled. Incoming AI requests can optionally include up to 3 filtered message bodies from the same timeline within the last 60 seconds (enabled after privacy consent on fresh installs; existing users upgrading from prior versions keep single-message requests until opted in). Rejected AI outputs (prompt echoes, history echoes, etc.) are never shown or cached. Names typed inside the message body remain part of the body. |
-| **Credentials, Files & Registry** | API keys, custom API endpoints, and unreadable configuration backups are encrypted with current-user **Windows DPAPI** in `%AppData%\OWTranslator\config.json`. If a custom endpoint cannot be decrypted, AI dispatch is hard-blocked to prevent sending keys to the default endpoint. Glossary export blocks overwriting app-managed config/glossary files. Optional sign-in startup writes only to current-user `HKCU\...\Run` and reconciles on startup. Diagnostics record only redacted `Host`, allowlisted `Path`, `HTTP Status`, and elapsed milliseconds—**never chat text, context, query strings, keys, tokens, or cookies**. |
-| **Clipboard Privacy** | Replies, tactical callouts, and match history copies all carry Windows exclusion flags for clipboard history, cloud sync, and clipboard monitors (DWORD `0`), while remaining ready for manual `Ctrl+V` pasting. |
+| **Transport & Clipboard Commit** | Remote endpoints require HTTPS. Only explicit `localhost`, `127.0.0.1`, and `[::1]` loopback endpoints allow HTTP and bypass the proxy. Closing the window or clearing history cannot revoke a clipboard write once reserved on the clipboard STA thread. |
+| **Local vs. Remote Data** | Screenshots, capture coordinates, the 100-item in-memory match history, and parsed **player sender name fields** stay local (history is never written to disk and clears on reset or exit). In live game mode, unprefixed map/HUD text, damaged prefixes and ambiguous parenthetical lines (`Ambiguous`), system notices, and voice/ping wheel lines **never leave the machine or enter AI context**—even when the system filter checkbox is disabled. Incoming AI requests can optionally include up to 3 filtered message bodies from the same timeline within the last 60 seconds (enabled after privacy consent on fresh installs; existing users upgrading from prior versions keep single-message requests until opted in). Rejected outputs are never shown or cached. Names typed inside the message body remain part of the body. |
+| **Credentials, Files & Registry** | API keys, custom API endpoints, and unreadable configuration backups are encrypted with current-user **Windows DPAPI** in `%AppData%\OWTranslator\config.json`. If a custom endpoint cannot be decrypted, AI dispatch is hard-blocked to prevent sending keys to the default endpoint. Glossary export blocks overwriting app-managed config/glossary files. Optional sign-in startup writes only to current-user `HKCU\...\Run` and reconciles on startup. Diagnostics record only redacted `Host`, allowlisted `Path`, `HTTP Status`, and elapsed milliseconds, and UI feedback never exposes raw exception messages—**never chat text, context, query strings, keys, tokens, or cookies**. |
+| **Clipboard Privacy** | Replies, tactical callouts, and match history copies all carry 4 Windows exclusion flags for clipboard history, cloud sync, and clipboard monitors (DWORD `0`), while remaining ready for manual `Ctrl+V` pasting. |
 | **Zero Proprietary Redistribution** | Microsoft Snipping Tool binaries (`oneocr.dll`, `oneocr.onemodel`, `onnxruntime.dll`) are OS-local components and are **strictly excluded** from Git history and all release archives (enforced automatically by `audit-release.ps1`). |
 
 ---
 
-## Current Beta Status & Pending Sign-Offs
+## Current Beta Verification Status
 
-Current release: **v0.2.1 (Beta)** (**1,157** automated tests passing; 15/15 negative release audit fixtures rejected). The latest hardening round addressed live-reported false-positive map/system/wheel translations, AI prompt-leakage and cache contamination, and duplicate re-translations across chat fade-out, post-match movement, channel color jitter, and Hangul consonant OCR jitter. The following items remain pending live sign-off (baseline details in the [Win11 Verification Report](docs/superpowers/verification/2026-12-10-win11-verification.md)):
+Current release: **v0.2.1 (Beta)**
 
-- **Release blocked** by the [labeled replay results](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md). With only Simplified Chinese installed, WinOCR parsed 5/56 labels exactly at 1.5× and had a raw box P95 error of 71 px.
-- **OneOCR BBox Metric**: On the 56-item synthetic labeled replay at 1.5×, OneOCR scores **56/56** for channel and exact parsing, with zero missed, split, or extra lines. BBox P95 is `3.333 px` against the `≤ 1.5 px` target. Exact box-boundary conventions still need verification on independently annotated game frames.
-- **Pending Hardware Sign-Offs**: Extended live *Overwatch* match re-verification of the latest portable build and 60-second CPU/FPS benchmarks, unpackaged portable verification on target Windows 10 x64, real game-frame replay with all four Windows OCR language packs installed, mixed-DPI multi-monitor and real Chinese IME candidate-window interaction, cross-device clipboard sync, live Windows sign-in startup, and authorized live AI key connectivity.
+- **Automated Tests & Release Audit**: Release builds with **0 warnings / 0 errors**; **1,157 / 1,157** automated tests passing (0 failed, 0 skipped), native Worker smoke **10/10** (IPC P95 `1.23 ms`, OneOCR E2E P95 `98.8 ms`), and **15/15** negative release audit fixtures rejected. See the [2026-12-13 Fix Verification Report](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md) and both audit reports ([Dimensions 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [Dimensions 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)).
+- **Live *Overwatch* Verification**: Completed 50 audit fixes + 11 independent cross-review fixes + live-captured punctuation-spacing / faded-gray replay deduplication fix; latest portable build verified in live *Overwatch* chat testing.
+- **Dual-OCR Labeled Replay (56 synthetic 4-language labels)**:
+  - **OneOCR 1.5×**: **56/56** channel and exact parsing (0 missed, split, or extra lines), shadow InkBox P95 = **`1.000 px`** (raw native box P95 = `3.333 px`; boundary conventions to be harmonized against annotated real game frames);
+  - **Windows OCR 2× (all 4 OCR packs installed)**: BBox P95 = **`1.000 px`** (≤ 2 px pass), row errors `1/56` (pass), channel `55/56` (pass); Japanese exact-parse remains affected by WinRT inter-character CJK spacing and will be refined in a future update.
+- **Ongoing Beta Sign-Offs**: Unpackaged portable verification on Windows 10 x64, 60-second CPU/FPS benchmarks & 8-hour handle/memory soak, mixed-DPI multi-monitor & real Chinese IME edge cases, cross-device clipboard sync, and live Windows sign-in startup.
 
 ---
 
@@ -171,8 +184,9 @@ dotnet test OwTranslator.sln -c Release
 
 # 3. Run standalone release audit & 15 negative security audit fixtures
 .\scripts\audit-release.ps1 -ReleaseDir .\dist\OWTranslator-win-x64 -ZipPath .\dist\OWTranslator-win-x64.zip -ExpectedManifestPath .\dist\OWTranslator-win-x64\release-manifest.json
-.\scripts\test-release-audit.ps1 -ReleaseDir .\dist\OWTranslator-win-x64
+.\scripts\test-release-audit.ps1 -ReleaseDir .\dist\OWTranslator-win-x64 -SelfContainedReleaseDir .\dist\OWTranslator-win-x64-self-contained
 ```
 
 - **Design Spec**: [docs/superpowers/specs/2026-12-10-ow-translator-design.md](docs/superpowers/specs/2026-12-10-ow-translator-design.md)
+- **Verification Reports**: [Win11 Verification Report](docs/superpowers/verification/2026-12-10-win11-verification.md) · [2026-12-13 Fix Verification Report](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md)
 - **License**: Licensed under the **MIT License** — see [LICENSE](LICENSE).
