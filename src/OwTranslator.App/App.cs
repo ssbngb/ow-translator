@@ -26,9 +26,8 @@ internal sealed class App : Application
         app.MainWindow = mainWindow;
         int result = app.Run(mainWindow);
         host.Dispose();
-        // The UI has already closed. Give an accepted OLE object a bounded chance
-        // to finish rendering while its own STA continues pumping messages.
-        _ = host.ClipboardShutdown.Wait(TimeSpan.FromSeconds(2));
+        // The STA and native calls retain ownership until they settle, even on timeout.
+        _ = host.ShutdownCompletion.GetAwaiter().GetResult();
         return result;
     }
 

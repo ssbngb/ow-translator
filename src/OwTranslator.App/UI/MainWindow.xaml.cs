@@ -24,23 +24,26 @@ namespace OwTranslator.App.UI;
 public partial class MainWindow : Window
 {
     private readonly AppRuntimeHost host;
-    private readonly TranslationOverlayWindow overlayWindow;
+    internal readonly TranslationOverlayWindow overlayWindow;
     private readonly ReplyBarWindow replyBarWindow;
     private readonly TrayIconService tray;
     private readonly Func<bool, bool, Action> applyStartupRegistration;
     private readonly DispatcherTimer toastTimer;
-    private readonly DispatcherTimer overlayAutoSaveTimer;
-    private readonly ObservableCollection<GlossaryEntry> filteredGlossary = [];
+    private readonly SettingsPresenter settings;
+    private readonly DispatcherTimer glossarySearch = new() { Interval = TimeSpan.FromMilliseconds(100) };
+    private readonly HistoryProjection historyProjection = new();
+    private readonly LatestActions projections;
     private GlobalHotkeyManager? hotkeys;
     private CalibrationOverlayWindow? calibration;
     private HwndSource? hwndSource;
     private volatile bool isExiting;
-    private bool loadingControls;
+    private bool loadingControls { get => settings.Loading; set => settings.Loading = value; }
     private bool shownTrayHint;
-    private bool clearApiKeyRequested;
+    internal bool clearApiKeyRequested;
     private bool testingConnectivity;
+    private long draftRevision;
     private bool pulseRunning;
-    private string? pendingSuggestedName;
+    private AppRuntimeHost.ViewSnapshot? pendingSuggestion;
     private IReadOnlyList<GlossaryEntry> allGlossary = [];
 
     private readonly bool startMinimized;
@@ -54,6 +57,7 @@ public partial class MainWindow : Window
         this.applyStartupRegistration = applyStartupRegistration;
         this.host = host;
         this.startMinimized = startMinimized;
+        settings = new(this, host);
         InitializeComponent();
         if (host.Config.HasAcceptedPrivacyNotice && (startMinimized || host.Config.StartMinimizedToTray))
         {
@@ -61,20 +65,30 @@ public partial class MainWindow : Window
             WindowState = WindowState.Minimized;
         }
 
-        GlossaryGrid.ItemsSource = filteredGlossary;
+        projections = new(QueueUi);
+        void InvalidateProbe(object? sender, RoutedEventArgs args)
+        {
+            draftRevision++;
+            ConnectivityResultText.Text = "";
+        }
+        foreach (var box in new[] { AiModelBox, AiBaseUrlBox, AiTimeoutBox, ProxyAddressBox })
+            box.TextChanged += InvalidateProbe;
+        AiApiKeyBox.PasswordChanged += InvalidateProbe;
+        ProxyModeCombo.SelectionChanged += InvalidateProbe;
+        foreach (var toggle in new System.Windows.Controls.Primitives.ToggleButton[] { ModeFreeRadio,
+            ModeLocalRadio, ModeAiRadio, EnableGoogleCheck, EnableAiContextCheck, DisableThinkingCheck, AllowAiFallbackCheck })
+        {
+            toggle.Checked += InvalidateProbe;
+            toggle.Unchecked += InvalidateProbe;
+        }
+        SandboxInputBox.TextChanged += (_, _) => CancelSandbox();
+        glossarySearch.Tick += (_, _) => ApplyGlossaryFilter();
 
         toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.2) };
         toastTimer.Tick += (_, _) =>
         {
             toastTimer.Stop();
             HideToastAnimated();
-        };
-
-        overlayAutoSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
-        overlayAutoSaveTimer.Tick += (_, _) =>
-        {
-            overlayAutoSaveTimer.Stop();
-            CommitLiveOverlayAppearance();
         };
 
         overlayWindow = new TranslationOverlayWindow(
@@ -99,6 +113,7 @@ public partial class MainWindow : Window
         host.HistoryChanged += OnHistoryChanged;
         host.ReplyBar.StateChanged += OnReplyChanged;
         host.SuggestedDisplayNameChanged += OnSuggestedDisplayNameChanged;
+        host.SuggestionInvalidated += OnSuggestionInvalidated;
 
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
@@ -112,23 +127,29 @@ public partial class MainWindow : Window
         ApplyStatus(host.Status);
     }
 
-    private void OnStatusChanged(RuntimeStatusSnapshot status) => QueueUi(() => ApplyStatus(status));
-    private void OnVisibleLinesChanged(IReadOnlyList<ChatMessage> lines) => QueueUi(() => overlayWindow.UpdateMessages(lines));
-    private void OnSuggestedDisplayNameChanged(string name) => QueueUi(() => ShowSuggestedName(name));
-    private void OnHistoryChanged() => QueueUi(RefreshHistory);
+    private void OnStatusChanged(RuntimeStatusSnapshot status) => projections.Post("status", () => ApplyStatus(host.Status));
+    private void OnVisibleLinesChanged(IReadOnlyList<ChatMessage> lines) => projections.Post("visible", RefreshView);
+    private void OnSuggestedDisplayNameChanged(string name) => projections.Post("suggestion", () => RefreshView(showSuggestion: true));
+    private void OnSuggestionInvalidated() => projections.Post("suggestion", RefreshView);
+
+    private void RefreshView() => RefreshView(false);
+    private void RefreshView(bool showSuggestion)
+    {
+        var view = host.View;
+        overlayWindow.UpdateMessages(view.Lines);
+        if (view.SuggestedName == null || pendingSuggestion?.Epoch != view.Epoch)
+            DismissSuggestion();
+        if (view.SuggestedName != null && (showSuggestion || pendingSuggestion != null))
+            ShowSuggestedName(view);
+    }
+    private void OnHistoryChanged() => projections.Post("history", RefreshHistory);
     private void OnReplyChanged(ReplyBarSnapshot snapshot)
     {
         if (snapshot.State != ReplyBarState.CopiedToast || string.IsNullOrWhiteSpace(snapshot.LastTranslation)) return;
         QueueUi(() =>
         {
-            if (IsVisible) ShowFeedback($"已复制：{ReplySummary(snapshot.LastTranslation)}");
+            if (IsVisible) ShowFeedback("译文已复制到剪贴板。");
         });
-    }
-
-    private static string ReplySummary(string text)
-    {
-        string singleLine = text.Replace('\r', ' ').Replace('\n', ' ');
-        return singleLine.Length <= 72 ? singleLine : singleLine[..(char.IsHighSurrogate(singleLine[71]) ? 71 : 72)] + "…";
     }
 
     private void QueueUi(Action action)
@@ -152,6 +173,7 @@ public partial class MainWindow : Window
             HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 214, 10));
         }
         RefreshHotkeySummary();
+        ApplyStatus(host.Status);
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -212,22 +234,33 @@ public partial class MainWindow : Window
                 case HotkeyAction.ToggleOverlay: ToggleOverlayAction(); break;
             }
         }
-        else if (msg == Win32WindowStyles.WmDisplayChange)
+        else OnDisplayMessage(msg);
+        return 0;
+    }
+
+    internal int DisplayRevision { get; private set; }
+
+    internal void OnDisplayMessage(int message)
+    {
+        const int settingChanged = 0x001a, dpiChanged = 0x02e0;
+        if (isExiting || message is not (Win32WindowStyles.WmDisplayChange or settingChanged or dpiChanged)) return;
+        if (message == Win32WindowStyles.WmDisplayChange)
         {
             host.NotifyDisplayChanged();
-            overlayWindow.UpdateCaptureRect(host.CurrentCaptureRect, displayChanged: true);
-            replyBarWindow.RefreshLayout();
+            calibration?.Close();
         }
-        return 0;
+        else if (message == dpiChanged) calibration?.InvalidateSelection();
+        projections.Post("display", () =>
+        {
+            DisplayRevision++;
+            overlayWindow.UpdateCaptureRect(host.CurrentCaptureRect ?? FallbackRectFromConfig(host.Config), displayChanged: true);
+            replyBarWindow.RefreshLayout();
+        });
     }
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
-        if (overlayAutoSaveTimer.IsEnabled)
-        {
-            overlayAutoSaveTimer.Stop();
-            CommitLiveOverlayAppearance();
-        }
+        settings.Flush();
 
         if (!isExiting)
         {
@@ -242,13 +275,14 @@ public partial class MainWindow : Window
         }
 
         toastTimer.Stop();
-        overlayAutoSaveTimer.Stop();
+        settings.Cancel();
         host.StatusSnapshotChanged -= OnStatusChanged;
         host.VisibleLinesChanged -= OnVisibleLinesChanged;
         host.HistoryChanged -= OnHistoryChanged;
         host.ReplyBar.StateChanged -= OnReplyChanged;
         HistoryList.ItemsSource = null;
         host.SuggestedDisplayNameChanged -= OnSuggestedDisplayNameChanged;
+        host.SuggestionInvalidated -= OnSuggestionInvalidated;
         hwndSource?.RemoveHook(WndProc);
         hotkeys?.Dispose();
         tray.Dispose();
@@ -269,6 +303,8 @@ public partial class MainWindow : Window
     {
         if (isExiting) return;
         isExiting = true;
+        CancelSandbox();
+        glossarySearch.Stop();
         Close();
         Application.Current?.Shutdown();
     }
@@ -342,89 +378,10 @@ public partial class MainWindow : Window
 
     // ==================== CONFIG & STATUS SYNC ====================
 
-    private void LoadConfigIntoControls(AppConfig cfg)
-    {
-        loadingControls = true;
-        try
-        {
-            DashPosAboveRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Above;
-            DashPosBelowRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Below;
-            DashPosRightRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Right;
-            DashPosLeftRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Left;
-            SetPosAboveRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Above;
-            SetPosBelowRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Below;
-            SetPosRightRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Right;
-            SetPosLeftRadio.IsChecked = cfg.OverlayPosition == OverlayPosition.Left;
-            ShowOriginalCheck.IsChecked = cfg.ShowOriginalInOverlay;
+    private void LoadConfigIntoControls(AppConfig cfg, Section sections = Section.All) =>
+        settings.LoadConfigIntoControls(cfg, sections);
 
-            DashGameModeRadio.IsChecked = !cfg.DemoMode;
-            DashDemoModeRadio.IsChecked = cfg.DemoMode;
-
-            ThemeDarkRadio.IsChecked = cfg.Theme == AppTheme.Dark;
-            ThemeLightRadio.IsChecked = cfg.Theme == AppTheme.Light;
-
-            ModeFreeRadio.IsChecked = cfg.TranslationMode == TranslationMode.Free;
-            ModeAiRadio.IsChecked = cfg.TranslationMode == TranslationMode.Ai;
-            ModeLocalRadio.IsChecked = cfg.TranslationMode == TranslationMode.LocalOnly;
-            UpdateTranslationSectionsVisibility(cfg.TranslationMode, animate: false);
-
-            AiBaseUrlBox.Text = cfg.HasUnreadableApiBaseUrl ? "" : cfg.ApiBaseUrl;
-            AiModelBox.Text = cfg.Model;
-            AiApiKeyBox.Password = "";
-            clearApiKeyRequested = false;
-            ApiKeyLabel.Text = SavedKeyLabel(cfg);
-            DisableThinkingCheck.IsChecked = cfg.DisableDeepSeekThinking;
-            AiTimeoutBox.Text = cfg.AiTimeoutMs.ToString(CultureInfo.InvariantCulture);
-            EnableAiContextCheck.IsChecked = cfg.EnableAiContext;
-            AllowAiFallbackCheck.IsChecked = cfg.AllowAiFallback;
-            EnableGoogleCheck.IsChecked = cfg.EnableGoogleFallback;
-
-            SelectTag(ProxyModeCombo, cfg.Proxy.Mode.ToString());
-            ProxyAddressBox.Text = cfg.Proxy.Address?.ToString() ?? "";
-            ProxyAddressBox.IsEnabled = cfg.Proxy.Mode is ProxyMode.Http or ProxyMode.Socks5;
-
-            MaxLinesBox.Text = cfg.MaxVisibleLines.ToString(CultureInfo.InvariantCulture);
-            OverlayGapBox.Text = cfg.OverlayGapDip.ToString("0.#", CultureInfo.InvariantCulture);
-            WidthFitRadio.IsChecked = cfg.OverlayCompactWidth;
-            WidthFixedRadio.IsChecked = !cfg.OverlayCompactWidth;
-            OverlayWidthSlider.Value = Math.Clamp(cfg.OverlayMaxWidthDip, 180, 720);
-            FontSizeSlider.Value = Math.Clamp(cfg.FontSizeDip, 12, 26);
-            OpacitySlider.Value = Math.Clamp(cfg.OverlayOpacity, 0.3, 1.0);
-            IdleFadeBox.Text = cfg.IdleFadeSeconds.ToString(CultureInfo.InvariantCulture);
-            UpdateSliderLabels();
-
-            HkReplyBox.Text = cfg.Hotkeys.Reply;
-            HkCalibrateBox.Text = cfg.Hotkeys.Calibrate;
-            HkPauseBox.Text = cfg.Hotkeys.Pause;
-            HkOverlayBox.Text = cfg.Hotkeys.ToggleOverlay;
-
-            FilterTeamCheck.IsChecked = cfg.Filters.EnableTeam;
-            FilterAllCheck.IsChecked = cfg.Filters.EnableAll;
-            FilterGroupCheck.IsChecked = cfg.Filters.EnableGroup;
-            FilterWhisperCheck.IsChecked = cfg.Filters.EnableWhisper;
-            FilterSystemCheck.IsChecked = cfg.Filters.EnableSystemFilter;
-            FilterSelfEchoCheck.IsChecked = cfg.Filters.EnableSelfEchoFilter;
-            DisplayNameBox.Text = cfg.Filters.DisplayName ?? "";
-
-            SelectTag(OcrModeCombo, cfg.OcrEngineMode.ToString());
-
-            PriorityLangsList.Items.Clear();
-            foreach (string lang in cfg.OcrLanguagePriority) PriorityLangsList.Items.Add(lang);
-
-            UpdateDemoWarningBanner(cfg);
-            string? recovery = host.StartupRecoveryNotice;
-            RecoveryNoticeText.Text = recovery ?? "";
-            RecoveryNoticeBanner.Visibility = recovery != null ? Visibility.Visible : Visibility.Collapsed;
-            UpdateCaptureTile(cfg, host.CurrentCaptureRect);
-            overlayWindow.UpdateConfig(cfg);
-        }
-        finally
-        {
-            loadingControls = false;
-        }
-    }
-
-    private void UpdateTranslationSectionsVisibility(TranslationMode mode, bool animate)
+    internal void UpdateTranslationSectionsVisibility(TranslationMode mode, bool animate)
     {
         bool showAi = mode == TranslationMode.Ai;
         bool showNet = mode != TranslationMode.LocalOnly;
@@ -449,7 +406,7 @@ public partial class MainWindow : Window
 
         DockStartStopBtn.Content = running ? "停止监控" : "启动监控";
         DockPauseBtn.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
-        DockPauseBtn.Content = needsCalibration ? "需重新框选 F6" : paused ? "继续 F7" : "暂停 F7";
+        DockPauseBtn.Content = needsCalibration ? $"需重新框选 {KeyLabel(HotkeyAction.Calibrate)}" : paused ? $"继续 {KeyLabel(HotkeyAction.Pause)}" : $"暂停 {KeyLabel(HotkeyAction.Pause)}";
         DockPauseBtn.IsEnabled = status.MonitoringState != MonitoringState.Calibrating;
 
         var (dockTitle, heroHeadline, color) = status.MonitoringState switch
@@ -523,14 +480,14 @@ public partial class MainWindow : Window
         tray.UpdateLabels(paused && !needsCalibration, overlayWindow.IsUserVisible, dockTitle);
     }
 
-    private static string DescribeStatusDetail(RuntimeStatusSnapshot status, AppConfig cfg)
+    private string DescribeStatusDetail(RuntimeStatusSnapshot status, AppConfig cfg)
     {
         if (status.PauseReason is { } reason)
         {
             return reason switch
             {
-                CaptureStatus.ClientSizeChanged => "游戏分辨率已变化，请按 F6 重新框选聊天区域。",
-                CaptureStatus.DisplayChanged => "显示器配置已变化，请按 F6 重新确认选区。",
+                CaptureStatus.ClientSizeChanged => $"游戏分辨率已变化，请按 {KeyLabel(HotkeyAction.Calibrate)} 重新框选聊天区域。",
+                CaptureStatus.DisplayChanged => $"显示器配置已变化，请按 {KeyLabel(HotkeyAction.Calibrate)} 重新确认选区。",
                 CaptureStatus.GameMinimized => "游戏已最小化，恢复窗口后自动继续（历史已保留）。",
                 CaptureStatus.InvalidSelection => "当前选区超出边界或尺寸限制，请重新框选。",
                 CaptureStatus.ReplyBarIntersects => "回话条弹出期间已自动暂停抓屏。",
@@ -544,11 +501,11 @@ public partial class MainWindow : Window
         return status.MonitoringState switch
         {
             MonitoringState.Monitoring => cfg.DemoMode
-                ? "演示模式实时巡检中 · 悬浮窗严格零遮挡 · 按 F5 快速回话"
-                : "已锁定 Overwatch.exe 客户区 · 按 F5 安全回话，按 F7 暂停",
+                ? $"演示模式实时巡检中 · 悬浮窗严格零遮挡 · 按 {KeyLabel(HotkeyAction.Reply)} 快速回话"
+                : $"已锁定 Overwatch.exe 客户区 · 按 {KeyLabel(HotkeyAction.Reply)} 安全回话，按 {KeyLabel(HotkeyAction.Pause)} 暂停",
             MonitoringState.WaitingForGame => "未检测到守望先锋窗口（无游戏调试可在右侧切「演示模式」）。",
-            MonitoringState.WaitingForSelection => "点击底栏「框选 F6」标定聊天区域即可开始翻译。",
-            MonitoringState.Paused => "按 F7 即可恢复监控，已有聊天历史不会重复翻译。",
+            MonitoringState.WaitingForSelection => $"点击底栏「框选 {KeyLabel(HotkeyAction.Calibrate)}」标定聊天区域即可开始翻译。",
+            MonitoringState.Paused => $"按 {KeyLabel(HotkeyAction.Pause)} 即可恢复监控，已有聊天历史不会重复翻译。",
             _ => "框选聊天区域后点击下方「启动监控」，即可自动翻译队友发言。"
         };
     }
@@ -562,12 +519,12 @@ public partial class MainWindow : Window
         return "待机";
     }
 
-    private void UpdateDemoWarningBanner(AppConfig cfg) =>
+    internal void UpdateDemoWarningBanner(AppConfig cfg) =>
         DemoWarningBanner.Visibility = cfg.DemoMode && cfg.TranslationMode != TranslationMode.LocalOnly
             ? Visibility.Visible
             : Visibility.Collapsed;
 
-    private void UpdateCaptureTile(AppConfig cfg, PhysicalRect? liveRect)
+    internal void UpdateCaptureTile(AppConfig cfg, PhysicalRect? liveRect)
     {
         if (liveRect is { Width: > 0, Height: > 0 } r)
         {
@@ -587,7 +544,7 @@ public partial class MainWindow : Window
         else
         {
             TileCaptureValue.Text = "未框选";
-            TileCaptureSub.Text = "按 F6 框选游戏聊天区域";
+            TileCaptureSub.Text = $"按 {KeyLabel(HotkeyAction.Calibrate)} 框选游戏聊天区域";
         }
     }
 
@@ -669,8 +626,12 @@ public partial class MainWindow : Window
 
     internal string TrayTooltip => tray.Tooltip;
 
+    private string KeyLabel(HotkeyAction action) => hotkeys?.ActiveBinding(action) ?? "（未绑定）";
+
     private void RefreshHotkeySummary()
     {
+        DockReplyBtn.Content = $"回话 {KeyLabel(HotkeyAction.Reply)}";
+        DockCalibrateBtn.Content = $"框选 {KeyLabel(HotkeyAction.Calibrate)}";
         string Part(HotkeyAction action, string label) =>
             hotkeys?.ActiveBinding(action) is { } active ? $"{active} {label}" : $"{label}未绑定";
         HotkeySummaryText.Text = string.Join(" · ", Part(HotkeyAction.Reply, "回话"),
@@ -725,7 +686,7 @@ public partial class MainWindow : Window
         {
             if (!HasActiveSelection(host.Config))
             {
-                ShowFeedback("请先按 F6 或点击底栏「框选 F6」标定聊天区域。", isError: true);
+                ShowFeedback($"请先按 {KeyLabel(HotkeyAction.Calibrate)} 或点击底栏「框选 {KeyLabel(HotkeyAction.Calibrate)}」标定聊天区域。", isError: true);
                 return;
             }
             host.StartMonitoring();
@@ -750,7 +711,7 @@ public partial class MainWindow : Window
         if (status.MonitoringState == MonitoringState.Stopped) { host.StartMonitoring(); return; }
         if (status is { MonitoringState: MonitoringState.Paused, PauseReason: not null })
         {
-            ShowFeedback("请按 F6 重新框选聊天区域");
+            ShowFeedback($"请按 {KeyLabel(HotkeyAction.Calibrate)} 重新框选聊天区域");
             return;
         }
         host.TogglePause();
@@ -804,12 +765,11 @@ public partial class MainWindow : Window
     private void ClearHistoryButton_Click(object sender, RoutedEventArgs e)
     {
         host.ClearHistory();
+        RefreshView();
         HistorySearchBox.Clear();
         RefreshHistory();
         ShowFeedback("已清空历史记录与悬浮窗");
     }
-
-    private sealed record HistoryRow(TranslationHistoryEntry Entry, string Heading, Brush ChannelBrush);
 
     private void HistoryFilter_Changed(object sender, RoutedEventArgs e) => RefreshHistory();
 
@@ -818,25 +778,12 @@ public partial class MainWindow : Window
         if (HistoryList == null || HistorySearchBox == null || HistoryChannelCombo == null ||
             PageHistory.Visibility != Visibility.Visible) return;
         string query = HistorySearchBox.Text.Trim();
-        bool filterChannel = Enum.TryParse(GetSelectedTag(HistoryChannelCombo), out ChatChannel channel);
+
         var selected = (HistoryList.SelectedItem as HistoryRow)?.Entry;
-        var rows = host.History.Reverse().Where(entry =>
-            (!filterChannel || entry.Message.Channel == channel) &&
-            (query.Length == 0 || entry.Message.Body.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                entry.Message.TranslatedText?.Contains(query, StringComparison.OrdinalIgnoreCase) == true ||
-                entry.Message.SenderName?.Contains(query, StringComparison.OrdinalIgnoreCase) == true))
-            .Select(entry => new HistoryRow(entry,
-                $"{entry.ObservedAt:HH:mm:ss}  {ChannelLabel(entry.Message.Channel)}  {entry.Message.SenderName ?? "未知发送者"}",
-                TranslationOverlayWindow.GetChannelBrushes(entry.Message.Channel).Channel)).ToArray();
+        var rows = historyProjection.Filter(host.History, query, GetSelectedTag(HistoryChannelCombo));
         HistoryList.ItemsSource = rows;
         if (selected != null) HistoryList.SelectedItem = rows.FirstOrDefault(row => row.Entry == selected);
     }
-
-    private static string ChannelLabel(ChatChannel channel) => channel switch
-    {
-        ChatChannel.Team => "队伍", ChatChannel.All => "全局", ChatChannel.Group => "小队",
-        ChatChannel.Whisper => "私聊", ChatChannel.SystemAlert => "系统", _ => "未知频道"
-    };
 
     private async void CopyHistory_Click(object sender, RoutedEventArgs e)
     {
@@ -855,45 +802,56 @@ public partial class MainWindow : Window
     {
         if (loadingControls || !IsLoaded) return;
         var pos = ReadPosition(DashPosBelowRadio, DashPosRightRadio, DashPosLeftRadio);
-        TryApplyConfig(host.Config with { OverlayPosition = pos }, "已更新悬浮窗首选位置");
+        TryApplyConfig(host.Config with { OverlayPosition = pos }, "已更新悬浮窗首选位置", Section.Dashboard);
     }
 
     private void DashRunModeRadio_Checked(object sender, RoutedEventArgs e)
     {
         if (loadingControls) return;
         bool demo = DashDemoModeRadio.IsChecked == true;
-        TryApplyConfig(host.Config with { DemoMode = demo }, demo ? "已切换至演示模式" : "已切换至游戏模式");
+        TryApplyConfig(host.Config with { DemoMode = demo }, demo ? "已切换至演示模式" : "已切换至游戏模式", Section.Dashboard);
     }
 
     private void ThemeRadio_Checked(object sender, RoutedEventArgs e)
     {
         if (loadingControls) return;
         var theme = ThemeLightRadio.IsChecked == true ? AppTheme.Light : AppTheme.Dark;
-        ThemeManager.Apply(theme);
-        TryApplyConfig(host.Config with { Theme = theme }, theme == AppTheme.Light ? "已切换至明亮模式" : "已切换至深色模式");
+        if (TryApplyConfig(host.Config with { Theme = theme }, theme == AppTheme.Light ? "已切换至明亮模式" : "已切换至深色模式", Section.Theme))
+            ThemeManager.Apply(theme);
     }
 
-    private void ShowSuggestedName(string name)
+    private void ShowSuggestedName(AppRuntimeHost.ViewSnapshot view)
     {
-        pendingSuggestedName = name;
+        pendingSuggestion = view;
+        var name = view.SuggestedName;
         SuggestedNameText.Text = $"检测到疑似本人的游戏显示名「{name}」，绑定后将精准屏蔽自身回话。";
         SuggestedNameBanner.Visibility = Visibility.Visible;
     }
 
     private void BindSuggestedName_Click(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(pendingSuggestedName)) return;
-        string name = pendingSuggestedName;
-        pendingSuggestedName = null;
-        SuggestedNameBanner.Visibility = Visibility.Collapsed;
-        host.BindSuggestedDisplayName(name);
-        LoadConfigIntoControls(host.Config);
-        ShowFeedback($"已绑定显示名：{name}");
+        if (pendingSuggestion == null) return;
+        try
+        {
+            if (host.TryBind(pendingSuggestion))
+            {
+                DisplayNameBox.Text = host.Config.Filters.DisplayName ?? "";
+                ShowFeedback("已绑定显示名");
+            }
+            RefreshView(showSuggestion: true);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            ShowFeedback("无法保存显示名，请稍后重试。", isError: true);
+        }
     }
 
-    private void DismissSuggestedName_Click(object sender, RoutedEventArgs e)
+    private void DismissSuggestedName_Click(object sender, RoutedEventArgs e) => DismissSuggestion();
+
+    private void DismissSuggestion()
     {
-        pendingSuggestedName = null;
+        pendingSuggestion = null;
+        SuggestedNameText.Text = "";
         SuggestedNameBanner.Visibility = Visibility.Collapsed;
     }
 
@@ -901,13 +859,25 @@ public partial class MainWindow : Window
 
     private async void SandboxInputBox_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter) { e.Handled = true; await RunSandboxAsync(); }
+        if (e.Key == Key.Enter) { e.Handled = true; if (!e.IsRepeat) await RunSandboxAsync(); }
     }
 
-    private async Task RunSandboxAsync()
+    private CancellationTokenSource? sandboxRequest;
+
+    private void CancelSandbox()
+    {
+        var current = sandboxRequest;
+        sandboxRequest = null;
+        current?.Cancel();
+        SandboxRunButton.IsEnabled = true;
+        SandboxResultText.Text = "";
+    }
+
+    internal async Task RunSandboxAsync(Func<string, CancellationToken, Task<SandboxTranslation>>? translate = null)
     {
         string input = SandboxInputBox.Text.Trim();
-        if (string.IsNullOrWhiteSpace(input)) return;
+        if (sandboxRequest != null || string.IsNullOrWhiteSpace(input)) return;
+        using var request = sandboxRequest = new CancellationTokenSource();
 
         SandboxRunButton.IsEnabled = false;
         bool isLight = ThemeManager.CurrentTheme == AppTheme.Light;
@@ -916,8 +886,8 @@ public partial class MainWindow : Window
         SandboxResultText.Text = "正在解析与试译…";
         try
         {
-            var res = await host.SandboxTranslateAsync(input);
-            if (isExiting) return;
+            var res = await (translate ?? host.SandboxTranslateAsync)(input, request.Token);
+            if (isExiting || sandboxRequest != request) return;
             if (res.Parsed == null)
             {
                 SandboxAccentBar.Background = new SolidColorBrush(isLight ? Color.FromRgb(230, 162, 0) : Color.FromRgb(255, 214, 10));
@@ -950,14 +920,18 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            if (isExiting) return;
+            if (isExiting || sandboxRequest != request) return;
             SandboxAccentBar.Background = new SolidColorBrush(isLight ? Color.FromRgb(215, 0, 21) : Color.FromRgb(255, 69, 58));
             SandboxResultText.Foreground = new SolidColorBrush(isLight ? Color.FromRgb(196, 30, 30) : Color.FromRgb(255, 180, 174));
             SandboxResultText.Text = $"试译失败（{ex.GetType().Name}）。";
         }
         finally
         {
-            if (!isExiting) SandboxRunButton.IsEnabled = true;
+            if (sandboxRequest == request)
+            {
+                sandboxRequest = null;
+                if (!isExiting) SandboxRunButton.IsEnabled = true;
+            }
         }
     }
 
@@ -996,7 +970,7 @@ public partial class MainWindow : Window
         ShowFeedback("已填入本地回环预设（自动绕过代理）");
     }
 
-    private static string SavedKeyLabel(AppConfig config) =>
+    internal static string SavedKeyLabel(AppConfig config) =>
         config.HasUnreadableApiKey ? "API Key（无法解密 · 可替换或清除）"
         : string.IsNullOrWhiteSpace(config.ApiKey) ? "API Key（DPAPI 加密保存 · 未设置）"
         : "API Key（已加密保存 ✓ · 留空保持不变）";
@@ -1013,6 +987,8 @@ public partial class MainWindow : Window
     {
         AiApiKeyBox.Password = "";
         clearApiKeyRequested = true;
+        draftRevision++;
+        ConnectivityResultText.Text = "";
         ApiKeyLabel.Text = "API Key（已标记清除，保存后生效）";
     }
 
@@ -1028,7 +1004,12 @@ public partial class MainWindow : Window
     {
         var next = BuildTranslationConfig(confirmEndpoint: true, out string? error, confirmKey);
         if (next == null) { ShowFeedback(error ?? "配置格式有误", isError: true); return false; }
-        return TryApplyConfig(next, "翻译与网络设置已保存并即时生效");
+        return TryApplyConfig(next, "翻译与网络设置已保存并即时生效", next.TranslationMode switch
+        {
+            TranslationMode.Ai => Section.Translation | Section.Network,
+            TranslationMode.Free => Section.Network,
+            _ => 0
+        });
     }
 
     private async void TestConnectivityBtn_Click(object sender, RoutedEventArgs e)
@@ -1036,6 +1017,8 @@ public partial class MainWindow : Window
         var next = BuildTranslationConfig(confirmEndpoint: false, out string? error);
         if (next == null) { ShowFeedback(error ?? "请先修正配置错误", isError: true); return; }
         if (!CanTestConnectivity(next.TranslationMode)) return;
+        long revision = draftRevision;
+        bool IsCurrent() => !isExiting && revision == draftRevision && next == BuildTranslationConfig(confirmEndpoint: false, out _);
         testingConnectivity = true;
         TestConnectivityBtn.IsEnabled = false;
         ConnectivityResultText.Foreground = new SolidColorBrush(Color.FromRgb(100, 210, 255));
@@ -1044,14 +1027,14 @@ public partial class MainWindow : Window
         try
         {
             bool ok = await host.TestDraftConnectivityAsync(next);
-            if (isExiting) return;
+            if (!IsCurrent()) { if (!isExiting) ConnectivityResultText.Text = ""; return; }
             sw.Stop();
             ConnectivityResultText.Foreground = new SolidColorBrush(ok ? Color.FromRgb(48, 209, 88) : Color.FromRgb(255, 69, 58));
             ConnectivityResultText.Text = ok ? $"✓ 连通成功 ({sw.ElapsedMilliseconds} ms)" : $"✗ 探测失败 ({sw.ElapsedMilliseconds} ms)";
         }
         catch (Exception ex)
         {
-            if (isExiting) return;
+            if (!IsCurrent()) { if (!isExiting) ConnectivityResultText.Text = ""; return; }
             sw.Stop();
             ConnectivityResultText.Foreground = new SolidColorBrush(Color.FromRgb(255, 69, 58));
             ConnectivityResultText.Text = $"连接失败（{ex.GetType().Name}）。";
@@ -1070,72 +1053,14 @@ public partial class MainWindow : Window
     private TranslationMode SelectedTranslationMode => ModeAiRadio.IsChecked == true ? TranslationMode.Ai
         : ModeLocalRadio.IsChecked == true ? TranslationMode.LocalOnly : TranslationMode.Free;
 
-    private AppConfig? BuildTranslationConfig(bool confirmEndpoint, out string? error, Func<MessageBoxResult>? confirmKey = null)
-    {
-        error = null;
-        var mode = SelectedTranslationMode;
-
-        var proxyMode = GetSelectedTag(ProxyModeCombo) switch
-        {
-            "System" => ProxyMode.System,
-            "Http" => ProxyMode.Http,
-            "Socks5" => ProxyMode.Socks5,
-            _ => ProxyMode.Direct
-        };
-
-        Uri? proxyUri = null;
-        if (proxyMode is ProxyMode.Http or ProxyMode.Socks5 &&
-            !Uri.TryCreate(ProxyAddressBox.Text.Trim(), UriKind.Absolute, out proxyUri))
-        {
-            error = "代理地址格式无效，请填写完整 URL（如 http://127.0.0.1:7890）";
-            return null;
-        }
-
-        var config = host.Config;
-        if (!int.TryParse(AiTimeoutBox.Text, NumberStyles.None, CultureInfo.InvariantCulture, out int timeout) ||
-            timeout is < AppConfig.MinAiTimeoutMs or > AppConfig.MaxAiTimeoutMs)
-        {
-            error = "AI 超时须为 1500–8000 毫秒。";
-            return null;
-        }
-        string key = AiApiKeyBox.Password.Trim();
-        bool changesKey = clearApiKeyRequested || key.Length != 0;
-        if (changesKey)
-            config = config.WithApiKey(key);
-
-        string endpoint = AiBaseUrlBox.Text.Trim();
-        if (!config.HasUnreadableApiBaseUrl)
-            config = config.WithApiBaseUrl(endpoint);
-        else if (confirmEndpoint && endpoint.Length != 0)
-        {
-            if (!changesKey && (!string.IsNullOrWhiteSpace(config.ApiKey) || config.HasUnreadableApiKey) &&
-                OpenAiCompatibleTranslator.IsDefaultEndpoint(endpoint))
-            {
-                var answer = confirmKey?.Invoke() ?? MessageBox.Show(this,
+    private AppConfig? BuildTranslationConfig(bool confirmEndpoint, out string? error, Func<MessageBoxResult>? confirmKey = null) =>
+        new TranslationDraft(SelectedTranslationMode, GetSelectedTag(ProxyModeCombo), ProxyAddressBox.Text,
+            EnableGoogleCheck.IsChecked == true, AiTimeoutBox.Text, AiApiKeyBox.Password, clearApiKeyRequested,
+            AiBaseUrlBox.Text, AiModelBox.Text, EnableAiContextCheck.IsChecked == true,
+            DisableThinkingCheck.IsChecked == true, AllowAiFallbackCheck.IsChecked == true)
+            .Build(host.Config, confirmEndpoint, confirmKey ?? (() => MessageBox.Show(this,
                     "恢复默认 DeepSeek 端点时，是否保留此前保存的 API Key？\n是：保留。否：清除。取消：返回修改。",
-                    "确认默认端点和 API Key", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
-                if (answer == MessageBoxResult.Cancel)
-                {
-                    error = "已取消端点更改。";
-                    return null;
-                }
-                if (answer == MessageBoxResult.No) config = config.WithApiKey("");
-            }
-            config = config.WithApiBaseUrl(endpoint);
-        }
-
-        return config with
-        {
-            TranslationMode = mode,
-            Model = AiModelBox.Text.Trim(),
-            AiTimeoutMs = timeout,
-            EnableAiContext = EnableAiContextCheck.IsChecked == true,
-            DisableDeepSeekThinking = DisableThinkingCheck.IsChecked == true,
-            AllowAiFallback = AllowAiFallbackCheck.IsChecked == true,
-            EnableGoogleFallback = EnableGoogleCheck.IsChecked == true,
-            Proxy = new ProxyConfig(proxyMode, proxyUri)
-        };
-    }
+                    "确认默认端点和 API Key", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel)), out error);
 
     // ==================== PAGE 3: OVERLAY & FILTERS ====================
 
@@ -1194,8 +1119,7 @@ public partial class MainWindow : Window
             loadingControls = prevLoading;
         }
 
-        overlayAutoSaveTimer.Stop();
-        overlayAutoSaveTimer.Start();
+        settings.Schedule(CommitLiveOverlayAppearance);
     }
 
     private AppConfig BuildLiveOverlayAppearanceConfig()
@@ -1238,7 +1162,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void UpdateSliderLabels()
+    internal void UpdateSliderLabels()
     {
         if (FontSizeLabel == null || OpacityLabel == null || OverlayWidthLabel == null) return;
         string widthTitle = WidthFixedRadio?.IsChecked == true ? "背景条固定宽度" : "背景条最大宽度";
@@ -1249,7 +1173,7 @@ public partial class MainWindow : Window
 
     private void SaveOverlayFilterSettings_Click(object sender, RoutedEventArgs e)
     {
-        overlayAutoSaveTimer.Stop();
+        settings.Cancel();
         if (!int.TryParse(MaxLinesBox.Text.Trim(), out int maxLines) || maxLines is < 1 or > 10)
         { ShowFeedback("最大显示条数需在 1–10 之间", isError: true); return; }
         if (!double.TryParse(OverlayGapBox.Text.Trim(), CultureInfo.InvariantCulture, out double gap) || gap is < 0 or > 64)
@@ -1302,7 +1226,7 @@ public partial class MainWindow : Window
 
     internal void ResetOverlayFilterToDefaults()
     {
-        overlayAutoSaveTimer.Stop();
+        settings.Cancel();
         var defaults = new AppConfig();
         var nextConfig = host.Config with
         {
@@ -1326,24 +1250,19 @@ public partial class MainWindow : Window
     {
         if (hotkeys == null)
         {
-            TryApplyConfig(next, message);
+            TryApplyConfig(next, message, Section.Appearance);
             RefreshHotkeySummary();
             return;
         }
 
-        bool attemptedWrite = false;
-        bool applied = hotkeys.TryRebind(next.Hotkeys, () =>
-        {
-            attemptedWrite = true;
-            return TryApplyConfig(next, null);
-        }, out string? error);
-        if (!applied && !attemptedWrite)
-            TryApplyConfig(next with { Hotkeys = host.Config.Hotkeys }, null);
+        hotkeys.TryRebind(next.Hotkeys, () =>
+            TryApplyConfig(next, null, Section.Appearance), out string? error);
 
         HotkeyStatusText.Foreground = new SolidColorBrush(error == null
             ? Color.FromRgb(48, 209, 88) : Color.FromRgb(255, 69, 58));
         HotkeyStatusText.Text = error ?? $"✓ 已绑定：{next.Hotkeys.Reply} · {next.Hotkeys.Calibrate} · {next.Hotkeys.Pause} · {next.Hotkeys.ToggleOverlay}";
         RefreshHotkeySummary();
+        ApplyStatus(host.Status);
         ShowFeedback(error ?? message, isError: error != null);
     }
 
@@ -1358,14 +1277,14 @@ public partial class MainWindow : Window
             "WindowsOcr" => OcrEngineMode.WindowsOcr,
             _ => OcrEngineMode.Auto
         };
-        TryApplyConfig(host.Config with { OcrEngineMode = mode }, $"OCR 模式已切换为：{mode}");
+        TryApplyConfig(host.Config with { OcrEngineMode = mode }, $"OCR 模式已切换为：{mode}", Section.Ocr);
     }
 
     private void RecoverSwitchOneOcr_Click(object sender, RoutedEventArgs e) =>
-        TryApplyConfig(host.Config with { OcrEngineMode = OcrEngineMode.OneOcr }, "已切换至 OneOCR");
+        TryApplyConfig(host.Config with { OcrEngineMode = OcrEngineMode.OneOcr }, "已切换至 OneOCR", Section.Ocr);
 
     private void RecoverSwitchWinOcr_Click(object sender, RoutedEventArgs e) =>
-        TryApplyConfig(host.Config with { OcrEngineMode = OcrEngineMode.WindowsOcr }, "已切换至 Windows OCR");
+        TryApplyConfig(host.Config with { OcrEngineMode = OcrEngineMode.WindowsOcr }, "已切换至 Windows OCR", Section.Ocr);
 
     private async void RedetectOneOcrButton_Click(object sender, RoutedEventArgs e)
     {
@@ -1376,9 +1295,9 @@ public partial class MainWindow : Window
             var state = await host.RedetectOneOcrAsync();
             ShowFeedback(state == OcrEngineState.Ready ? "OneOCR 隔离进程已就绪" : $"OneOCR 状态：{state}", isError: state != OcrEngineState.Ready);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            ShowFeedback($"重新检测失败：{ex.Message}", isError: true);
+            ShowFeedback($"重新检测失败", isError: true);
         }
         finally
         {
@@ -1389,7 +1308,7 @@ public partial class MainWindow : Window
     private void OpenWindowsLanguageSettings_Click(object sender, RoutedEventArgs e)
     {
         try { Process.Start(new ProcessStartInfo("ms-settings:regionlanguage") { UseShellExecute = true }); }
-        catch (Exception ex) { ShowFeedback($"无法打开系统语言设置：{ex.Message}", isError: true); }
+        catch (Exception) { ShowFeedback($"无法打开系统语言设置", isError: true); }
     }
 
     private void RefreshWindowsOcrLanguages()
@@ -1407,9 +1326,9 @@ public partial class MainWindow : Window
             host.RefreshWindowsOcrLanguages();
             RefreshWindowsOcrLanguages();
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            ShowFeedback($"无法刷新 Windows OCR 语言包：{ex.Message}", isError: true);
+            ShowFeedback($"无法刷新 Windows OCR 语言包", isError: true);
         }
     }
 
@@ -1436,7 +1355,7 @@ public partial class MainWindow : Window
     private void ApplyLangPriority_Click(object sender, RoutedEventArgs e)
     {
         var list = PriorityLangsList.Items.Cast<object>().Select(x => x.ToString()!).ToImmutableArray();
-        if (list.Length > 0) TryApplyConfig(host.Config with { OcrLanguagePriority = list }, "Windows OCR 语言优先级已更新");
+        if (list.Length > 0) TryApplyConfig(host.Config with { OcrLanguagePriority = list }, "Windows OCR 语言优先级已更新", Section.Ocr);
     }
 
     private void RefreshGlossary()
@@ -1446,21 +1365,22 @@ public partial class MainWindow : Window
         ApplyGlossaryFilter();
     }
 
-    private void GlossarySearchBox_TextChanged(object sender, TextChangedEventArgs e) => ApplyGlossaryFilter();
+    private void GlossarySearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (glossarySearch == null) return;
+        glossarySearch.Stop();
+        glossarySearch.Start();
+    }
 
     private void ApplyGlossaryFilter()
     {
+        glossarySearch.Stop();
         string q = GlossarySearchBox.Text.Trim();
-        filteredGlossary.Clear();
-        foreach (var entry in allGlossary)
-        {
-            if (q.Length == 0 ||
-                entry.Source.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                entry.Translation.Contains(q, StringComparison.OrdinalIgnoreCase))
-            {
-                filteredGlossary.Add(entry);
-            }
-        }
+        var selected = GlossaryGrid.SelectedItem;
+        GlossaryGrid.ItemsSource = q.Length == 0 ? allGlossary :
+            allGlossary.Where(entry => entry.Source.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                entry.Translation.Contains(q, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (selected != null && GlossaryGrid.Items.Contains(selected)) GlossaryGrid.SelectedItem = selected;
     }
 
     private void GlossaryGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1499,7 +1419,7 @@ public partial class MainWindow : Window
             { ShowFeedback("未找到要删除的词条", isError: true); return; }
         }
         catch (Exception ex) when (ex is ArgumentException or System.IO.IOException or UnauthorizedAccessException)
-        { ShowFeedback($"词条删除失败：{ex.Message}", isError: true); return; }
+        { ShowFeedback($"词条删除失败", isError: true); return; }
         RefreshGlossary();
         ShowFeedback($"已删除词条「{entry.Source}」");
     }
@@ -1508,7 +1428,11 @@ public partial class MainWindow : Window
     {
         var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "JSON 词典 (*.json)|*.json" };
         if (dialog.ShowDialog(this) != true) return;
-        ImportGlossaryFile(dialog.FileName);
+        var choice = MessageBox.Show(this, "若文件为改动补丁，是否同时删除补丁列出的内置词条（含本地覆盖）？选「否」仅合并新增与修改。旧版数组不会删除词条。",
+            "导入词典", MessageBoxButton.YesNoCancel, MessageBoxImage.Question, MessageBoxResult.No);
+        if (choice == MessageBoxResult.Yes)
+            RunGlossaryOperation(() => $"已应用 {host.ImportGlossary(dialog.FileName, true)} 项改动。");
+        else if (choice == MessageBoxResult.No) ImportGlossaryFile(dialog.FileName);
     }
 
     internal void ImportGlossaryFile(string path) =>
@@ -1562,24 +1486,10 @@ public partial class MainWindow : Window
 
     // ==================== HELPERS & ANIMATED TOAST ====================
 
-    private bool TryApplyConfig(AppConfig next, string? successMsg)
-    {
-        try
-        {
-            host.UpdateConfig(next);
-            LoadConfigIntoControls(host.Config);
-            if (!string.IsNullOrWhiteSpace(successMsg)) ShowFeedback(successMsg);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            ShowFeedback($"保存配置失败（{ex.GetType().Name}）。", isError: true);
-            LoadConfigIntoControls(host.Config);
-            return false;
-        }
-    }
+    private bool TryApplyConfig(AppConfig next, string? successMsg, Section sections = 0) =>
+        settings.TryApplyConfig(next, successMsg, sections);
 
-    private void ShowFeedback(string message, bool isError = false)
+    internal void ShowFeedback(string message, bool isError = false)
     {
         if (isExiting) return;
         toastTimer.Stop();
@@ -1609,7 +1519,7 @@ public partial class MainWindow : Window
         ToastSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, -8, TimeSpan.FromMilliseconds(220)) { EasingFunction = ease });
     }
 
-    private static void SelectTag(ComboBox combo, string tag)
+    internal static void SelectTag(ComboBox combo, string tag)
     {
         foreach (ComboBoxItem item in combo.Items)
         {

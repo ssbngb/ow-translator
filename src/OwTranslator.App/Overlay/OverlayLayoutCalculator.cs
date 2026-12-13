@@ -70,8 +70,29 @@ public static class OverlayLayoutCalculator
         PhysicalRect replyBounds = TryPlaceReply(slots, first, replyWidth, replyHeight)
             ?? TryPlaceReply(new FreeSpace(captureRect, workArea, 0, 0), first, replyWidth, replyHeight)
             ?? PlaceOverlappingReply(slots, first, replyWidth, replyHeight);
+        if (!overlay.SuspendedNoSpace && overlay.PhysicalBounds.Intersects(replyBounds))
+            replyBounds = AvoidOverlay(replyBounds, captureRect, overlay.PhysicalBounds, workArea);
         return (overlay, new(replyBounds, ToDip(replyBounds, workArea, dpiScaleX, dpiScaleY),
             captureRect.Intersects(replyBounds)));
+    }
+
+    private static PhysicalRect AvoidOverlay(PhysicalRect initial, PhysicalRect capture, PhysicalRect hud, PhysicalRect work)
+    {
+        int w = initial.Width, h = initial.Height;
+        // Rectangular obstacles change the legal intervals only at their edges.
+        ReadOnlySpan<long> xs = [initial.X, work.X, ((long)work.X + work.Width) - w, ((long)hud.X + hud.Width), (long)hud.X - w,
+            ((long)capture.X + capture.Width), (long)capture.X - w];
+        ReadOnlySpan<long> ys = [initial.Y, work.Y, ((long)work.Y + work.Height) - h, ((long)hud.Y + hud.Height), (long)hud.Y - h,
+            ((long)capture.Y + capture.Height), (long)capture.Y - h];
+        foreach (long x in xs)
+        foreach (long y in ys)
+        {
+            if (x < work.X || y < work.Y || x + w > ((long)work.X + work.Width) || y + h > ((long)work.Y + work.Height) ||
+                x > int.MaxValue || y > int.MaxValue) continue;
+            var candidate = new PhysicalRect((int)x, (int)y, w, h);
+            if (!candidate.Intersects(capture) && !candidate.Intersects(hud)) return candidate;
+        }
+        return initial;
     }
 
     private static LayoutSide? ChooseOverlaySide(FreeSpace slots, LayoutSide preferred,

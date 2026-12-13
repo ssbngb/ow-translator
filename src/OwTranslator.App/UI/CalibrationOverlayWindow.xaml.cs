@@ -20,6 +20,18 @@ public partial class CalibrationOverlayWindow : Window
     private Point startPhysical;
     private PhysicalRect? currentSelection;
     private bool currentValid;
+    private readonly IReadOnlyList<PhysicalRect> monitors = Win32WindowMonitor.ReadMonitors();
+
+    internal void InvalidateSelection()
+    {
+        isDragging = currentValid = false;
+        if (IsMouseCaptured) ReleaseMouseCapture();
+        ConfirmButton.IsEnabled = false;
+        currentSelection = null;
+        SelectionBorder.Visibility = SizeBadge.Visibility = Visibility.Collapsed;
+        UpdateDimMasks(null);
+        ValidationBanner.Text = "选区已失效，请重新框选。";
+    }
 
     public PhysicalRect? SelectedPhysicalRect { get; private set; }
 
@@ -30,6 +42,7 @@ public partial class CalibrationOverlayWindow : Window
         demoMode = config.DemoMode;
         virtualDesktop = DisplayWorkAreaProvider.GetVirtualDesktopBounds();
         InitializeComponent();
+        LostMouseCapture += (_, _) => { if (isDragging) InvalidateSelection(); };
 
         ModeHintText.Text = demoMode ? "[演示模式 · 任意桌面区域]" : "[游戏模式 · 相对 Overwatch.exe 客户区]";
         if (demoMode && config.TranslationMode != TranslationMode.LocalOnly)
@@ -115,11 +128,11 @@ public partial class CalibrationOverlayWindow : Window
             return;
         }
 
-        bool sizeOk = host.ValidateSelectionRect(rect);
+        bool sizeOk = host.ValidateSelectionRect(rect, monitors);
         string? errorMsg = null;
         if (!sizeOk)
         {
-            errorMsg = $"选区 {width} × {height} px 超出 OCR 尺寸上限或 16MB 传输限制，请缩小选区";
+            errorMsg = $"选区 {width} × {height} px 包含屏幕空洞或超过 OCR 尺寸、16 MB 传输限制";
         }
         else if (!demoMode)
         {
@@ -196,10 +209,10 @@ public partial class CalibrationOverlayWindow : Window
             DialogResult = true;
             Close();
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             ValidationBanner.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
-            ValidationBanner.Text = $"保存选区失败：{ex.Message}";
+            ValidationBanner.Text = "保存选区失败，请检查显示器布局和配置目录权限。";
         }
     }
 

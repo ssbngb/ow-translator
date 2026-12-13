@@ -1,6 +1,6 @@
 using System.ComponentModel;
 using System.IO;
-using System.Threading.Channels;
+using static OwTranslator.App.Runtime.SettingsCommit;
 using OwTranslator.App.Overlay;
 using OwTranslator.App.Reply;
 using OwTranslator.Core.Models;
@@ -18,6 +18,8 @@ namespace OwTranslator.App.Runtime;
 public sealed class AppRuntimeHost : IDisposable
 {
     private readonly object sync = new();
+    private readonly ShutdownBarrier shutdown = new();
+    internal Task<bool> ShutdownCompletion => shutdown.Completion;
     private readonly object settingsWrites = new();
     private readonly ConfigStore store;
     private readonly GlossaryStore glossary;
@@ -38,11 +40,10 @@ public sealed class AppRuntimeHost : IDisposable
     private readonly Func<PhysicalRect> desktopBounds;
     private readonly CancellationTokenSource lifetime = new();
     private readonly SemaphoreSlim redetection = new(1, 1);
-    private readonly HashSet<IOcrEngine> activeTicks = new(ReferenceEqualityComparer.Instance);
-    private readonly Channel<Action> notifications = Channel.CreateUnbounded<Action>(
-        new UnboundedChannelOptions { SingleReader = true, AllowSynchronousContinuations = false });
-    private CancellationTokenSource? monitoring;
+    private readonly UiPublisher projections = new();
+    private readonly MonitoringSession monitoring, autoMonitor;
     private AppConfig config;
+    private bool autoMonitoringConfigured;
     private ProviderHealth health = new();
     private RuntimeStatusSnapshot? publishedStatus;
     private IReadOnlyList<ChatMessage> visible = [];
@@ -52,12 +53,25 @@ public sealed class AppRuntimeHost : IDisposable
     private (uint Pid, long StartTime)? monitoredGame;
     private readonly HashSet<(uint Pid, long StartTime)> manuallyStoppedGames = [];
     private CaptureAnchor? activeAnchor;
-    private CancellationTokenSource? autoMonitor;
+
     private bool gameAnchorSeen;
     private CaptureStatus? recalibrationReason, transientBlock, captureBlock;
     private MonitoringState observationState = MonitoringState.Monitoring;
     private ForegroundState foreground = ForegroundState.ExternalForeground;
     private string? suggestedName;
+    private long viewRevision;
+    internal sealed record ViewSnapshot(long Epoch, long Revision, IReadOnlyList<ChatMessage> Lines, string? SuggestedName);
+    internal ViewSnapshot View
+    {
+        get { lock (sync) return new(pipeline.TimelineEpoch, viewRevision, visible, suggestedName); }
+    }
+    internal event Action? SuggestionInvalidated;
+    private void ClearSuggestion()
+    {
+        suggestedName = null;
+        viewRevision++;
+        projections.Post("suggestion", () => SuggestionInvalidated?.Invoke());
+    }
     private DetectedLanguage lastLanguage = DetectedLanguage.English;
     private PhysicalRect? observedRect;
     private long? desktopFailureAt;
@@ -69,26 +83,31 @@ public sealed class AppRuntimeHost : IDisposable
     public AppRuntimeHost(string? configPath = null, string? glossaryPath = null)
         : this(new ConfigStore(configPath), new GlossaryStore(glossaryPath ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OWTranslator", "glossary.json")),
-            TimeProvider.System, new GameWindowLocator(), null, null, null, DisplayWorkAreaProvider.GetVirtualDesktopBounds) { }
+            TimeProvider.System, new GameWindowLocator(), null, null, null, DisplayWorkAreaProvider.GetVirtualDesktopBounds,
+            monitorBounds: Win32WindowMonitor.ReadMonitors) { }
 
     internal AppRuntimeHost(ConfigStore store, GlossaryStore glossary, TimeProvider clock, IGameWindowLocator games,
         IScreenCapturer? capturer, WindowsMediaOcrEngine? windows, IOcrEngine? oneOcr, Func<PhysicalRect> desktopBounds,
         IReplyClipboard? clipboard = null, IForegroundWindowService? foregroundService = null,
-        ITranslator? replyTranslator = null, Func<bool, OneOcrWorkerClient>? createWorker = null)
+        ITranslator? replyTranslator = null, Func<bool, OneOcrWorkerClient>? createWorker = null,
+        Func<IReadOnlyList<PhysicalRect>>? monitorBounds = null)
     {
         this.store = store;
         this.glossary = glossary;
         this.clock = clock;
         this.games = games;
         this.desktopBounds = desktopBounds;
+        this.monitorBounds = monitorBounds;
         config = store.Load();
         ValidateConfig(config);
+        monitoring = new(sync, clock, TimeSpan.FromMilliseconds(50));
+        autoMonitor = new(sync, clock, TimeSpan.FromMilliseconds(2500));
         policy = new(config, diagnostics: new Diagnostics(this), timeProvider: clock);
         translator = new(policy, glossary, clock);
         translator.ProviderObserved += OnProviderObserved;
         pipeline = new(policy, translator, clock, source =>
         {
-            if (source != null) _ = CancelCaptureAsync(source);
+            if (source != null) shutdown.Track(CancelCaptureAsync(source));
         });
         this.capturer = capturer ?? new BitBltScreenCapturer(new Win32WindowMonitor(), clock);
         this.windows = windows ?? new WindowsMediaOcrEngine(config.OcrLanguagePriority);
@@ -103,8 +122,9 @@ public sealed class AppRuntimeHost : IDisposable
         replyClipboard = clipboard ?? ownedClipboard!;
         ReplyBar = new(replyTranslator ?? translator, replyClipboard, foregroundService ?? new Win32ForegroundWindowService(),
             () => policy.Snapshot.Generation, pipeline.RecordCopiedReply, () => pipeline.NowMs, clock,
-            notify => notifications.Writer.TryWrite(notify), () => HybridTranslator.RequestBudget(policy.Snapshot.Config));
-        _ = DeliverNotificationsAsync();
+            projections.Enqueue, () => HybridTranslator.RequestBudget(policy.Snapshot.Config))
+        { CurrentEpoch = () => pipeline.TimelineEpoch, RecordInEpoch = pipeline.RecordCopiedReply };
+        shutdown.Track(projections.DeliverNotificationsAsync());
     }
 
     public ReplyBarController ReplyBar { get; }
@@ -135,25 +155,17 @@ public sealed class AppRuntimeHost : IDisposable
         finally { source.Dispose(); }
     }
 
-    // Subscribers receive ordered notifications off the WPF thread. Never execute them under a host/pipeline lock.
-    private async Task DeliverNotificationsAsync()
-    {
-        await foreach (var notify in notifications.Reader.ReadAllAsync().ConfigureAwait(false))
-        {
-            lock (sync) if (disposed) return;
-            try { notify(); }
-            catch (Exception error) { System.Diagnostics.Trace.TraceError("Runtime subscriber failed ({0}).", error.GetType().Name); }
-        }
-    }
-
-    private sealed class Diagnostics(AppRuntimeHost host) : ITranslatorDiagnostics
+    internal sealed class Diagnostics(AppRuntimeHost host) : ITranslatorDiagnostics
     {
         public void Record(ProviderId provider, TransportErrorKind outcome, TranslatorDiagnostic diagnostic)
+            => Record(host.policy.Snapshot.Generation, provider, outcome, diagnostic);
+
+        public void Record(long generation, ProviderId provider, TransportErrorKind outcome, TranslatorDiagnostic diagnostic)
         {
             if (outcome == TransportErrorKind.Cancelled) return;
             lock (host.sync)
             {
-                if (host.disposed) return;
+                if (host.disposed || generation != host.policy.Snapshot.Generation) return;
                 host.health = host.health.Update(provider, status => status with { LastTransport = diagnostic });
                 host.PublishStatus();
             }
@@ -175,7 +187,7 @@ public sealed class AppRuntimeHost : IDisposable
         lock (sync)
         {
             EnsureOpen();
-            if (monitoring != null) return;
+            if (monitoring.Running) return;
             GameWindowInfo? game = null;
             if (!config.DemoMode)
             {
@@ -192,8 +204,11 @@ public sealed class AppRuntimeHost : IDisposable
         monitoredGame = game?.ProcessIdentity;
         desktopFailureAt = null;
         if (captureBlock == CaptureStatus.DesktopUnavailable) captureBlock = null;
-        var run = monitoring = new();
-        _ = Task.Run(() => MonitorAsync(run));
+        shutdown.Track(monitoring.Start(() =>
+        {
+            Poll(out var lost);
+            return lost.HasValue ? () => ReplyBar.OnExternalDeactivate(lost.Value) : null;
+        }, () => { if (!disposed) PublishStatus(); }));
         PublishStatus();
     }
 
@@ -202,11 +217,10 @@ public sealed class AppRuntimeHost : IDisposable
         lock (sync)
         {
             EnsureOpen();
-            if (monitoring == null) return;
+            if (!monitoring.Running) return;
             if (!config.DemoMode && monitoredGame is { Pid: > 0 } stopped)
                 manuallyStoppedGames.Add(stopped);
-            monitoring.Cancel();
-            monitoring = null;
+            monitoring.Stop();
             pipeline.InvalidateCaptureGeneration();
             PublishStatus();
         }
@@ -217,43 +231,16 @@ public sealed class AppRuntimeHost : IDisposable
         lock (sync)
         {
             EnsureOpen();
+            autoMonitoringConfigured = true;
             bool enabled = config.HasAcceptedPrivacyNotice && config.AutoMonitorOnGameLaunch && !config.DemoMode;
-            if (enabled == (autoMonitor != null)) return;
+            if (enabled == (autoMonitor.Running)) return;
             if (enabled)
             {
-                var run = autoMonitor = new();
-                _ = Task.Run(() => WatchForGameAsync(run));
+                shutdown.Track(autoMonitor.Start(() => { TryAutoStart(); return null; }));
             }
             else
             {
-                autoMonitor?.Cancel();
-                autoMonitor = null;
-            }
-        }
-    }
-
-    private async Task WatchForGameAsync(CancellationTokenSource run)
-    {
-        try
-        {
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2.5), clock);
-            do
-            {
-                lock (sync)
-                {
-                    if (autoMonitor != run || run.IsCancellationRequested) return;
-                    TryAutoStart();
-                }
-            }
-            while (await timer.WaitForNextTickAsync(run.Token).ConfigureAwait(false));
-        }
-        catch (OperationCanceledException) when (run.IsCancellationRequested) { }
-        finally
-        {
-            lock (sync)
-            {
-                if (autoMonitor == run) autoMonitor = null;
-                run.Dispose();
+                autoMonitor.Stop();
             }
         }
     }
@@ -262,7 +249,7 @@ public sealed class AppRuntimeHost : IDisposable
     {
         lock (sync)
         {
-            if (disposed || monitoring != null || calibrating || manuallyPaused || config.DemoMode ||
+            if (disposed || monitoring.Running || calibrating || manuallyPaused || config.DemoMode ||
                 !config.AutoMonitorOnGameLaunch || !config.HasAcceptedPrivacyNotice) return false;
             try
             {
@@ -288,33 +275,6 @@ public sealed class AppRuntimeHost : IDisposable
     private static bool Matches((uint Pid, long StartTime) stopped, GameWindowInfo game) =>
         game.ProcessId == stopped.Pid && (stopped.StartTime == 0 || game.ProcessStartedAtUtcTicks == 0 ||
             game.ProcessStartedAtUtcTicks == stopped.StartTime);
-
-    private async Task MonitorAsync(CancellationTokenSource run)
-    {
-        try
-        {
-            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(50), clock);
-            do
-            {
-                long? lostReplySession;
-                lock (sync)
-                {
-                    if (disposed || monitoring != run) return;
-                    Poll(out lostReplySession);
-                }
-                if (lostReplySession.HasValue) ReplyBar.OnExternalDeactivate(lostReplySession.Value);
-            } while (await timer.WaitForNextTickAsync(run.Token).ConfigureAwait(false));
-        }
-        catch (OperationCanceledException) when (run.IsCancellationRequested) { }
-        finally
-        {
-            lock (sync)
-            {
-                if (monitoring == run) { monitoring = null; if (!disposed) PublishStatus(); }
-                run.Dispose();
-            }
-        }
-    }
 
     private void Poll(out long? lostReplySession)
     {
@@ -375,11 +335,9 @@ public sealed class AppRuntimeHost : IDisposable
                 gameAnchorSeen = true;
             }
             observedRect = GetObservedRect(anchor, game);
-            observationState = !config.DemoMode && game == null ? MonitoringState.WaitingForGame :
-                anchor == null ? MonitoringState.WaitingForSelection : MonitoringState.Monitoring;
-            CaptureStatus? block = !config.DemoMode && game?.IsMinimized == true ? CaptureStatus.GameMinimized :
-                replyVisible && replyOverlap ? CaptureStatus.ReplyBarIntersects :
-                !config.DemoMode && foreground == ForegroundState.ExternalForeground ? CaptureStatus.ExternalForeground : null;
+            var (state, block) = MonitoringSession.Decide(config.DemoMode, game, anchor,
+                replyVisible && replyOverlap, foreground);
+            observationState = state;
             if (windowDisappeared || block != transientBlock && block.HasValue) pipeline.InvalidateCaptureGeneration();
             transientBlock = block;
             if (manuallyPaused || recalibrationReason.HasValue || calibrating || redetecting ||
@@ -390,16 +348,18 @@ public sealed class AppRuntimeHost : IDisposable
                 return;
             }
             var engine = engines.ActiveEngine;
-            if (ReferenceEquals(engine, worker) && worker.NeedsStartup && activeTicks.Add(worker))
-                _ = WarmUpAsync(worker, lifetime.Token);
-            else if (engine != null && engine.State == OcrEngineState.Ready && activeTicks.Add(engine))
+            if (ReferenceEquals(engine, worker) && worker.NeedsStartup && monitoring.TryAcquire(worker))
+                shutdown.Track(WarmUpAsync(worker, lifetime.Token));
+            else if (engine != null && engine.State == OcrEngineState.Ready && !monitoring.IsBusy(engine))
             {
-                var selection = new CaptureSelection(anchor!, game?.Handle ?? 0, pid, windows.MaxImageDimension,
+                var selection = new CaptureSelection(anchor!, game?.Handle ?? 0, pid, CaptureDimension,
                     capturer.DisplayGeneration, config.DemoMode, replyVisible ? replyHwnd : 0, overlayHwnd);
                 var permit = pipeline.CheckCapture(new(DemoMode: selection.DemoMode, ForegroundState: foreground),
                     engine, engine.State);
                 long epoch = pipeline.TimelineEpoch;
-                _ = Task.Run(() => ObserveAsync(engine, selection, permit, epoch));
+                monitoring.TryAcquire(engine);
+                try { shutdown.Track(Task.Run(() => ObserveAsync(engine, selection, permit, epoch))); }
+                catch { monitoring.Release(engine); throw; }
             }
             PublishStatus();
         }
@@ -420,14 +380,14 @@ public sealed class AppRuntimeHost : IDisposable
 
     private bool IsUsableGameAnchor(CaptureAnchor? anchor, GameWindowInfo game) =>
         anchor != null && GetObservedRect(anchor, game) is { } rect && game.ClientRect.Contains(rect) &&
-        ValidateSelectionRect(rect);
+        ValidateSelectionRect(rect, null);
 
     private async Task WarmUpAsync(OneOcrWorkerClient candidate, CancellationToken token)
     {
         try { await candidate.StartAsync(token).ConfigureAwait(false); }
         catch (OperationCanceledException) { /* Shutdown or replacement of the worker. */ }
         catch (ObjectDisposedException) { }
-        finally { lock (sync) { activeTicks.Remove(candidate); if (!disposed) PublishStatus(); } }
+        finally { lock (sync) { monitoring.Release(candidate); if (!disposed) PublishStatus(); } }
     }
 
     private async Task ObserveAsync(IOcrEngine engine, CaptureSelection selection, CapturePermit? permit, long epoch)
@@ -467,7 +427,7 @@ public sealed class AppRuntimeHost : IDisposable
         {
             lock (sync)
             {
-                activeTicks.Remove(engine);
+                monitoring.Release(engine);
                 if (!disposed) PublishStatus();
             }
         }
@@ -480,10 +440,17 @@ public sealed class AppRuntimeHost : IDisposable
         if (!string.IsNullOrWhiteSpace(commit.SuggestedDisplayName) && suggestedName != commit.SuggestedDisplayName)
         {
             suggestedName = commit.SuggestedDisplayName;
+            viewRevision++;
             string name = suggestedName;
-            notifications.Writer.TryWrite(() => SuggestedDisplayNameChanged?.Invoke(name));
+            long epoch = pipeline.TimelineEpoch;
+            projections.Post("suggestion", () =>
+            {
+                var view = View;
+                if (view.Epoch == epoch && name == view.SuggestedName) SuggestedDisplayNameChanged?.Invoke(name);
+            });
         }
-        var language = commit.Message.SourceLang;
+        var language = commit.Message.SourceLang == DetectedLanguage.Mixed
+            ? commit.Message.PrimaryLanguage : commit.Message.SourceLang;
         if (!commit.SuppressAutoTargetLangUpdate &&
             commit.Message.Status is not (MessageStatus.SuppressedSelfEcho or MessageStatus.SkippedLocal) &&
             !string.IsNullOrWhiteSpace(commit.Message.SenderName) &&
@@ -500,7 +467,7 @@ public sealed class AppRuntimeHost : IDisposable
             {
                 PublishVisible();
                 if (message.Status == MessageStatus.Translated)
-                    notifications.Writer.TryWrite(() => HistoryChanged?.Invoke());
+                    projections.Post("history", () => HistoryChanged?.Invoke());
             }
     }
 
@@ -508,7 +475,7 @@ public sealed class AppRuntimeHost : IDisposable
     {
         lastLanguage = language;
         ReplyBar.SetLastSpeakerLanguage(language);
-        notifications.Writer.TryWrite(() => LastSpeakerLanguageChanged?.Invoke(language));
+        projections.Enqueue(() => LastSpeakerLanguageChanged?.Invoke(language));
     }
 
     public void TogglePause()
@@ -594,8 +561,17 @@ public sealed class AppRuntimeHost : IDisposable
         }
     }
 
+    // Independent application cap. The byte limit also applies to narrow/strided frames.
+    private int CaptureDimension => ReferenceEquals(engines.ActiveEngine, windows) ? windows.MaxImageDimension : 4096;
+
+    private readonly Func<IReadOnlyList<PhysicalRect>>? monitorBounds;
+
     public bool ValidateSelectionRect(PhysicalRect rect) =>
-        CaptureSelection.IsSizeAllowed(rect.Width, rect.Height, windows.MaxImageDimension) && desktopBounds().Contains(rect);
+        ValidateSelectionRect(rect, monitorBounds?.Invoke());
+
+    internal bool ValidateSelectionRect(PhysicalRect rect, IReadOnlyList<PhysicalRect>? monitors) =>
+        CaptureSelection.IsSizeAllowed(rect.Width, rect.Height, CaptureDimension) && desktopBounds().Contains(rect) &&
+        WindowOcclusionChecker.OnMonitors(rect, monitors);
 
     public void SaveGameCaptureAnchor(PhysicalRect selectedPhysicalRect)
     {
@@ -624,25 +600,35 @@ public sealed class AppRuntimeHost : IDisposable
 
     public void UpdateConfig(AppConfig next) => UpdateConfig(_ => next);
 
-    private void UpdateConfig(Func<AppConfig, AppConfig> change, bool? calibratedDemoMode = null)
+    private void UpdateConfig(Func<AppConfig, AppConfig> change, bool? calibratedDemoMode = null) =>
+        TryUpdateConfig(change, calibratedDemoMode);
+
+    private bool TryUpdateConfig(Func<AppConfig, AppConfig?> change, bool? calibratedDemoMode = null, bool ignoreDisposed = false)
     {
         Action? retire = null;
         try
         {
             lock (settingsWrites)
             {
-                AppConfig next;
-                lock (sync) { EnsureOpen(); next = change(config); }
-                next = ConfigStore.NormalizeAnchors(next);
-                ValidateConfig(next);
-                store.Save(next);
+                AppConfig? next;
                 lock (sync)
                 {
+                    if (ignoreDisposed && disposed) return false;
+                    EnsureOpen();
+                    next = change(config);
+                    if (next is null) return false;
+                }
+                next = SettingsCommit.Save(store, next);
+                lock (sync)
+                {
+                    if (ignoreDisposed && disposed) return false;
                     bool newEpoch = config.DemoMode != next.DemoMode ||
                         (next.DemoMode ? config.DemoCaptureRect != next.DemoCaptureRect :
                             config.CaptureAnchor != next.CaptureAnchor || config.CaptureAnchors != next.CaptureAnchors);
                     bool languagesChanged = !config.OcrLanguagePriority.SequenceEqual(next.OcrLanguagePriority);
+                    long generation = policy.Snapshot.Generation;
                     retire = pipeline.ApplyConfiguration(next);
+                    if (generation != policy.Snapshot.Generation) health = new();
                     if (newEpoch) ResetHistory();
                     else if (languagesChanged || config.OcrEngineMode != next.OcrEngineMode) pipeline.InvalidateCaptureGeneration();
                     if (newEpoch) { activeAnchor = null; gameAnchorSeen = false; }
@@ -651,23 +637,16 @@ public sealed class AppRuntimeHost : IDisposable
                     engines.Mode = next.OcrEngineMode;
                     pipeline.SetMaxVisibleLines(next.MaxVisibleLines);
                     config = next;
-                    if (!string.IsNullOrWhiteSpace(next.Filters.DisplayName)) suggestedName = null;
+                    if (autoMonitoringConfigured) ConfigureAutoMonitoring();
+                    if (!string.IsNullOrWhiteSpace(next.Filters.DisplayName) && suggestedName != null) ClearSuggestion();
                     if (calibratedDemoMode == next.DemoMode) recalibrationReason = null;
                     PublishVisible();
                     PublishStatus();
+                    return true;
                 }
             }
         }
         finally { retire?.Invoke(); }
-    }
-
-    private static void ValidateConfig(AppConfig config)
-    {
-        ArgumentNullException.ThrowIfNull(config);
-        ArgumentNullException.ThrowIfNull(config.Filters);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(config.MaxVisibleLines);
-        if (config.OcrLanguagePriority.IsDefault) throw new ArgumentException("Missing OCR language priority.");
-        PolicyGate.ValidateConfiguration(config);
     }
 
     public void ClearHistory()
@@ -678,12 +657,12 @@ public sealed class AppRuntimeHost : IDisposable
     private void ResetHistory()
     {
         pipeline.ResetEpoch();
-        suggestedName = null;
+        ClearSuggestion();
         observedRect = null;
         captureBlock = null;
         if (lastLanguage != DetectedLanguage.English) SetSpeaker(DetectedLanguage.English);
         PublishVisible();
-        notifications.Writer.TryWrite(() => HistoryChanged?.Invoke());
+        projections.Post("history", () => HistoryChanged?.Invoke());
     }
 
     public async Task<bool> CopyHistoryAsync(TranslationHistoryEntry entry, bool translation)
@@ -692,8 +671,20 @@ public sealed class AppRuntimeHost : IDisposable
         string? text = translation ? entry.Message.TranslatedText : entry.Message.Body;
         if (string.IsNullOrWhiteSpace(text)) return false;
         lock (sync) if (!CanCommit()) return false;
-        return await replyClipboard.TrySetTextOrderedAsync(0, text, sync, CanCommit).ConfigureAwait(false) ==
+        // Reserve under the epoch lock, then let the clipboard STA own the accepted operation.
+        bool Reserve() { lock (sync) return CanCommit(); }
+        return await replyClipboard.TrySetTextAsync(0, text, Reserve).ConfigureAwait(false) ==
             ClipboardWriteResult.Success;
+    }
+
+    internal bool TryBind(ViewSnapshot expected)
+    {
+        if (string.IsNullOrWhiteSpace(expected.SuggestedName)) return false;
+        string name = expected.SuggestedName.Trim();
+        return TryUpdateConfig(current =>
+            expected.Epoch != pipeline.TimelineEpoch || !string.Equals(expected.SuggestedName, suggestedName, StringComparison.Ordinal)
+                ? null
+                : current with { Filters = current.Filters with { DisplayName = name } }, ignoreDisposed: true);
     }
 
     public void BindSuggestedDisplayName(string name)
@@ -791,8 +782,9 @@ public sealed class AppRuntimeHost : IDisposable
     { lock (settingsWrites) { lock (sync) EnsureOpen(); glossary.Upsert(entry); } }
     public bool RemoveGlossaryEntry(string text, DetectedLanguage source, DetectedLanguage target)
     { lock (settingsWrites) { lock (sync) EnsureOpen(); return glossary.Remove(text, source, target); } }
-    public int ImportGlossary(string path)
-    { lock (settingsWrites) { lock (sync) EnsureOpen(); return glossary.Import(path); } }
+    public int ImportGlossary(string path) => ImportGlossary(path, false);
+    internal int ImportGlossary(string path, bool applyRemovals)
+    { lock (settingsWrites) { lock (sync) EnsureOpen(); return glossary.Import(path, applyRemovals); } }
     public int ExportGlossary(string path, bool changesOnly)
     {
         lock (settingsWrites)
@@ -818,7 +810,7 @@ public sealed class AppRuntimeHost : IDisposable
         var active = engines.ActiveEngine;
         var block = transientBlock ?? captureBlock;
         bool paused = manuallyPaused || recalibrationReason.HasValue;
-        var state = monitoring == null ? MonitoringState.Stopped : calibrating ? MonitoringState.Calibrating :
+        var state = !monitoring.Running ? MonitoringState.Stopped : calibrating ? MonitoringState.Calibrating :
             paused ? MonitoringState.Paused : block.HasValue && observationState == MonitoringState.Monitoring ?
                 MonitoringState.Blocked : observationState;
         OcrEngineMode? mode = active == null ? null : ReferenceEquals(active, windows) ? OcrEngineMode.WindowsOcr : OcrEngineMode.OneOcr;
@@ -831,15 +823,22 @@ public sealed class AppRuntimeHost : IDisposable
         var snapshot = BuildStatus();
         if (publishedStatus == snapshot) return;
         publishedStatus = snapshot;
-        notifications.Writer.TryWrite(() => StatusSnapshotChanged?.Invoke(snapshot));
+        projections.Post("status", () => StatusSnapshotChanged?.Invoke(snapshot));
     }
 
     private void PublishVisible()
     {
         var next = pipeline.Visible;
         if (visible.SequenceEqual(next)) return;
-        visible = next;
-        notifications.Writer.TryWrite(() => VisibleLinesChanged?.Invoke(next));
+        visible = Array.AsReadOnly(next.ToArray());
+        viewRevision++;
+        var view = View;
+        projections.Post("visible", () =>
+        {
+            var current = View;
+            if (current.Epoch == view.Epoch && current.Lines == view.Lines)
+                VisibleLinesChanged?.Invoke(current.Lines);
+        });
     }
 
     private void EnsureOpen() => ObjectDisposedException.ThrowIf(disposed, this);
@@ -853,12 +852,10 @@ public sealed class AppRuntimeHost : IDisposable
             if (disposed) return;
             disposed = true;
             ownedWorker = worker;
-            monitoring?.Cancel();
-            monitoring = null;
-            autoMonitor?.Cancel();
-            autoMonitor = null;
+            monitoring.Stop();
+            autoMonitor.Stop();
             visible = [];
-            notifications.Writer.TryComplete();
+            projections.Stop();
         }
         Task cancellation = lifetime.CancelAsync();
         translator.ProviderObserved -= OnProviderObserved;
@@ -867,6 +864,9 @@ public sealed class AppRuntimeHost : IDisposable
         pipeline.Dispose();
         OcrShutdown = FinishOcrShutdownAsync(ownedWorker, cancellation);
         policy.Dispose();
+        shutdown.Track(OcrShutdown);
+        shutdown.Track(ClipboardShutdown);
+        _ = shutdown.DrainAsync();
     }
 
     private async Task FinishOcrShutdownAsync(OneOcrWorkerClient ownedWorker, Task cancellation)

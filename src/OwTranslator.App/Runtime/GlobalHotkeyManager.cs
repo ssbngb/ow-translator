@@ -63,6 +63,11 @@ public sealed class GlobalHotkeyManager : IDisposable
             error = key == 0x7b ? "F12 由 Windows 保留。" : "不支持此快捷键。";
             return false;
         }
+        if (modifiers == 0 && (key is 0x20 or >= '0' and <= '9' or >= 'A' and <= 'Z'))
+        {
+            error = "单独使用字母、数字或空格会占用聊天输入，请添加修饰键。";
+            return false;
+        }
         if ((modifiers == Alt && key is >= '1' and <= '9') ||
             (modifiers is Control or Shift && key == 0x09) ||
             (modifiers == 0 && key is 0x08 or 0x09 or 0x0d or 0x1b or 0x2e))

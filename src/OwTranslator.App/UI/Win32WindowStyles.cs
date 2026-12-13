@@ -47,11 +47,11 @@ internal static class Win32WindowStyles
         _ = DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref flag, sizeof(int));
     }
 
-    public static void MoveWindowPhysical(nint hwnd, PhysicalRect bounds, bool noActivate, bool show = false)
+    public static bool MoveWindowPhysical(nint hwnd, PhysicalRect bounds, bool noActivate, bool show = false)
     {
-        if (hwnd == 0 || bounds.Width <= 0 || bounds.Height <= 0) return;
+        if (hwnd == 0 || bounds.Width <= 0 || bounds.Height <= 0) return false;
         uint flags = SwpNoOwnerZOrder | (noActivate ? SwpNoActivate : 0u) | (show ? SwpShowWindow : 0u);
-        SetWindowPos(hwnd, HwndTopmost, bounds.X, bounds.Y, bounds.Width, bounds.Height, flags);
+        return SetWindowPos(hwnd, HwndTopmost, bounds.X, bounds.Y, bounds.Width, bounds.Height, flags);
     }
 
     public static nint GetCurrentForegroundWindow() => GetForegroundWindow();

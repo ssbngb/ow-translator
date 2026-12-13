@@ -323,44 +323,55 @@ public partial class TranslationOverlayWindow : Window
         RefreshVisibility();
     }
 
+    private long placementVersion;
+
     private void RefreshVisibility()
     {
         if (closed) return;
-        bool shouldShow = (userVisible || previewMode) && currentLayout is { SuspendedNoSpace: false } && items.Count > 0;
-        if (shouldShow)
+        long version = ++placementVersion;
+        if (!(userVisible || previewMode) || currentLayout is not { SuspendedNoSpace: false } layout ||
+            items.Count == 0 || GetEffectiveCaptureRect() is not { } capture)
         {
-            if (!IsVisible)
-            {
-                hwnd = new WindowInteropHelper(this).EnsureHandle();
-                ApplyPhysicalPlacement();
-                Show();
-                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, ApplyPhysicalPlacement);
-            }
-            else if (hwnd != 0)
-            {
-                ApplyPhysicalPlacement();
-            }
+            if (IsVisible) Hide();
+            return;
         }
-        else if (IsVisible)
+        if (IsVisible && (hwnd == 0 || Win32WindowStyles.GetPhysicalBounds(hwnd) is not { } old ||
+            capture.Intersects(old)))
         {
             Hide();
+            if (hwnd == 0) return;
         }
+        if (!IsVisible) hwnd = new WindowInteropHelper(this).EnsureHandle();
+        bool Verify() => TryPlaceAndVerify(layout.PhysicalBounds, capture,
+            () => Win32WindowStyles.GetPhysicalBounds(hwnd),
+            () => Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true));
+        if (!Verify()) { Hide(); return; }
+        RootGrid.VerticalAlignment = layout.ActualPosition == LayoutSide.Below ? VerticalAlignment.Top : VerticalAlignment.Bottom;
+        MaxHeight = layout.MaxHeightDip;
+        Width = layout.WorkAreaBoundsDip.Width;
+        Height = layout.WorkAreaBoundsDip.Height;
+        if (!Verify()) { Hide(); return; }
+        void Recheck()
+        {
+            if (!closed && placementVersion == version && IsVisible && !Verify()) Hide();
+        }
+        if (!IsVisible)
+        {
+            Show();
+            Recheck();
+        }
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, Recheck);
     }
 
-    private void ApplyPhysicalPlacement()
+    internal static bool TryPlaceAndVerify(PhysicalRect target, PhysicalRect capture,
+        Func<PhysicalRect?> read, Func<bool> move)
     {
-        if (!closed && hwnd != 0 && currentLayout is { SuspendedNoSpace: false } layout)
-        {
-            // Move first so WPF interprets the new DIP size on the destination monitor.
-            if (!Win32WindowStyles.HasPhysicalBounds(hwnd, layout.PhysicalBounds))
-                Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
-            RootGrid.VerticalAlignment = layout.ActualPosition == LayoutSide.Below ? VerticalAlignment.Top : VerticalAlignment.Bottom;
-            MaxHeight = layout.MaxHeightDip;
-            Width = layout.WorkAreaBoundsDip.Width;
-            Height = layout.WorkAreaBoundsDip.Height;
-            if (!Win32WindowStyles.HasPhysicalBounds(hwnd, layout.PhysicalBounds))
-                Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true);
-        }
+        if (target.Width <= 0 || target.Height <= 0 || capture.Intersects(target)) return false;
+        bool Safe() => read() is { } actual && actual == target && !capture.Intersects(actual);
+        if (Safe()) return true;
+        for (int i = 0; i < 2; i++)
+            if (move() && Safe()) return true;
+        return false;
     }
 
     private void LinesScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
@@ -486,7 +497,13 @@ public partial class TranslationOverlayWindow : Window
         RootGrid.BeginAnimation(OpacityProperty, anim);
     }
 
-    internal static (Brush Channel, Brush Sender) GetChannelBrushes(ChatChannel channel) => channel switch
+    internal static (Brush Channel, Brush Sender) GetChannelBrushes(ChatChannel channel) =>
+        ChannelPalette.GetValueOrDefault(channel, ChannelPalette[ChatChannel.Unknown]);
+
+    private static readonly Dictionary<ChatChannel, (Brush Channel, Brush Sender)> ChannelPalette =
+        Enum.GetValues<ChatChannel>().ToDictionary(channel => channel, CreateChannelBrushes);
+
+    private static (Brush Channel, Brush Sender) CreateChannelBrushes(ChatChannel channel) => channel switch
     {
         ChatChannel.Team => (FreezeBrush(56, 189, 248), FreezeBrush(125, 211, 252)),
         ChatChannel.All => (FreezeBrush(249, 115, 22), FreezeBrush(253, 186, 116)),

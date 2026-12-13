@@ -1,4 +1,3 @@
-using System.Net.Http;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Parsing;
 using OwTranslator.Core.Translation;
@@ -11,6 +10,7 @@ public sealed record ReplyBarSnapshot(long SessionId, ReplyBarState State, Foreg
     string Draft, string? RetryText, DetectedLanguage AutoTarget)
 {
     public bool IsVisible => State != ReplyBarState.Hidden;
+    public DetectedLanguage? PendingTarget { get; init; }
     public string? LastTranslation { get; init; }
     internal string? SubmittedText { get; init; }
 }
@@ -25,11 +25,15 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
     private ForegroundState foregroundState = ForegroundState.ExternalForeground;
     private ForegroundState previousForeground = ForegroundState.ExternalForeground;
     private DetectedLanguage autoTarget = DetectedLanguage.English;
-    private DetectedLanguage? submittedAutoTarget;
+    private DetectedLanguage? submittedAutoTarget, pendingTarget;
     private nint previousHwnd, window;
     private string draft = "";
     private string? submittedText;
     private bool submittingCallout;
+    private long reservedSession = -1;
+    private long submissionEpoch;
+    internal Func<long>? CurrentEpoch { get; init; }
+    internal Action<long, string, long>? RecordInEpoch { get; init; }
     private string? retryText;
     private string? lastTranslation;
     private long session;
@@ -41,7 +45,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
     public ReplyBarSnapshot Snapshot
     {
         get { lock (sync) return new(session, state, foregroundState, draft, retryText, submittedAutoTarget ?? autoTarget)
-            { LastTranslation = lastTranslation, SubmittedText = submittedText }; }
+            { PendingTarget = retryText == null ? null : pendingTarget, LastTranslation = lastTranslation, SubmittedText = submittedText }; }
     }
 
     public void SetWindowHandle(nint hwnd) { lock (sync) window = hwnd; }
@@ -73,7 +77,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
         lock (sync)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            if (state == ReplyBarState.Preview) retryText = null;
+            if (state == ReplyBarState.Preview || reservedSession == session) retryText = null;
             if (retryText == null) submittedText = null;
             old = RenewSession(open: true);
             if (previousHwnd != window || this.previousHwnd == 0)
@@ -96,6 +100,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
             if (state is not (ReplyBarState.Editing or ReplyBarState.TranslationFailed or ReplyBarState.ClipboardFailed)
                 || draft == text) return;
             draft = text;
+            submittedAutoTarget = null;
             submittedText = null;
             retryText = null;
             state = ReplyBarState.Editing;
@@ -126,7 +131,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
             bool retranslating = inputText == null;
             if (retranslating)
             {
-                if (state != ReplyBarState.Preview || submittedText == null) return;
+                if (state is not (ReplyBarState.Preview or ReplyBarState.ClipboardFailed) || submittedText == null) return;
                 inputText = submittedText;
                 callout = submittingCallout;
             }
@@ -143,7 +148,9 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
             if (!callout) draft = inputText;
             retryText = null;
             target = explicitTarget ?? autoTarget;
+            pendingTarget = target;
             submittedAutoTarget = explicitTarget == null ? target : null;
+            submissionEpoch = CurrentEpoch?.Invoke() ?? 0;
         }
         Cancel(old);
         Publish();
@@ -168,7 +175,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
                 await CopyAsync(id, result.Text, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or TimeoutException)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             lock (sync)
             {
@@ -201,7 +208,8 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
         CancellationToken token;
         lock (sync)
         {
-            if (state != expectedState || string.IsNullOrWhiteSpace(retryText)) return Task.CompletedTask;
+            if (state != expectedState || string.IsNullOrWhiteSpace(retryText) ||
+                !DisplayText.IsValid(submittedText ?? draft, retryText, pendingTarget ?? autoTarget)) return Task.CompletedTask;
             state = ReplyBarState.Copying;
             text = retryText;
             id = session;
@@ -222,11 +230,25 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
                 try
                 {
                     nint owner;
-                    lock (sync) owner = window;
+                    long epoch;
+                    lock (sync) { owner = window; epoch = submissionEpoch; }
+                    int accepted = 0;
                     write = await clipboard.TrySetTextAsync(owner, text, () =>
                     {
-                        lock (sync) return IsCurrent(id) && state == ReplyBarState.Copying && !ct.IsCancellationRequested;
-                    }, () => recordCopiedReply(text, nowMs())).ConfigureAwait(false);
+                        lock (sync)
+                        {
+                            if (!IsCurrent(id) || state != ReplyBarState.Copying || ct.IsCancellationRequested ||
+                                reservedSession == id) return false;
+                            // Reservation wins against a later close. No COM call holds this lock.
+                            reservedSession = id;
+                            return true;
+                        }
+                    }, () =>
+                    {
+                        if (Interlocked.Exchange(ref accepted, 1) != 0) return;
+                        if (RecordInEpoch != null) RecordInEpoch(epoch, text, nowMs());
+                        else recordCopiedReply(text, nowMs());
+                    }).ConfigureAwait(false);
                 }
                 finally { clipboardSlot.Release(); }
             }
@@ -240,6 +262,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
             Task? wait = null;
             lock (sync)
             {
+                if (reservedSession == id) reservedSession = -1;
                 if (!IsCurrent(id) || state != ReplyBarState.Copying) return;
                 if (write == ClipboardWriteResult.Success)
                 {
@@ -272,7 +295,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
         {
             if (disposed || expectedSession.HasValue && session != expectedSession || state == ReplyBarState.Hidden ||
                 (toastSession.HasValue && (session != toastSession || state != ReplyBarState.CopiedToast))) return;
-            if (state == ReplyBarState.Preview)
+            if (state == ReplyBarState.Preview || reservedSession == session)
             {
                 retryText = null;
                 submittedText = null;
@@ -301,7 +324,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
 
     private CancellationTokenSource? RenewSession(bool open)
     {
-        submittedAutoTarget = null;
+        if (retryText == null) submittedAutoTarget = null;
         session++;
         toast?.Dispose();
         toast = null;

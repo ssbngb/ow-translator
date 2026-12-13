@@ -232,7 +232,7 @@ public partial class ReplyBarWindow : Window
                 break;
             case ReplyBarState.Copying:
                 StatusText.Foreground = (Brush)FindResource("AccentCyanTextBrush");
-                StatusText.Text = "正在写入剪贴板…（Esc 取消待写入操作）";
+                StatusText.Text = "正在写入剪贴板…（Esc 仅取消尚未提交的写入）";
                 break;
             case ReplyBarState.CopiedToast:
                 StatusText.Foreground = (Brush)FindResource("AccentGreenTextBrush");
@@ -250,7 +250,7 @@ public partial class ReplyBarWindow : Window
                 break;
             case ReplyBarState.ClipboardFailed:
                 StatusText.Foreground = (Brush)FindResource("BannerDemoTextBrush");
-                StatusText.Text = "剪贴板写入失败，可重试复制";
+                StatusText.Text = $"待复制 ({ShortLang(snapshot.PendingTarget ?? snapshot.AutoTarget)}) · {snapshot.RetryText}";
                 break;
         }
     }
@@ -320,7 +320,7 @@ public partial class ReplyBarWindow : Window
         selectedLanguage = (RadioButton)sender;
         if (!IsLoaded || !IsVisible) return;
         if (InputBox.IsEnabled) InputBox.Focus();
-        if (host.ReplyBar.Snapshot.State == ReplyBarState.Preview)
+        if (host.ReplyBar.Snapshot.State is ReplyBarState.Preview or ReplyBarState.ClipboardFailed)
             _ = host.ReplyBar.RetranslatePreviewAsync(ExplicitTarget);
     }
 
