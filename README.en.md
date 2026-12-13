@@ -148,7 +148,7 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## Current Beta Status & Pending Sign-Offs
 
-Current release: **v0.2.1 (Beta)** (**1,156** automated tests passing; 15/15 negative release audit fixtures rejected). The latest hardening round addressed live-reported false-positive map/system/wheel translations, AI prompt-leakage and cache contamination, and duplicate re-translations across chat fade-out, post-match movement, channel color jitter, and Hangul consonant OCR jitter. The following items remain pending live sign-off (baseline details in the [Win11 Verification Report](docs/superpowers/verification/2026-12-10-win11-verification.md)):
+Current release: **v0.2.1 (Beta)** (**1,157** automated tests passing; 15/15 negative release audit fixtures rejected). The latest hardening round addressed live-reported false-positive map/system/wheel translations, AI prompt-leakage and cache contamination, and duplicate re-translations across chat fade-out, post-match movement, channel color jitter, and Hangul consonant OCR jitter. The following items remain pending live sign-off (baseline details in the [Win11 Verification Report](docs/superpowers/verification/2026-12-10-win11-verification.md)):
 
 - **Release blocked** by the [labeled replay results](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md). With only Simplified Chinese installed, WinOCR parsed 5/56 labels exactly at 1.5× and had a raw box P95 error of 71 px.
 - **OneOCR BBox Metric**: On the 56-item synthetic labeled replay at 1.5×, OneOCR scores **56/56** for channel and exact parsing, with zero missed, split, or extra lines. BBox P95 is `3.333 px` against the `≤ 1.5 px` target. Exact box-boundary conventions still need verification on independently annotated game frames.
@@ -161,7 +161,7 @@ Current release: **v0.2.1 (Beta)** (**1,156** automated tests passing; 15/15 neg
 Install the **.NET 10 SDK** on Windows x64 and run from the repository root:
 
 ```powershell
-# 1. Release build and full test suite (1,156 tests)
+# 1. Release build and full test suite (1,157 tests)
 dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 

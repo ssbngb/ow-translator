@@ -868,4 +868,56 @@ public class ChatReplayTests
         Assert.Single(pending);
         Assert.Equal("즈스", pending[0].Body);
     }
+
+    [Fact]
+    public void PunctuationSpaceJitterAndFadedUnknownReplayDoNotDuplicateLiveChat()
+    {
+        var replay = new Replay();
+        // Initial chat box on snow map: "[봄속에]: gg", "i love you", "really ?" (with space before '?').
+        (string, int, ChatChannel)[] initial =
+        [
+            ("[봄속에]: gg", 155, ChatChannel.Team),
+            ("[봄속에]: i love you", 194, ChatChannel.Team),
+            ("[봄속에]: really ?", 234, ChatChannel.Team)
+        ];
+        Assert.Empty(replay.Observe(initial));
+        Assert.Equal(3, replay.Observe(initial).Count);
+
+        // Background shifts and OneOCR drops the space before '?' ("really?") or drops '?' on bright sky ("really").
+        (string, int, ChatChannel)[] noSpace =
+        [
+            ("[봄속에]: gg", 155, ChatChannel.Team),
+            ("[봄속에]: i love you", 194, ChatChannel.Team),
+            ("[봄속에]: really?", 234, ChatChannel.Team)
+        ];
+        Assert.Empty(replay.Observe(noSpace));
+        Assert.Empty(replay.Observe(noSpace));
+
+        (string, int, ChatChannel)[] droppedQuestion =
+        [
+            ("[봄속에]: really", 234, ChatChannel.Team)
+        ];
+        Assert.Empty(replay.Observe(droppedQuestion));
+        Assert.Empty(replay.Observe(droppedQuestion));
+
+        // 4 seconds pass while "i love you" faded out; then "i love you" briefly appears faded as Unknown (gray).
+        replay.Advance(4000);
+        Assert.Empty(replay.Observe(("[봄속에]: i love you", 194, ChatChannel.Unknown)));
+        Assert.Empty(replay.Observe(("[봄속에]: i love you", 194, ChatChannel.Unknown)));
+
+        // Chat box opens with Enter (all lines reappear + new Korean line at bottom; OneOCR reads "really?").
+        (string, int, ChatChannel)[] reopened =
+        [
+            ("[봄속에]: gg", 155, ChatChannel.Team),
+            ("[봄속에]: i love you", 194, ChatChannel.Team),
+            ("[봄속에]: really?", 234, ChatChannel.Team),
+            ("[봄속에]: 난 네가 좋아", 272, ChatChannel.Team)
+        ];
+        Assert.Empty(replay.Observe(reopened));
+        var added = Assert.Single(replay.Observe(reopened)).Message;
+        Assert.Equal(4, added.Seq);
+        Assert.Equal("난 네가 좋아", added.Body);
+        Assert.Empty(replay.Observe(reopened));
+        Assert.Equal(4, replay.Consensus.Timeline.Messages.Count);
+    }
 }

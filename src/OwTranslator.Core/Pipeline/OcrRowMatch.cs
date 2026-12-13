@@ -13,14 +13,14 @@ internal sealed class MatchRow(ParsedMessage row)
 
     internal ParsedMessage Value { get; } = row;
     internal string? Sender => Value.SenderName is { } name ? sender ??= OcrRowMatch.Normalize(name) : null;
-    internal string Body => body ??= OcrRowMatch.Normalize(Value.Body);
+    internal string Body => body ??= OcrRowMatch.NormalizeForMatch(Value.Body);
     private EditText SenderEdit => senderEdit ??= new(Sender!);
     private EditText BodyEdit
     {
         get
         {
             if (bodyEdit != null) return bodyEdit;
-            var trimmed = Body.AsSpan().Trim(" .,!…'\"。、‘’“”");
+            var trimmed = Body.AsSpan().Trim(" .,!?…'\"。、！？‘’“”");
             return bodyEdit = new(trimmed.Length == Body.Length ? Body : trimmed.ToString());
         }
     }
@@ -34,7 +34,8 @@ internal sealed class MatchRow(ParsedMessage row)
         var b = other.BodyEdit;
         if (Sender != other.Sender)
             return a.Text == b.Text && SenderEdit.IsOneEditFrom(other.SenderEdit, sender: true);
-        return a.Text == b.Text || Value.HasWrappedBody && StartsWithCompleteWords(a.Text, b.Text) ||
+        return a.Text == b.Text || OcrRowMatch.SameWithoutSpaces(a.Text, b.Text) ||
+            Value.HasWrappedBody && StartsWithCompleteWords(a.Text, b.Text) ||
             other.Value.HasWrappedBody && StartsWithCompleteWords(b.Text, a.Text) ||
             OcrRowMatch.SameHangulJamoSkeleton(a.Text, b.Text) ||
             stationary && OcrRowMatch.IsStationaryHangulJamoDrop(a.Text, b.Text) ||
@@ -113,6 +114,48 @@ internal static class OcrRowMatch
                     folded[i] = input[i] is >= '\uff01' and <= '\uff5e' ? (char)(input[i] - 0xfee0) : input[i];
             });
         return string.Join(' ', text.Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    // Collapses spaces adjacent to punctuation (e.g. "really ?" -> "really?") for OCR alignment
+    // without changing digits, punctuation characters, or stored message text.
+    internal static string NormalizeForMatch(string text)
+    {
+        string normalized = Normalize(text);
+        if (!normalized.Contains(' ')) return normalized;
+        var sb = new StringBuilder(normalized.Length);
+        for (int i = 0; i < normalized.Length; i++)
+        {
+            char c = normalized[i];
+            if (c == ' ')
+            {
+                bool dropBefore = i + 1 < normalized.Length && IsClosingOrSentencePunctuation(normalized[i + 1]);
+                bool dropAfter = sb.Length > 0 && IsOpeningPunctuation(sb[^1]);
+                if (dropBefore || dropAfter) continue;
+            }
+            sb.Append(c);
+        }
+        return sb.Length == normalized.Length ? normalized : sb.ToString();
+    }
+
+    private static bool IsClosingOrSentencePunctuation(char c) =>
+        c is '?' or '!' or '.' or ',' or ';' or ':' or ')' or ']' or '}' or '…'
+            or '。' or '，' or '！' or '？' or '、' or '；' or '：' or '）' or '】';
+
+    private static bool IsOpeningPunctuation(char c) =>
+        c is '(' or '[' or '{' or '（' or '【';
+
+    internal static bool SameWithoutSpaces(string a, string b)
+    {
+        int i = 0, j = 0;
+        while (true)
+        {
+            while (i < a.Length && a[i] == ' ') i++;
+            while (j < b.Length && b[j] == ' ') j++;
+            if (i == a.Length || j == b.Length) return i == a.Length && j == b.Length;
+            if (a[i] != b[j]) return false;
+            i++;
+            j++;
+        }
     }
 
     // For new candidates, compare individual Hangul Jamo and keep digits and punctuation distinct.

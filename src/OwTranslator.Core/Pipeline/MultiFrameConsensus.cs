@@ -19,7 +19,7 @@ public sealed class MultiFrameConsensus
     {
         private string? normalized;
         private System.Text.Rune[]? decomposed;
-        internal string Normalized => normalized ??= OcrRowMatch.Normalize(body);
+        internal string Normalized => normalized ??= OcrRowMatch.NormalizeForMatch(body);
         private System.Text.Rune[] Runes => decomposed ??=
             body.Normalize(System.Text.NormalizationForm.FormD).EnumerateRunes().ToArray();
 

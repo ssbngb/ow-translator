@@ -148,7 +148,7 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## 当前 Beta 状态与待签收项
 
-当前版本：**v0.2.1 (Beta)**（**1,156** 项自动化测试全部通过，15/15 发布安全负向夹具全部拒绝）。最新加固轮次已基于实机反馈修复透明聊天框地图/系统/轮盘误译、AI 系统提示词泄露与缓存污染，以及聊天框淡出/过场位移/频道抖动/韩语单辅音抖动导致的重复翻译问题。以下项目仍待真机签收（完整基线数据见 [Win11 验收记录](docs/superpowers/verification/2026-12-10-win11-verification.md)）：
+当前版本：**v0.2.1 (Beta)**（**1,157** 项自动化测试全部通过，15/15 发布安全负向夹具全部拒绝）。最新加固轮次已基于实机反馈修复透明聊天框地图/系统/轮盘误译、AI 系统提示词泄露与缓存污染，以及聊天框淡出/过场位移/频道抖动/韩语单辅音抖动导致的重复翻译问题。以下项目仍待真机签收（完整基线数据见 [Win11 验收记录](docs/superpowers/verification/2026-12-10-win11-verification.md)）：
 
 - **发布阻断**　[修复验收报告](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md) 记录了标注回放失败。本机 WinOCR 仅安装简体中文，1.5× 精确解析 5/56，原框 P95 为 71 px。
 - **OneOCR 边框口径**：56 条合成标注回放中 1.5× 频道与精确解析均达 **56/56**（0 漏行 / 拆行 / 多余行），BBox P95 为 `3.333 px`（高于 `≤ 1.5 px` 门槛）。边界差异口径待用独立游戏画面标注复核。
@@ -161,7 +161,7 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 在 Windows x64 安装 **.NET 10 SDK** 后，于仓库根目录执行：
 
 ```powershell
-# 1. Release 构建与全量测试（1,156 项）
+# 1. Release 构建与全量测试（1,157 项）
 dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 

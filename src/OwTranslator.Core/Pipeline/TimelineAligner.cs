@@ -164,6 +164,9 @@ public sealed class TimelineAligner
             {
                 var entry = history[i];
                 if (!MatchesHistoryEntry(entry, currentRows[0])) continue;
+                // A desaturated Unknown-channel match of a previously colored player row is a fading replay, not a fresh repeat.
+                if (currentRows[0].Value.Channel == ChatChannel.Unknown && entry.Row.Value.Channel != ChatChannel.Unknown)
+                    return false;
                 return entry.ScrolledOffAtMs is long since && capturedAtMs - since >= IsolatedReplayWindowMs;
             }
             return false;
@@ -249,7 +252,7 @@ public sealed class TimelineAligner
         {
             // OCR may omit interior rows. Two ordered matches in the same
             // previous view are sufficient, even if they weren't adjacent.
-            int longest = 0;
+            int longest = 0, bestExact = 0;
             if (previousView != null && currentRows.Length > 1)
             {
                 int matched = 0;
@@ -258,23 +261,54 @@ public sealed class TimelineAligner
                     if (!ExactHistoryText(row, currentRows[matched])) continue;
                     if (++matched == currentRows.Length) break;
                 }
-                if (matched >= 2) longest = matched;
+                if (matched >= 2) longest = bestExact = matched;
             }
             // A disjoint view breaks the old scroll sequence. Only a short
             // transition or multiple consecutive rows still identify a replay.
             for (int i = 0; i < historyStart - longest; i++)
             {
-                int length = 0;
-                while (length < currentRows.Length && i + length < historyStart &&
-                    MatchesHistoryEntry(history[i + length], currentRows[length]))
-                    length++;
-                if (length == 1 && (history[i].Row.Value.Channel != currentRows[0].Value.Channel ||
+                int length = 0, exact = 0;
+                while (length < currentRows.Length && i + length < historyStart)
+                {
+                    var old = history[i + length];
+                    var current = currentRows[length];
+                    if (MatchesHistoryEntry(old, current)) { exact++; length++; }
+                    else if (old.Row.IsVariantOf(current, stationary: false) && CompatibleColor(old.Row, current)) length++;
+                    else break;
+                }
+                if (exact == 0) continue;
+                if (length == 1 && (!CompatibleColor(history[i].Row, currentRows[0]) ||
                     capturedAtMs - history[historyStart].Message.FirstObservedAtMs >= IsolatedReplayWindowMs))
                     continue;
-                longest = Math.Max(longest, length);
-                if (longest == currentRows.Length) break;
+                if (length > longest || length == longest && exact > bestExact)
+                {
+                    longest = length;
+                    bestExact = exact;
+                }
+                if (longest == currentRows.Length && bestExact == longest) break;
             }
-            return new(longest, longest, longest);
+            Alignment result = new(longest, bestExact, longest);
+            if (longest < 2 && currentRows.Length >= 2)
+            {
+                for (int offset = 1; offset <= currentRows.Length - 2; offset++)
+                {
+                    for (int i = 0; i < historyStart - 1; i++)
+                    {
+                        int length = 0, exact = 0;
+                        while (offset + length < currentRows.Length && i + length < historyStart)
+                        {
+                            var old = history[i + length];
+                            var current = currentRows[offset + length];
+                            if (MatchesHistoryEntry(old, current)) { exact++; length++; }
+                            else if (old.Row.IsVariantOf(current, stationary: false) && CompatibleColor(old.Row, current)) length++;
+                            else break;
+                        }
+                        if (length >= 2 && exact >= 1 && (length > result.Length || length == result.Length && offset + length < result.End))
+                            result = new(length, exact, offset + length);
+                    }
+                }
+            }
+            return result;
         }
 
         Alignment FindOverlap(MatchRow[] prior, Func<int, int, bool> matches)
