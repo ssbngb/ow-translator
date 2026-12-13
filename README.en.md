@@ -158,7 +158,7 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## Current Beta Verification Status
 
-Current release: **v0.2.1 (Beta)**
+Current release: **v0.3.0 (Beta)**
 
 - **Automated Tests & Release Audit**: Release builds with **0 warnings / 0 errors**; **1,157 / 1,157** automated tests passing (0 failed, 0 skipped), native Worker smoke **10/10** (IPC P95 `1.23 ms`, OneOCR E2E P95 `98.8 ms`), and **15/15** negative release audit fixtures rejected. See the [2026-12-13 Fix Verification Report](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md) and both audit reports ([Dimensions 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [Dimensions 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)).
 - **Live *Overwatch* Verification**: Completed 50 audit fixes + 11 independent cross-review fixes + live-captured punctuation-spacing / faded-gray replay deduplication fix; latest portable build verified in live *Overwatch* chat testing.

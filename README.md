@@ -158,7 +158,7 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## 当前 Beta 验证状态与待签收项
 
-当前版本：**v0.2.1 (Beta)**
+当前版本：**v0.3.0 (Beta)**
 
 - **自动化测试与安全审计**：Release 零警告零错误；**1,157 / 1,157** 项自动化测试全部通过（零失败、零跳过），原生 Worker 冒烟 **10/10**（IPC P95 `1.23 ms`，OneOCR 端到端 P95 `98.8 ms`），**15/15** 发布安全负向夹具全部拒绝。详见 [2026-12-13 修复验收报告](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md) 与两轮源码审计报告（[维度 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [维度 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)）。
 - **《守望先锋》实机复测**：已完成两轮 50 项 + 11 项交叉复审加固及实机标点空格抖动/淡出灰条重现导致的重复翻译修复，最新便携包已通过实机复测。
