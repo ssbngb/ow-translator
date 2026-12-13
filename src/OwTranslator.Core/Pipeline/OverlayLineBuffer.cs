@@ -4,7 +4,7 @@ namespace OwTranslator.Core.Pipeline;
 
 public sealed class OverlayLineBuffer
 {
-    private readonly SortedList<long, ChatMessage> lines = new();
+    private readonly SortedList<(decimal Position, long Seq), ChatMessage> lines = new();
     private int capacity;
 
     public OverlayLineBuffer(int maxVisibleLines = 5) => SetCapacity(maxVisibleLines);
@@ -29,8 +29,8 @@ public sealed class OverlayLineBuffer
         if (message.Status != MessageStatus.Translated || string.IsNullOrWhiteSpace(message.TranslatedText)) return;
         lock (lines)
         {
-            if (lines.Count == capacity && message.Seq < lines.Keys[0]) return;
-            lines[message.Seq] = message;
+            if (lines.Count == capacity && message.DisplayOrder.CompareTo(lines.Keys[0]) < 0) return;
+            lines[message.DisplayOrder] = message;
             if (lines.Count > capacity) lines.RemoveAt(0);
         }
     }

@@ -43,9 +43,12 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         if (source.Length == 0) return false;
         string result = Identity(response);
         if (string.Equals(source, result, StringComparison.OrdinalIgnoreCase)) return true;
-        if (request.TargetLang is not (DetectedLanguage.English or DetectedLanguage.Korean) ||
-            request.SourceLang is not (DetectedLanguage.Chinese or DetectedLanguage.Mixed))
-            return false;
+        if (request.SourceLang is not (DetectedLanguage.Chinese or DetectedLanguage.Mixed)) return false;
+        if (request.TargetLang == DetectedLanguage.Japanese &&
+            result.EnumerateRunes().Any(r => LanguageDetector.IsKana(r.Value))) return false;
+        if (source.Length >= 2 && source.EnumerateRunes().Any(r => LanguageDetector.IsHan(r.Value)) &&
+            result.Contains(source, StringComparison.OrdinalIgnoreCase)) return true;
+        if (request.TargetLang is not (DetectedLanguage.English or DetectedLanguage.Korean)) return false;
 
         // Providers sometimes add a label or translate just one term. Require
         // substantial unchanged Chinese on both sides to allow names in real translations.
@@ -59,7 +62,11 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
             copied += rune.Utf16SequenceLength;
             remaining = remaining[(index + rune.Utf16SequenceLength)..];
         }
-        return copied >= 4 && copied * 3 >= 2 * Math.Max(source.Length, result.Length);
+        if (copied == 0) return false;
+        bool hasTargetLetters = result.EnumerateRunes().Any(r => request.TargetLang == DetectedLanguage.English
+            ? LanguageDetector.IsLatin(r.Value) : LanguageDetector.IsHangul(r.Value));
+        if (!hasTargetLetters) return true;
+        return copied >= 2 && copied * 3 >= 2 * source.Length && copied * 2 >= result.Length;
     }
 
     internal TranslationResult? FindCached(RemoteTranslator service, TranslationRequest request, AppConfig config,

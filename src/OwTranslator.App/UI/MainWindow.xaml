@@ -343,9 +343,9 @@
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0">
                                             <TextBlock x:Name="ApiKeyLabel" Text="API Key（DPAPI 加密保存，留空保持不变）" Style="{StaticResource FieldLabel}" />
-                                            <PasswordBox x:Name="AiApiKeyBox" />
+                                            <PasswordBox x:Name="AiApiKeyBox" PasswordChanged="ApiKeyBox_PasswordChanged" />
                                         </StackPanel>
-                                        <Button Grid.Column="2" Style="{StaticResource DangerButton}" Content="清除" VerticalAlignment="Bottom" Padding="14,8" Click="ClearApiKeyButton_Click" />
+                                        <Button x:Name="ClearApiKeyButton" Grid.Column="2" Style="{StaticResource DangerButton}" Content="清除" VerticalAlignment="Bottom" Padding="14,8" Click="ClearApiKeyButton_Click" />
                                     </Grid>
                                     <Border Style="{StaticResource FullDivider}" />
                                     <CheckBox x:Name="DisableThinkingCheck" Style="{StaticResource SwitchCheckBox}" Margin="16,12"

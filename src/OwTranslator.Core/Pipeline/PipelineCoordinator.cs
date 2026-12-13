@@ -25,7 +25,7 @@ public sealed class PipelineCoordinator : IDisposable
     private readonly MultiFrameConsensus consensus;
     private readonly AdaptivePatrolScheduler patrol = new();
     private readonly OverlayLineBuffer overlay;
-    private readonly SortedList<long, TranslationHistoryEntry> history = new(HistoryCapacity);
+    private readonly SortedList<(decimal Position, long Seq), TranslationHistoryEntry> history = new(HistoryCapacity);
     private readonly Queue<AiContextLine> aiContext = new(ContextCapacity);
     private long contextPolicyGeneration = -1;
     private readonly LinkedList<Job> waiting = new();
@@ -180,7 +180,7 @@ public sealed class PipelineCoordinator : IDisposable
                 if (!patrol.Finish(permit.Engine, frame, cancelled: true)) return [];
                 return Schedule(consensus.CancelFrame(frame, gate.Snapshot.Config.Filters), target);
             }
-            if (!patrol.Finish(permit.Engine, frame)) return [];
+            if (!patrol.Finish(permit.Engine, frame, empty: visible.Length == 0)) return [];
             return Schedule(consensus.CompleteFrame(frame, visible, filters), target);
         }
     }
@@ -392,10 +392,10 @@ public sealed class PipelineCoordinator : IDisposable
         if (status == MessageStatus.Translated)
         {
             overlay.Add(terminal);
-            if (history.Count < HistoryCapacity || terminal.Seq > history.Keys[0])
+            if (history.Count < HistoryCapacity || terminal.DisplayOrder.CompareTo(history.Keys[0]) > 0)
             {
                 if (history.Count == HistoryCapacity) history.RemoveAt(0);
-                history.Add(terminal.Seq, new(terminal, clock.GetLocalNow().AddMilliseconds(terminal.FirstObservedAtMs - NowMs)));
+                history.Add(terminal.DisplayOrder, new(terminal, clock.GetLocalNow().AddMilliseconds(terminal.FirstObservedAtMs - NowMs)));
             }
         }
         job.Finished.TrySetResult(terminal);

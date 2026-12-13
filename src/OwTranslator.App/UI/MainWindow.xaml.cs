@@ -38,6 +38,7 @@ public partial class MainWindow : Window
     private bool loadingControls;
     private bool shownTrayHint;
     private bool clearApiKeyRequested;
+    private bool testingConnectivity;
     private bool pulseRunning;
     private string? pendingSuggestedName;
     private IReadOnlyList<GlossaryEntry> allGlossary = [];
@@ -371,10 +372,7 @@ public partial class MainWindow : Window
             AiModelBox.Text = cfg.Model;
             AiApiKeyBox.Password = "";
             clearApiKeyRequested = false;
-            ApiKeyLabel.Text = cfg.HasUnreadableApiKey ? "API Key（无法解密 · 可替换或清除）"
-                : string.IsNullOrWhiteSpace(cfg.ApiKey)
-                ? "API Key（DPAPI 加密保存 · 未设置）"
-                : "API Key（已加密保存 ✓ · 留空保持不变）";
+            ApiKeyLabel.Text = SavedKeyLabel(cfg);
             DisableThinkingCheck.IsChecked = cfg.DisableDeepSeekThinking;
             AiTimeoutBox.Text = cfg.AiTimeoutMs.ToString(CultureInfo.InvariantCulture);
             EnableAiContextCheck.IsChecked = cfg.EnableAiContext;
@@ -968,10 +966,7 @@ public partial class MainWindow : Window
     private void TransModeRadio_Changed(object sender, RoutedEventArgs e)
     {
         if (loadingControls) return;
-        var mode = ModeAiRadio.IsChecked == true ? TranslationMode.Ai
-            : ModeLocalRadio.IsChecked == true ? TranslationMode.LocalOnly
-            : TranslationMode.Free;
-        UpdateTranslationSectionsVisibility(mode, animate: true);
+        UpdateTranslationSectionsVisibility(SelectedTranslationMode, animate: true);
     }
 
     private void PresetDeepSeek_Click(object sender, RoutedEventArgs e)
@@ -1001,6 +996,19 @@ public partial class MainWindow : Window
         ShowFeedback("已填入本地回环预设（自动绕过代理）");
     }
 
+    private static string SavedKeyLabel(AppConfig config) =>
+        config.HasUnreadableApiKey ? "API Key（无法解密 · 可替换或清除）"
+        : string.IsNullOrWhiteSpace(config.ApiKey) ? "API Key（DPAPI 加密保存 · 未设置）"
+        : "API Key（已加密保存 ✓ · 留空保持不变）";
+
+    private void ApiKeyBox_PasswordChanged(object sender, RoutedEventArgs e)
+    {
+        if (loadingControls) return;
+        clearApiKeyRequested = false;
+        ApiKeyLabel.Text = string.IsNullOrWhiteSpace(AiApiKeyBox.Password)
+            ? SavedKeyLabel(host.Config) : "API Key（保存后更新）";
+    }
+
     private void ClearApiKeyButton_Click(object sender, RoutedEventArgs e)
     {
         AiApiKeyBox.Password = "";
@@ -1028,15 +1036,14 @@ public partial class MainWindow : Window
         var next = BuildTranslationConfig(confirmEndpoint: false, out string? error);
         if (next == null) { ShowFeedback(error ?? "请先修正配置错误", isError: true); return; }
         if (!CanTestConnectivity(next.TranslationMode)) return;
-        if (!TryApplyConfig(next, null)) return;
-
+        testingConnectivity = true;
         TestConnectivityBtn.IsEnabled = false;
         ConnectivityResultText.Foreground = new SolidColorBrush(Color.FromRgb(100, 210, 255));
         ConnectivityResultText.Text = "探测主通道中…";
         var sw = Stopwatch.StartNew();
         try
         {
-            bool ok = await host.TestConnectivityAsync();
+            bool ok = await host.TestDraftConnectivityAsync(next);
             if (isExiting) return;
             sw.Stop();
             ConnectivityResultText.Foreground = new SolidColorBrush(ok ? Color.FromRgb(48, 209, 88) : Color.FromRgb(255, 69, 58));
@@ -1051,19 +1058,22 @@ public partial class MainWindow : Window
         }
         finally
         {
-            if (!isExiting) TestConnectivityBtn.IsEnabled = CanTestConnectivity(host.Config.TranslationMode);
+            testingConnectivity = false;
+            if (!isExiting) TestConnectivityBtn.IsEnabled = CanTestConnectivity(SelectedTranslationMode);
         }
     }
 
     private bool CanTestConnectivity(TranslationMode mode) =>
-        mode != TranslationMode.LocalOnly && (mode != TranslationMode.Ai || !host.Config.HasUnreadableApiBaseUrl);
+        !testingConnectivity && mode != TranslationMode.LocalOnly &&
+        (mode != TranslationMode.Ai || !host.Config.HasUnreadableApiBaseUrl);
+
+    private TranslationMode SelectedTranslationMode => ModeAiRadio.IsChecked == true ? TranslationMode.Ai
+        : ModeLocalRadio.IsChecked == true ? TranslationMode.LocalOnly : TranslationMode.Free;
 
     private AppConfig? BuildTranslationConfig(bool confirmEndpoint, out string? error, Func<MessageBoxResult>? confirmKey = null)
     {
         error = null;
-        var mode = ModeAiRadio.IsChecked == true ? TranslationMode.Ai
-            : ModeLocalRadio.IsChecked == true ? TranslationMode.LocalOnly
-            : TranslationMode.Free;
+        var mode = SelectedTranslationMode;
 
         var proxyMode = GetSelectedTag(ProxyModeCombo) switch
         {
@@ -1088,9 +1098,10 @@ public partial class MainWindow : Window
             error = "AI 超时须为 1500–8000 毫秒。";
             return null;
         }
-        bool changesKey = clearApiKeyRequested || !string.IsNullOrEmpty(AiApiKeyBox.Password);
+        string key = AiApiKeyBox.Password.Trim();
+        bool changesKey = clearApiKeyRequested || key.Length != 0;
         if (changesKey)
-            config = config.WithApiKey(clearApiKeyRequested ? "" : AiApiKeyBox.Password.Trim());
+            config = config.WithApiKey(key);
 
         string endpoint = AiBaseUrlBox.Text.Trim();
         if (!config.HasUnreadableApiBaseUrl)

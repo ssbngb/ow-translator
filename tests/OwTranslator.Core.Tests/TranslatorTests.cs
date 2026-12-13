@@ -280,6 +280,12 @@ public sealed class TranslatorTests
     [Theory]
     // The fallback response lacks the protected ult marker, so it retries with the original text.
     [InlineData(DetectedLanguage.English, "你们先别放大招等我回来", "你们先别放ult等我回来", "Save your ult until I get back", 2)]
+    [InlineData(DetectedLanguage.English, "快跑呀", "EN: 快跑呀", "Run!")]
+    [InlineData(DetectedLanguage.English, "我等你", "我等你呀", "I'll wait for you")]
+    [InlineData(DetectedLanguage.English, "一起走", "一起go", "Go together")]
+    [InlineData(DetectedLanguage.English, "你们先别动等我回来", "Translation: 你们先别动等我回来", "Wait for me")]
+    [InlineData(DetectedLanguage.Korean, "快跑呀", "KO: 快跑呀", "달려")]
+    [InlineData(DetectedLanguage.Japanese, "快跑呀", "JA: 快跑呀", "走って")]
     [InlineData(DetectedLanguage.Korean, "往右边高台走", "译文：往右边高台走", "오른쪽 고지대로 가요")]
     [InlineData(DetectedLanguage.Korean, "往右边高台走", " 往右边 高台走。 ", "오른쪽 고지대로 가요")]
     [InlineData(DetectedLanguage.English, "往右边高台走！", " 往右边 高台走。 ", "Move to the high ground on the right")]
@@ -308,14 +314,15 @@ public sealed class TranslatorTests
         Assert.Equal(expectedEdgeCalls, edgeCalls);
     }
 
-    [Fact]
-    public async Task OutgoingTranslationCanRetainAChinesePlayerName()
+    [Theory]
+    [InlineData("跟守望先锋集合", DetectedLanguage.English, "Group up with 守望先锋!")]
+    [InlineData("高台集合", DetectedLanguage.Japanese, "高台集合しよう")]
+    public async Task OutgoingTranslationCanRetainHanCharacters(string input, DetectedLanguage target, string translated)
     {
-        const string translated = "Group up with 守望先锋!";
         using var gate = new PolicyGate(new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = false },
             (_, _) => new Handler((_, _) => Task.FromResult(Reply(AiCompletion(translated)))));
         var translator = new HybridTranslator(gate, new GlossaryStore());
-        var request = new TranslationRequest("跟守望先锋集合", DetectedLanguage.Chinese, DetectedLanguage.English,
+        var request = new TranslationRequest(input, DetectedLanguage.Chinese, target,
             TranslationDirection.Outgoing, gate.Snapshot.Generation);
         Assert.Equal(translated, (await translator.TranslateAsync(request, TimeSpan.FromSeconds(3), default))?.Text);
     }

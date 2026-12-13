@@ -129,6 +129,14 @@ public sealed class WindowInteractionTests
                 main.Show();
                 CheckHotkeyRollback(main, host, configPath);
                 CheckFocusedHotkeyMessages(main, host, application);
+                CheckConnectivityDraft(main, host, configPath);
+                main.ClearApiKeyButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                main.AiApiKeyBox.Password = "synthetic-replacement";
+                Assert.True(main.SaveTranslationSettings());
+                Assert.Equal("synthetic-replacement", new ConfigStore(configPath).Load().ApiKey);
+                main.ClearApiKeyButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.True(main.SaveTranslationSettings());
+                Assert.Empty(new ConfigStore(configPath).Load().ApiKey);
                 CheckCalibration(main, host, application);
                 host.StopMonitoring();
                 CheckReplyWindow(host, stagedTranslation, clipboard, main);
@@ -194,6 +202,25 @@ public sealed class WindowInteractionTests
         Assert.Equal(host.Config.Hotkeys.Reply, main.HkReplyBox.Text);
         main.NavDashboard.IsChecked = true;
         main.NavDashboard.Focus();
+    }
+
+    private static void CheckConnectivityDraft(MainWindow main, AppRuntimeHost host, string path)
+    {
+        var original = host.Config;
+        byte[] saved = File.ReadAllBytes(path);
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        main.ModeAiRadio.IsChecked = true;
+        main.AiBaseUrlBox.Text = $"http://{listener.LocalEndpoint}";
+        main.AiModelBox.Text = "probe-model";
+        main.TestConnectivityBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        PumpUntil(main.Dispatcher, listener.Pending);
+        using (var client = listener.AcceptTcpClient())
+            client.GetStream().Write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"u8);
+        PumpUntil(main.Dispatcher, () => main.TestConnectivityBtn.IsEnabled);
+        Assert.Same(original, host.Config);
+        Assert.Equal(saved, File.ReadAllBytes(path));
+        Assert.Equal("probe-model", main.AiModelBox.Text);
     }
 
     private static void CheckCalibration(MainWindow main, AppRuntimeHost host, Application application)
@@ -263,6 +290,10 @@ public sealed class WindowInteractionTests
             Assert.True(reply.IsVisible);
             var send = host.ReplyBar.SubmitAsync("fixture draft");
             PumpUntil(reply.Dispatcher, () => !reply.InputBox.IsEnabled);
+            Assert.False(reply.LangKoRadio.IsEnabled);
+            reply.SelectLanguage(2);
+            reply.LangKoRadio.IsChecked = true;
+            Assert.True(reply.LangAutoRadio.IsChecked);
             RaiseEscape(reply);
             translation.Complete("cancelled fixture");
             PumpUntil(reply.Dispatcher, () => send.IsCompleted && !reply.IsVisible);
@@ -276,6 +307,7 @@ public sealed class WindowInteractionTests
             {
                 PumpUntil(reply.Dispatcher, () => writer.Waiting && !reply.InputBox.IsEnabled);
                 Assert.Equal(ReplyBarState.Copying, host.ReplyBar.Snapshot.State);
+                Assert.False(reply.LangJaRadio.IsEnabled);
                 RaiseEscape(reply);
             }
             finally { writer.ResumeCommit(); }
@@ -320,6 +352,7 @@ public sealed class WindowInteractionTests
             Assert.True(RaiseReplyKey(reply, Key.Enter).Handled);
             translation.Complete("first translation");
             PumpUntil(reply.Dispatcher, () => reply.InputBox.Text == "first translation");
+            Assert.True(reply.LangKoRadio.IsEnabled);
             Assert.True(RaiseReplyKey(reply, Key.Enter, repeat: true).Handled);
             // Even a second event accidentally marked non-repeat cannot pass without KeyUp.
             Assert.True(RaiseReplyKey(reply, Key.Enter).Handled);

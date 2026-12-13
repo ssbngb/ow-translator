@@ -27,6 +27,7 @@ public sealed class AdaptivePatrolScheduler
         internal long LastOcr, LastProbe;
         internal long? BurstActivity;
         internal bool RetriedStaticFrame;
+        internal int EmptyRetryMs;
     }
 
     private readonly ConditionalWeakTable<object, EngineSlot> slots = new();
@@ -57,6 +58,7 @@ public sealed class AdaptivePatrolScheduler
             {
                 slot.BurstActivity = null;
                 slot.RetriedStaticFrame = false;
+                slot.EmptyRetryMs = 0;
                 slot.LastProbe = now;
             }
             else
@@ -75,10 +77,16 @@ public sealed class AdaptivePatrolScheduler
                 }
                 long sinceOcr = now - slot.LastOcr;
                 bool retry = confirmationExpired && !slot.RetriedStaticFrame && !needsScan;
-                bool due = (hasPendingCandidate || slot.BurstActivity != null || retry)
-                    ? sinceOcr >= 250 : needsScan && sinceOcr >= 750;
+                bool due = sinceOcr >= 250 && (hasPendingCandidate || slot.BurstActivity != null || retry)
+                    || sinceOcr >= 750 && needsScan
+                    || slot.EmptyRetryMs > 0 && sinceOcr >= slot.EmptyRetryMs
+                    || confirmationExpired && sinceOcr >= 1500;
                 if (!due) return false;
-                if (needsScan) slot.RetriedStaticFrame = false;
+                if (needsScan)
+                {
+                    slot.RetriedStaticFrame = false;
+                    slot.EmptyRetryMs = 0;
+                }
                 else if (retry) slot.RetriedStaticFrame = true;
             }
 
@@ -100,13 +108,15 @@ public sealed class AdaptivePatrolScheduler
         }
     }
 
-    public bool Finish(object engine, CaptureFrame frame, bool cancelled = false)
+    public bool Finish(object engine, CaptureFrame frame, bool cancelled = false, bool empty = false)
     {
         lock (slots)
         {
             if (!slots.TryGetValue(engine, out var slot) || !ReferenceEquals(slot.InFlight, frame)) return false;
             slot.InFlight = null;
             slot.ReadingResult = false;
+            // Keep probing an empty static crop, backing off to one scan every four seconds.
+            slot.EmptyRetryMs = empty ? Math.Clamp(slot.EmptyRetryMs * 2, 500, 4000) : 0;
             if (cancelled) slot.Signature = null;
             return true;
         }

@@ -406,6 +406,38 @@ public class ChatReplayTests
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
     }
 
+    [Theory]
+    [InlineData("A B C ABC", "ABC")]
+    [InlineData("AB C D ABCD", "ABCD")]
+    [InlineData("ABC D ACD", "ABCD")]
+    [InlineData("AB CD BD", "ABCD")]
+    [InlineData("ABC D ACDD", "ABCDD")]
+    [InlineData("AC ABC ABC", "ACB")]
+    [InlineData("AD ABCD ABCD", "ADBC")]
+    [InlineData("AC ABCD ABCD", "ACBD")]
+    [InlineData("ABC AC ABC", "ABC")]
+    [InlineData("AB ABB", "ABB")]
+    [InlineData("AB C CA CAB", "ABCAB")]
+    [InlineData("AC D ABCD ABCD", "ACDB")]
+    [InlineData("AC ABC AC ABC", "ACB")]
+    [InlineData("BAC BABC BABC", "BACB")]
+    [InlineData("AC ABBC ABBC", "ACBB")]
+    [InlineData("ABC ABBC ABBC", "ABCB")]
+    public void PartialViewsCommitEachOccurrenceOnce(string views, string expected)
+    {
+        string[] text = ["[Alice]: group up", "[Bob]: wait for me", "[Cody]: take the stairs", "[Dan]: push now"];
+        var replay = new Replay();
+        var commits = new List<char>();
+        foreach (var view in views.Split(' '))
+        {
+            var rows = view.Select((id, i) => (text[id - 'A'], i * 25, ChatChannel.Team)).ToArray();
+            for (int i = 0; i < 3; i++)
+                foreach (var item in replay.Observe(rows))
+                    commits.Add(item.Message.SenderName![0]);
+        }
+        Assert.Equal(expected, new string(commits.ToArray()));
+    }
+
     private sealed class Replay
     {
         private readonly FilterSettings settings = new();

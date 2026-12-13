@@ -23,6 +23,7 @@ public partial class ReplyBarWindow : Window
     private int layoutQueued;
     private bool enterHeld, composingText;
     private long displayedPreviewSession = -1;
+    private RadioButton? selectedLanguage;
     private const double CalloutColumnWidth = 108;
     private const int MaxCalloutRowsVisible = 4;
     private const double CalloutRowHeight = 29;
@@ -209,8 +210,8 @@ public partial class ReplyBarWindow : Window
 
         RetryCopyButton.Visibility = snapshot.State == ReplyBarState.ClipboardFailed ? Visibility.Visible : Visibility.Collapsed;
         bool busy = snapshot.State is ReplyBarState.Translating or ReplyBarState.Copying;
-        if (busy && (InputBox.IsKeyboardFocusWithin || SendButton.IsKeyboardFocusWithin))
-            LangAutoRadio.Focus();
+        if (busy && IsKeyboardFocusWithin) CardRoot.Focus();
+        LanguageChoices.IsEnabled = !busy && !copied;
         SendButton.IsEnabled = !busy && !copied;
         SendButton.Content = preview ? "确认复制" : host.Config.ReplyConfirmBeforeCopy ? "翻译" : "译并复制";
         InputBox.IsEnabled = !busy;
@@ -309,6 +310,14 @@ public partial class ReplyBarWindow : Window
 
     private void LangPill_Checked(object sender, RoutedEventArgs e)
     {
+        if (IsLoaded && host.ReplyBar.Snapshot.State is
+            ReplyBarState.Translating or ReplyBarState.Copying or ReplyBarState.CopiedToast)
+        {
+            // A checked event may arrive before the queued busy-state UI update.
+            if (selectedLanguage != null && sender != selectedLanguage) selectedLanguage.IsChecked = true;
+            return;
+        }
+        selectedLanguage = (RadioButton)sender;
         if (!IsLoaded || !IsVisible) return;
         if (InputBox.IsEnabled) InputBox.Focus();
         if (host.ReplyBar.Snapshot.State == ReplyBarState.Preview)

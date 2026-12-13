@@ -87,6 +87,23 @@ public sealed class TimelineAligner
         // the rest of its original block is still outside the active history.
         if (best.End == 0 && historyStart > 0)
             best = FindReplayedPrefix();
+        if (historyStart > 0 && best.End < visible.Count)
+        {
+            // A restored chat can span several disjoint views with OCR dropouts.
+            // Consume each retained occurrence at most once, leaving repeats below it new.
+            int matched = 0, end = 0, previous = -1;
+            for (int j = 0; j < currentRows.Length; j++)
+            {
+                int index = history.FindIndex(previous + 1, entry => MatchesHistoryEntry(entry, currentRows[j]));
+                if (matched == 0 && (index < 0 || index >= historyStart)) break;
+                if (index < 0) continue;
+                previous = index;
+                end = j + 1;
+                matched++;
+            }
+            if (matched >= 2 && end > best.End && previous >= historyStart)
+                best = new(matched, matched, end);
+        }
         // An already-confirmed row can scroll away while an earlier row holds up
         // publication. In that case the observed suffix differs from the Seq suffix.
         if (lastView != null)
@@ -265,6 +282,39 @@ public sealed class TimelineAligner
             }
             return default;
         }
+    }
+
+    // Prefix alignment may bridge rows that OCR missed when both neighbors were
+    // committed. Do not treat an unseen player row inside that gap as history.
+    internal Dictionary<int, long>? FindMissingRows(IReadOnlyList<ParsedMessage> visible, int prefix)
+    {
+        if (prefix < 3 || prefix > Capacity) return null;
+        Dictionary<int, long>? missing = null;
+        int previous = -1;
+        int previousIndex = -1;
+        for (int i = 0; i < prefix; i++)
+        {
+            var row = new MatchRow(visible[i]);
+            int match = history.FindIndex(previous + 1, entry => MatchesHistoryEntry(entry, row));
+            if (match < 0) continue;
+            if (previous >= 0)
+            {
+                for (int j = previousIndex + 1; j < i; j++)
+                {
+                    if (visible[j].Status != MessageStatus.Pending || visible[j].SenderName == null) continue;
+                    var gap = new MatchRow(visible[j]);
+                    // Only the unmatched interval between the two anchors can
+                    // explain this row. Earlier copies have already been consumed.
+                    if (history.FindIndex(previous + 1, match - previous - 1, entry =>
+                        MatchesHistoryEntry(entry, gap) || entry.Row.IsVariantOf(gap,
+                            OcrRowMatch.SameHistorySlot(entry.Row.Value, gap.Value))) >= 0) continue;
+                    (missing ??= []).Add(j, history[match].Message.Seq);
+                }
+            }
+            previous = match;
+            previousIndex = i;
+        }
+        return missing;
     }
 
     internal bool CouldResumeOlderBlock(ParsedMessage message)
@@ -489,17 +539,24 @@ public sealed class TimelineAligner
     }
 
     internal CommitResult Append(ParsedMessage confirmed, string firstSpelling, long observedAt,
-        SelfEchoFilter echo, FilterSettings settings)
+        SelfEchoFilter echo, FilterSettings settings, long? beforeSeq = null)
     {
         var message = new ChatMessage(++lastSeq, confirmed.SenderName, confirmed.Body, confirmed.Channel,
             confirmed.SourceLang, observedAt, epoch, confirmed.Status, null)
             { IsAiContextEligible = confirmed.IsAiContextEligible };
         if (history.Count == Capacity)
             history.RemoveAt(0);
-        history.Add(new Entry(message, new(confirmed), firstSpelling));
-        CommitResult result = echo.ApplyCommitted(message, settings);
-        history[^1] = history[^1] with { Message = result.Message };
-        return result;
+        // Keep OCR matching in visual order. Seq remains the immutable commit ID.
+        int before = beforeSeq.HasValue ? history.FindIndex(entry => entry.Message.Seq == beforeSeq) : -1;
+        if (before >= 0)
+        {
+            decimal right = history[before].Message.DisplayOrder.Position;
+            decimal left = before > 0 ? history[before - 1].Message.DisplayOrder.Position : right - 1;
+            message = message with { RecoveredPosition = (left + right) / 2 };
+        }
+        var result = echo.ApplyCommitted(message, settings);
+        history.Insert(before < 0 ? history.Count : before, new(result.Message, new(confirmed), firstSpelling));
+        return before < 0 ? result : result with { SuppressAutoTargetLangUpdate = true };
     }
 
     internal void SetTerminalMessage(ChatMessage message)

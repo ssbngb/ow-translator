@@ -53,6 +53,52 @@ public sealed class PipelineCoordinatorTests : IDisposable
     }
 
     [Fact]
+    public async Task RestoredMiddleLineKeepsScreenOrderAndDoesNotChangeTheLastSpeaker()
+    {
+        var top = new OcrLine("[Kim]: group up", new(0, 25, 180, 45), ChatChannel.Team, 1);
+        var middle = new OcrLine("[Lee]: wait for me", new(0, 50, 180, 70), ChatChannel.Team, 1);
+        var bottom = new OcrLine("[Zoe]: take the stairs", new(0, 75, 180, 95), ChatChannel.Team, 1);
+        Assert.Empty(ObserveRows([top, bottom]));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var original = ObserveRows([top, bottom]);
+        Assert.Equal(2, original.Count);
+        clock.Advance(TimeSpan.FromMilliseconds(750));
+        Assert.Empty(ObserveRows([top, middle, bottom], background: 1));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var added = Assert.Single(ObserveRows([top, middle, bottom], background: 1));
+        for (int i = 0; i < 3; i++)
+            (await Next()).Reply.SetResult(new("译文", ProviderId.EdgeFree));
+        await Task.WhenAll(original.Select(c => c.Completion).Append(added.Completion));
+        Assert.Equal(["Kim", "Lee", "Zoe"], pipeline.Visible.Select(m => m.SenderName));
+        Assert.Equal(["Kim", "Lee", "Zoe"], pipeline.History.Select(e => e.Message.SenderName));
+        Assert.True(added.Commit.SuppressAutoTargetLangUpdate);
+    }
+
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(3, 0)]
+    [InlineData(0, 510)]
+    public void StaticChatRecoversAfterEmptyOrPersistentlySlowOcr(int emptyFrames, int latency)
+    {
+        var row = new OcrLine("[Kim]: group up", new(0, 75, 180, 95), ChatChannel.Team, 1);
+        int scans = 0;
+        for (int tick = 0; tick < 48; tick++)
+        {
+            var permit = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));
+            var frame = new CaptureFrame(2, 1, 8, new byte[8], pipeline.NowMs, 0, 0);
+            if (pipeline.TryBeginOcr(permit, frame))
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(latency));
+                pipeline.CompleteOcr(permit, frame, ++scans <= emptyFrames ? [] : [row]);
+            }
+            else pipeline.CheckConsensusDeadline();
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+        }
+        Assert.Equal("group up", Assert.Single(pipeline.Messages).Body);
+        Assert.InRange(scans, 2, emptyFrames + 4);
+    }
+
+    [Fact]
     public async Task StaticChatCanStillConfirmAfterFirstOcrMissesItsDeadline()
     {
         var permit = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));

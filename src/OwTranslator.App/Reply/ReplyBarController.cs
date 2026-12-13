@@ -25,6 +25,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
     private ForegroundState foregroundState = ForegroundState.ExternalForeground;
     private ForegroundState previousForeground = ForegroundState.ExternalForeground;
     private DetectedLanguage autoTarget = DetectedLanguage.English;
+    private DetectedLanguage? submittedAutoTarget;
     private nint previousHwnd, window;
     private string draft = "";
     private string? submittedText;
@@ -39,7 +40,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
     public event Action<ReplyBarSnapshot>? StateChanged;
     public ReplyBarSnapshot Snapshot
     {
-        get { lock (sync) return new(session, state, foregroundState, draft, retryText, autoTarget)
+        get { lock (sync) return new(session, state, foregroundState, draft, retryText, submittedAutoTarget ?? autoTarget)
             { LastTranslation = lastTranslation, SubmittedText = submittedText }; }
     }
 
@@ -142,6 +143,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
             if (!callout) draft = inputText;
             retryText = null;
             target = explicitTarget ?? autoTarget;
+            submittedAutoTarget = explicitTarget == null ? target : null;
         }
         Cancel(old);
         Publish();
@@ -156,6 +158,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
             {
                 if (!IsCurrent(id)) return;
                 retryText = string.IsNullOrWhiteSpace(result?.Text) ? null : result.Text;
+                if (retryText == null) submittedAutoTarget = null;
                 if (retryText != null) lastTranslation = retryText;
                 state = retryText == null ? ReplyBarState.TranslationFailed :
                     confirmBeforeCopy ? ReplyBarState.Preview : ReplyBarState.Copying;
@@ -170,6 +173,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
             lock (sync)
             {
                 if (!IsCurrent(id)) return;
+                submittedAutoTarget = null;
                 state = ReplyBarState.TranslationFailed;
             }
             Publish();
@@ -297,6 +301,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
 
     private CancellationTokenSource? RenewSession(bool open)
     {
+        submittedAutoTarget = null;
         session++;
         toast?.Dispose();
         toast = null;

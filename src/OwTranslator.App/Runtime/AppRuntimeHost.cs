@@ -730,6 +730,16 @@ public sealed class AppRuntimeHost : IDisposable
         return await translator.TestConnectivityAsync(linked.Token).ConfigureAwait(false);
     }
 
+    internal async Task<bool> TestDraftConnectivityAsync(AppConfig draft)
+    {
+        CancellationToken token;
+        lock (sync) { EnsureOpen(); token = lifetime.Token; }
+        ValidateConfig(draft);
+        using var probePolicy = new PolicyGate(draft, timeProvider: clock);
+        var probe = new HybridTranslator(probePolicy, glossary, clock);
+        return await probe.TestConnectivityAsync(token).ConfigureAwait(false);
+    }
+
     public async Task<OcrEngineState> RedetectOneOcrAsync(CancellationToken ct = default)
     {
         CancellationToken token;

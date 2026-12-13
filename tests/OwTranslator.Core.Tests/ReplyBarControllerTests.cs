@@ -58,6 +58,18 @@ public sealed class ReplyBarControllerTests : IDisposable
     }
 
     [Fact]
+    public async Task AutoLanguageStaysWithTheCurrentTranslationUntilReopened()
+    {
+        var submit = controller.SubmitAsync("请等一下", confirmBeforeCopy: true);
+        controller.SetLastSpeakerLanguage(DetectedLanguage.Korean);
+        translator.Calls[0].Result.SetResult(new("Wait", ProviderId.EdgeFree));
+        await submit;
+        Assert.Equal(DetectedLanguage.English, controller.Snapshot.AutoTarget);
+        controller.Open(12);
+        Assert.Equal(DetectedLanguage.Korean, controller.Snapshot.AutoTarget);
+    }
+
+    [Fact]
     public async Task PreviewEditsRequireExplicitConfirmationAndOnlyAcceptedTextIsRecorded()
     {
         var submit = controller.SubmitAsync("原始回话", DetectedLanguage.Korean, confirmBeforeCopy: true);

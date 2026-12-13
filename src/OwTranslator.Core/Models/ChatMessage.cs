@@ -30,6 +30,8 @@ public sealed record ChatMessage(long Seq, string? SenderName, string Body, Chat
     DetectedLanguage SourceLang, long FirstObservedAtMs, long TimelineEpoch,
     MessageStatus Status = MessageStatus.Pending, string? TranslatedText = null)
 {
+    internal decimal? RecoveredPosition { get; init; }
+    internal (decimal Position, long Seq) DisplayOrder => (RecoveredPosition ?? Seq, Seq);
     internal bool IsAiContextEligible { get; init; }
 }
 
