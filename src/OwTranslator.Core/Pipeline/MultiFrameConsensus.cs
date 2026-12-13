@@ -8,7 +8,8 @@ public sealed class MultiFrameConsensus
 {
     private const long ConfirmationDeadlineMs = 450;
     private sealed record Candidate(ParsedMessage Evidence, long FirstObservedAtMs, long CaptureGeneration, long TimelineEpoch,
-        ParsedMessage? Confirmed = null, FilterSettings? ConfirmationSettings = null, int? VisibleIndex = null);
+        ParsedMessage? Confirmed = null, FilterSettings? ConfirmationSettings = null, int? VisibleIndex = null,
+        long? ReplayCheckAtMs = null);
 
     private readonly Func<long> clock;
     private long generation;
@@ -16,6 +17,7 @@ public sealed class MultiFrameConsensus
     private CaptureFrame? inFlight;
     private List<Candidate> pending = [];
     private ParsedMessage[]? deferredObservation;
+    internal bool ConfirmationExpired { get; private set; }
 
     public MultiFrameConsensus(Func<long>? clock = null, long initialTimelineEpoch = 0, long initialCaptureGeneration = 0)
     {
@@ -54,6 +56,7 @@ public sealed class MultiFrameConsensus
             inFlight = null;
             lastCapturedAt = null;
             pending.Clear();
+            ConfirmationExpired = false;
             deferredObservation = null;
         }
     }
@@ -65,6 +68,7 @@ public sealed class MultiFrameConsensus
             if (inFlight != null || !IsCurrent(frame) || frame.CapturedAtMs <= lastCapturedAt)
                 return false;
             ExpireUnreservedCandidates();
+            ConfirmationExpired = false;
             lastCapturedAt = frame.CapturedAtMs;
             inFlight = frame;
             return true;
@@ -86,8 +90,9 @@ public sealed class MultiFrameConsensus
         if (inFlight != null || pending.Count == 0)
             return;
         long now = clock();
-        pending.RemoveAll(candidate => candidate.Confirmed == null &&
-            now - candidate.FirstObservedAtMs >= ConfirmationDeadlineMs);
+        if (pending.RemoveAll(candidate => candidate.Confirmed == null &&
+            now - (candidate.ReplayCheckAtMs ?? candidate.FirstObservedAtMs) >= ConfirmationDeadlineMs) > 0)
+            ConfirmationExpired = true;
     }
 
     public IReadOnlyList<CommitResult> CancelFrame(CaptureFrame frame, FilterSettings? settings = null)
@@ -120,6 +125,15 @@ public sealed class MultiFrameConsensus
                 if (match < 0) continue;
                 AddBetweenAnchors(match, i);
                 Candidate candidate = pending[match];
+                // Give a gradually returning block one more frame to reveal its second row.
+                if (visible.Count == 1 && candidate.Confirmed == null && candidate.ReplayCheckAtMs == null &&
+                    Timeline.CouldResumeOlderBlock(row))
+                {
+                    next.Add(candidate with { ReplayCheckAtMs = frame.CapturedAtMs });
+                    previousIndex = match + 1;
+                    firstUnmatched = i + 1;
+                    continue;
+                }
                 next.Add(candidate with
                 {
                     Confirmed = candidate.Confirmed ?? Confirm(row, candidate.Evidence),

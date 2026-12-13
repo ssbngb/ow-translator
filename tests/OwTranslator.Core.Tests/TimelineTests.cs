@@ -85,6 +85,36 @@ public sealed class TimelineTests
         Assert.Empty(Observe("group up"));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(10_000)]
+    public void GraduallyRestoredHistoryOnlyCommitsTheNewTail(int delay)
+    {
+        Observe("group up", "wait for me");
+        Observe("group up", "wait for me");
+        Observe("take the stairs");
+        Observe("take the stairs");
+        now += delay;
+        Assert.Empty(Observe("group up"));
+        Assert.Empty(Observe("group up"));
+        Assert.Empty(Observe("group up", "wait for me", "push now"));
+        var added = Assert.Single(Observe("group up", "wait for me", "push now"));
+        Assert.Equal("push now", added.Message.Body);
+    }
+
+    [Fact]
+    public void AnIsolatedRepeatFromAnOlderBlockStillConfirmsWhenItStaysAlone()
+    {
+        Observe("group up", "wait for me");
+        Observe("group up", "wait for me");
+        Observe("take the stairs");
+        Observe("take the stairs");
+        now += 10_000;
+        Assert.Empty(Observe("group up"));
+        Assert.Empty(Observe("group up"));
+        Assert.Equal("group up", Assert.Single(Observe("group up")).Message.Body);
+    }
+
     [Fact]
     public void OldMultiLineViewReturningAfterUnrelatedChatOnlyCommitsNewTail()
     {

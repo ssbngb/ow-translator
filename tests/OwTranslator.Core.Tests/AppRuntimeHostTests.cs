@@ -405,7 +405,9 @@ public sealed class AppRuntimeHostTests : IDisposable
         host.BindSuggestedDisplayName("Me");
         engine.Text = "[Kim]: 힐좀";
         host.StartMonitoring();
-        await Until(() => host.History.Count == 1);
+        // The isolated clipboard process cold-starts OCR and parsing on the first frame.
+        // Advancing time at 10x can expire that frame before the second capture.
+        await Until(() => host.History.Count == 1, stepMs: 5);
         var item = Assert.Single(host.History);
         Assert.Equal("Kim", item.Message.SenderName);
         Assert.True(await host.CopyHistoryAsync(item, translation: false));
@@ -490,11 +492,11 @@ public sealed class AppRuntimeHostTests : IDisposable
         Assert.Equal(epoch + 1, host.Status.TimelineEpoch);
     }
 
-    private async Task Until(Func<bool> predicate)
+    private async Task Until(Func<bool> predicate, int stepMs = 50)
     {
         for (int i = 0; i < 200 && !predicate(); i++)
         {
-            clock.Advance(TimeSpan.FromMilliseconds(50));
+            clock.Advance(TimeSpan.FromMilliseconds(stepMs));
             await Task.Delay(5);
         }
         Assert.True(predicate());

@@ -148,6 +148,9 @@ public sealed class GlobalHotkeyManager : IDisposable
             }
         }
 
+        // At startup each action can stand alone. Edits still replace the saved set atomically.
+        bool initialBinding = actions.Count == 0 && persist == null;
+        var conflicts = new List<string>();
         var added = new List<HotkeyChord>();
         foreach (var (chord, binding) in requested)
         {
@@ -155,13 +158,25 @@ public sealed class GlobalHotkeyManager : IDisposable
             int code = registrar.Register(hwnd, Id(chord), chord);
             if (code != 0)
             {
-                foreach (var staged in added) Release(staged);
                 error = $"无法注册快捷键「{binding.Text}」，可能已被 Windows 或其他应用占用（错误 {code}）。";
+                if (initialBinding)
+                {
+                    conflicts.Add(error);
+                    continue;
+                }
+                foreach (var staged in added) Release(staged);
                 error += DescribeBindings();
                 return false;
             }
             registered.Add(chord);
             added.Add(chord);
+        }
+
+        if (conflicts.Count != 0)
+        {
+            foreach (var chord in added) actions[Id(chord)] = requested[chord].Action;
+            error = string.Concat(conflicts) + DescribeBindings();
+            return false;
         }
 
         if (persist != null && !persist())

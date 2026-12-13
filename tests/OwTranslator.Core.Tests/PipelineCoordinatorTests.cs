@@ -52,6 +52,24 @@ public sealed class PipelineCoordinatorTests : IDisposable
         return subject.CompleteOcr(permit, frame, rows);
     }
 
+    [Fact]
+    public async Task StaticChatCanStillConfirmAfterFirstOcrMissesItsDeadline()
+    {
+        var permit = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));
+        var frame = new CaptureFrame(2, 1, 8, new byte[8], pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
+        Assert.True(pipeline.TryBeginOcr(permit, frame));
+        var row = new OcrLine("[Kim]: group up", new(0, 75, 180, 95), ChatChannel.Team, 1);
+        clock.Advance(TimeSpan.FromMilliseconds(600));
+        Assert.Empty(pipeline.CompleteOcr(permit, frame, [row]));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        Assert.Empty(ObserveRows([row]));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var added = Assert.Single(ObserveRows([row]));
+        var call = await Next();
+        call.Reply.SetResult(new("集合", ProviderId.LocalGlossary));
+        Assert.Equal(MessageStatus.Translated, (await added.Completion).Status);
+    }
+
     [Theory]
     [InlineData("take the stairs")]
     [InlineData("group up")]

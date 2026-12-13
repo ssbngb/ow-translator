@@ -132,7 +132,8 @@ public sealed class PipelineCoordinator : IDisposable
                 permit.CaptureGeneration != CaptureGeneration || permit.TimelineEpoch != TimelineEpoch ||
                 frame.CaptureGeneration != CaptureGeneration || frame.TimelineEpoch != TimelineEpoch ||
                 !patrol.CanCapture(permit.Engine, state) ||
-                !patrol.TryBegin(permit.Engine, frame, consensus.HasPendingCandidates, hasBrightTextBand)) return false;
+                !patrol.TryBegin(permit.Engine, frame, consensus.HasPendingCandidates, hasBrightTextBand,
+                    consensus.ConfirmationExpired)) return false;
             if (consensus.BeginFrame(frame)) return true;
             patrol.Finish(permit.Engine, frame);
             return false;

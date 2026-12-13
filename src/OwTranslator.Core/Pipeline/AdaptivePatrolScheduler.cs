@@ -26,6 +26,7 @@ public sealed class AdaptivePatrolScheduler
         internal ulong LastScannedSignature;
         internal long LastOcr, LastProbe;
         internal long? BurstActivity;
+        internal bool RetriedStaticFrame;
     }
 
     private readonly ConditionalWeakTable<object, EngineSlot> slots = new();
@@ -37,7 +38,7 @@ public sealed class AdaptivePatrolScheduler
     }
 
     public bool TryBegin(object engine, CaptureFrame frame, bool hasPendingCandidate,
-        Func<CaptureFrame, bool>? hasBrightTextBand = null)
+        Func<CaptureFrame, bool>? hasBrightTextBand = null, bool confirmationExpired = false)
     {
         lock (slots)
         {
@@ -55,6 +56,7 @@ public sealed class AdaptivePatrolScheduler
             if (first)
             {
                 slot.BurstActivity = null;
+                slot.RetriedStaticFrame = false;
                 slot.LastProbe = now;
             }
             else
@@ -72,8 +74,12 @@ public sealed class AdaptivePatrolScheduler
                     if ((hasBrightTextBand ?? HasBrightBand)(frame)) slot.BurstActivity = now;
                 }
                 long sinceOcr = now - slot.LastOcr;
-                bool due = (hasPendingCandidate || slot.BurstActivity != null) ? sinceOcr >= 250 : needsScan && sinceOcr >= 750;
+                bool retry = confirmationExpired && !slot.RetriedStaticFrame && !needsScan;
+                bool due = (hasPendingCandidate || slot.BurstActivity != null || retry)
+                    ? sinceOcr >= 250 : needsScan && sinceOcr >= 750;
                 if (!due) return false;
+                if (needsScan) slot.RetriedStaticFrame = false;
+                else if (retry) slot.RetriedStaticFrame = true;
             }
 
             slot.LastOcr = now;

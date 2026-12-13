@@ -379,6 +379,33 @@ public class ChatReplayTests
         Assert.Empty(replay.Observe(grown));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(10_000)]
+    public void PartialBacklogThenFullBacklogOnlyAddsTheNewTail(int delay)
+    {
+        string[] previous = ["[Kim]: group up", "[Lee]: wait for me", "[Zoe]: take the stairs", "[Fox]: push now"];
+        const string next = "[Zen]: need heals";
+        var failures = new List<string>();
+        for (int mask = 1; mask < 16; mask++)
+        {
+            var replay = new Replay();
+            string[] partial = previous.Where((_, i) => (mask & (1 << i)) != 0).ToArray();
+            string[] ObserveTwice(params string[] text)
+            {
+                var rows = text.Select((line, i) => (line, 100 + 25 * (i - text.Length), ChatChannel.Team)).ToArray();
+                return replay.Observe(rows).Concat(replay.Observe(rows)).Select(c => c.Message.Body).ToArray();
+            }
+            Assert.Equal(4, ObserveTwice(previous).Length);
+            Assert.Single(ObserveTwice("[Ray]: switch please"));
+            replay.Advance(delay);
+            var added = ObserveTwice(partial).Concat(ObserveTwice([.. previous, next])).ToArray();
+            if (!added.SequenceEqual(["need heals"]))
+                failures.Add($"{mask}: {string.Join(", ", added)}");
+        }
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
+    }
+
     private sealed class Replay
     {
         private readonly FilterSettings settings = new();
@@ -387,6 +414,8 @@ public class ChatReplayTests
         public Replay() => Consensus = new MultiFrameConsensus(() => now);
 
         public MultiFrameConsensus Consensus { get; }
+
+        public void Advance(int milliseconds) => now += milliseconds;
 
         public IReadOnlyList<CommitResult> Observe(params (string Text, int Y, ChatChannel Channel)[] rows) =>
             ObserveLines(rows.Select(row => new OcrLine(row.Text, new(0, row.Y, 180, row.Y + 20), row.Channel, 1)).ToArray());
@@ -501,6 +530,34 @@ public class ChatReplayTests
         var added = Assert.Single(Observe(scrolled)).Message;
         Assert.Equal(4, added.Seq);
         Assert.Equal("attack from the stairs", added.Body);
+    }
+
+    [Fact]
+    public void ScrolledOffMessageCanBeRepeatedAfterAnotherLineRemainsVisible()
+    {
+        long capturedAt = 0;
+        var consensus = new MultiFrameConsensus(() => capturedAt);
+        var settings = new FilterSettings();
+        IReadOnlyList<CommitResult> Observe(params string[] rows)
+        {
+            capturedAt += 100;
+            var frame = new CaptureFrame(1, 1, 4, new byte[4], capturedAt, 0, 0);
+            Assert.True(consensus.BeginFrame(frame));
+            var parsed = rows.Select((text, i) => OwChatParser.Parse(new(new(text,
+                new(0, i * 25, 150, i * 25 + 20), ChatChannel.Team, 1)), settings)!).ToArray();
+            return consensus.CompleteFrame(frame, parsed, settings);
+        }
+
+        const string first = "[Kim]: group up";
+        const string second = "[Lee]: wait for me";
+        Observe(first, second);
+        Assert.Equal(2, Observe(first, second).Count);
+        Assert.Empty(Observe(second));
+        Assert.Empty(Observe(second));
+        capturedAt += 10_000;
+        Assert.Empty(Observe(first));
+        Assert.Equal(3, Assert.Single(Observe(first)).Message.Seq);
+        Assert.Empty(Observe(first));
     }
 
     [Fact]

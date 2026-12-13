@@ -78,7 +78,11 @@ public sealed class GlobalHotkeyParserTests
         var settings = new HotkeySettings();
         Assert.False(manager.TryRebind(settings, out _));
         Assert.False(manager.IsFullyBound(settings));
-        Assert.Empty(api.Keys);
+        Assert.Equal(3, api.Keys.Count);
+        Assert.Equal("F5", manager.ActiveBinding(HotkeyAction.Reply));
+        Assert.Equal("F6", manager.ActiveBinding(HotkeyAction.Calibrate));
+        Assert.Null(manager.ActiveBinding(HotkeyAction.Pause));
+        Assert.Equal("F8", manager.ActiveBinding(HotkeyAction.ToggleOverlay));
         api.BlockedKey = 0;
         Assert.True(manager.TryRebind(settings, out _));
         Assert.True(manager.IsFullyBound(settings));

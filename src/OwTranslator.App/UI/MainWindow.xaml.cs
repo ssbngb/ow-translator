@@ -253,7 +253,7 @@ public partial class MainWindow : Window
         tray.Dispose();
         overlayWindow.Close();
         calibration?.Close();
-        replyBarWindow.Close();
+        replyBarWindow.CloseForExit();
     }
 
     private void RestoreFromTray()

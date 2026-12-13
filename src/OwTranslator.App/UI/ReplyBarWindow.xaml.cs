@@ -69,14 +69,25 @@ public partial class ReplyBarWindow : Window
         SystemParameters.StaticPropertyChanged += OnSystemParameterChanged;
 
         host.ReplyBar.StateChanged += OnStateChanged;
-        Closing += (_, _) =>
+        Closing += (_, e) =>
         {
-            closed = true;
+            if (!closed)
+            {
+                e.Cancel = true;
+                host.ReplyBar.CancelByEsc();
+                return;
+            }
             host.ReplyBar.StateChanged -= OnStateChanged;
             SystemParameters.StaticPropertyChanged -= OnSystemParameterChanged;
             if (hwnd != 0) HwndSource.FromHwnd(hwnd)?.RemoveHook(WindowMessage);
         };
         Closed += (_, _) => host.SetReplyBarState(0, false, false);
+    }
+
+    internal void CloseForExit()
+    {
+        closed = true;
+        Close();
     }
 
     private static void BlockDirectClipboard(object sender, RoutedEventArgs e) => e.Handled = true;

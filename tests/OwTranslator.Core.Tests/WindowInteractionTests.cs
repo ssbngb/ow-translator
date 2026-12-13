@@ -257,6 +257,10 @@ public sealed class WindowInteractionTests
         try
         {
             reply.OpenBar();
+            SystemCommands.CloseWindow(reply);
+            PumpUntil(reply.Dispatcher, () => !reply.IsVisible);
+            reply.OpenBar();
+            Assert.True(reply.IsVisible);
             var send = host.ReplyBar.SubmitAsync("fixture draft");
             PumpUntil(reply.Dispatcher, () => !reply.InputBox.IsEnabled);
             RaiseEscape(reply);
@@ -409,7 +413,7 @@ public sealed class WindowInteractionTests
             Assert.Empty(reply.CalloutButtons.Children);
             Assert.InRange(reply.Height, ReplyBarWindow.PreferredHeightDip, ReplyBarWindow.PreferredHeightDip + 1);
         }
-        finally { reply.Close(); }
+        finally { reply.CloseForExit(); }
     }
 
     private sealed class WindowClipboard : IReplyClipboard

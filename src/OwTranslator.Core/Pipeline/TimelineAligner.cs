@@ -10,7 +10,10 @@ public sealed class TimelineAligner
     public const int Capacity = 40;
     private const int ObservationWindow = 3;
     private const long IsolatedReplayWindowMs = 3000;
-    private sealed record Entry(ChatMessage Message, MatchRow Row, string FirstSpelling);
+    private sealed record Entry(ChatMessage Message, MatchRow Row, string FirstSpelling)
+    {
+        public long? ScrolledOffAtMs { get; set; }
+    }
     private sealed record VisibleView(MatchRow[] Rows, int PrefixLength);
     private readonly record struct Alignment(int Length, int Exact, int End);
 
@@ -80,6 +83,10 @@ public sealed class TimelineAligner
 
         int exactPrefix = 0;
         var best = FindOverlap(activeHistory, MatchesHistory);
+        // A previously replayed first line can match the last observation while
+        // the rest of its original block is still outside the active history.
+        if (best.End == 0 && historyStart > 0)
+            best = FindReplayedPrefix();
         // An already-confirmed row can scroll away while an earlier row holds up
         // publication. In that case the observed suffix differs from the Seq suffix.
         if (lastView != null)
@@ -87,8 +94,6 @@ public sealed class TimelineAligner
             var observed = FindOverlap(lastView.Rows, (i, j) => ExactHistoryText(lastView.Rows[i], currentRows[j]));
             if (observed.Length > best.Length) best = observed;
         }
-        if (best.End == 0 && historyStart > 0)
-            best = FindReplayedPrefix();
         Alignment exactScroll = default;
         Alignment gappedScroll = default;
         if (TryRecoverPreviousView(currentRows, activeHistory) is { Length: > 0 } recovered)
@@ -107,8 +112,43 @@ public sealed class TimelineAligner
         if (gappedScroll.Length != 0 && best.End > best.Length &&
             gappedScroll.End >= exactPrefix && gappedScroll.End < best.End)
             best = gappedScroll;
+        if (best.End == 1 && committedCount > 1 && IsIsolatedRepeat())
+            best = default;
+        if (best.End > 0 && committedCount > 1)
+            TrackScrolledRows(best.End);
         ambiguous = committedCount != 0 && best.End == 0;
         return best.End;
+
+        bool IsIsolatedRepeat()
+        {
+            for (int i = history.Count - 1; i >= historyStart; i--)
+            {
+                var entry = history[i];
+                if (!MatchesHistoryEntry(entry, currentRows[0])) continue;
+                return entry.ScrolledOffAtMs is long since && capturedAtMs - since >= IsolatedReplayWindowMs;
+            }
+            return false;
+        }
+
+        void TrackScrolledRows(int known)
+        {
+            // Only a later, still visible message proves that an earlier one
+            // has scrolled away. Blank frames alone must never age out chat.
+            bool laterVisible = false;
+            for (int i = history.Count - 1; i >= historyStart; i--)
+            {
+                var entry = history[i];
+                int j = 0;
+                while (j < known && !MatchesHistoryEntry(entry, currentRows[j])) j++;
+                if (j < known)
+                {
+                    entry.ScrolledOffAtMs = null;
+                    laterVisible = true;
+                }
+                else if (laterVisible)
+                    entry.ScrolledOffAtMs ??= capturedAtMs;
+            }
+        }
 
         void ConsiderView(MatchRow[] prior, int[]? residuals = null)
         {
@@ -168,9 +208,21 @@ public sealed class TimelineAligner
 
         Alignment FindReplayedPrefix()
         {
+            // OCR may omit interior rows. Two ordered matches in the same
+            // previous view are sufficient, even if they weren't adjacent.
+            int longest = 0;
+            if (previousView != null && currentRows.Length > 1)
+            {
+                int matched = 0;
+                foreach (var row in previousView.Rows)
+                {
+                    if (!ExactHistoryText(row, currentRows[matched])) continue;
+                    if (++matched == currentRows.Length) break;
+                }
+                if (matched >= 2) longest = matched;
+            }
             // A disjoint view breaks the old scroll sequence. Only a short
             // transition or multiple consecutive rows still identify a replay.
-            int longest = 0;
             for (int i = 0; i < historyStart - longest; i++)
             {
                 int length = 0;
@@ -213,6 +265,16 @@ public sealed class TimelineAligner
             }
             return default;
         }
+    }
+
+    internal bool CouldResumeOlderBlock(ParsedMessage message)
+    {
+        var row = new MatchRow(message);
+        if (previousView is { Rows.Length: > 1 } && ExactHistoryText(previousView.Rows[^1], row))
+            return true;
+        for (int i = 0; i + 1 < history.Count && history[i + 1].Message.Seq < firstSeqInView; i++)
+            if (MatchesHistoryEntry(history[i], row)) return true;
+        return false;
     }
 
     private static bool MatchesHistoryEntry(Entry entry, MatchRow row) =>

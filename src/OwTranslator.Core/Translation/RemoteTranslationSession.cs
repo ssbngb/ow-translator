@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using OwTranslator.Core.Models;
+using OwTranslator.Core.Parsing;
 
 namespace OwTranslator.Core.Translation;
 
@@ -39,7 +40,26 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         }
 
         string source = Identity(request.Text);
-        return source.Length > 0 && string.Equals(source, Identity(response), StringComparison.OrdinalIgnoreCase);
+        if (source.Length == 0) return false;
+        string result = Identity(response);
+        if (string.Equals(source, result, StringComparison.OrdinalIgnoreCase)) return true;
+        if (request.TargetLang is not (DetectedLanguage.English or DetectedLanguage.Korean) ||
+            request.SourceLang is not (DetectedLanguage.Chinese or DetectedLanguage.Mixed))
+            return false;
+
+        // Providers sometimes add a label or translate just one term. Require
+        // substantial unchanged Chinese on both sides to allow names in real translations.
+        int copied = 0;
+        var remaining = result.AsSpan();
+        foreach (Rune rune in source.EnumerateRunes())
+        {
+            if (!LanguageDetector.IsHan(rune.Value)) continue;
+            int index = remaining.IndexOf(rune.ToString().AsSpan(), StringComparison.Ordinal);
+            if (index < 0) continue;
+            copied += rune.Utf16SequenceLength;
+            remaining = remaining[(index + rune.Utf16SequenceLength)..];
+        }
+        return copied >= 4 && copied * 3 >= 2 * Math.Max(source.Length, result.Length);
     }
 
     internal TranslationResult? FindCached(RemoteTranslator service, TranslationRequest request, AppConfig config,
@@ -109,7 +129,10 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                 string? text = await service.TranslateAsync(request, config, lane)
                     .WaitAsync(lane.Token).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
-                if (!string.IsNullOrWhiteSpace(text) && protectedPhrase != null && !protectedPhrase.TryRestore(text, out text))
+                // Restoring glossary terms can disguise a verbatim echo of the protected request.
+                bool protectedEcho = protectedPhrase != null && !string.IsNullOrWhiteSpace(text) &&
+                    IsOutgoingSourceEcho(request, text);
+                if (!protectedEcho && !string.IsNullOrWhiteSpace(text) && protectedPhrase != null && !protectedPhrase.TryRestore(text, out text))
                 {
                     // One original-text retry shares the current provider lane as well as the outer deadline.
                     // Never publish artifacts from the failed substitution as translated chat.
@@ -123,7 +146,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                         if (text != null && protectedPhrase.HasArtifact(text)) text = null;
                     }
                 }
-                if (!string.IsNullOrWhiteSpace(text) && IsOutgoingSourceEcho(original, text))
+                if (protectedEcho || !string.IsNullOrWhiteSpace(text) && IsOutgoingSourceEcho(original, text))
                 {
                     text = null;
                     countFailure = false;

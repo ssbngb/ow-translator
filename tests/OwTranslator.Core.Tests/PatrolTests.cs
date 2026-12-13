@@ -41,6 +41,25 @@ public sealed class PatrolTests
     }
 
     [Fact]
+    public void ExpiredCandidateRetriesOnlyOncePerStaticImage()
+    {
+        var scheduler = new AdaptivePatrolScheduler();
+        object engine = new();
+        bool Scan(long now, byte blue)
+        {
+            var frame = Frame(now, blue);
+            if (!scheduler.TryBegin(engine, frame, false, confirmationExpired: true)) return false;
+            return scheduler.Finish(engine, frame);
+        }
+        Assert.True(Scan(0, 0));
+        Assert.True(Scan(600, 0));
+        Assert.False(Scan(1200, 0));
+        Assert.True(Scan(1500, 1));
+        Assert.True(Scan(2100, 1));
+        Assert.False(Scan(2700, 1));
+    }
+
+    [Fact]
     public void OneChangedFrameThatStaysStaticStillGetsItsBlindScan()
     {
         var scheduler = new AdaptivePatrolScheduler();

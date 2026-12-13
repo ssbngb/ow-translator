@@ -278,10 +278,13 @@ public sealed class TranslatorTests
     }
 
     [Theory]
+    // The fallback response lacks the protected ult marker, so it retries with the original text.
+    [InlineData(DetectedLanguage.English, "你们先别放大招等我回来", "你们先别放ult等我回来", "Save your ult until I get back", 2)]
+    [InlineData(DetectedLanguage.Korean, "往右边高台走", "译文：往右边高台走", "오른쪽 고지대로 가요")]
     [InlineData(DetectedLanguage.Korean, "往右边高台走", " 往右边 高台走。 ", "오른쪽 고지대로 가요")]
     [InlineData(DetectedLanguage.English, "往右边高台走！", " 往右边 高台走。 ", "Move to the high ground on the right")]
     public async Task OutgoingSourceEchoFallsBackOrRetriesWithoutCaching(DetectedLanguage target,
-        string input, string echoed, string translated)
+        string input, string echoed, string translated, int expectedEdgeCalls = 1)
     {
         int aiCalls = 0, edgeCalls = 0;
         var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = true };
@@ -300,8 +303,48 @@ public sealed class TranslatorTests
 
         Assert.Equal(new(translated, ProviderId.EdgeFree), await Run());
         Assert.Equal(new(translated, ProviderId.OpenAiCompatible), await Run());
+        Assert.Equal(new(translated, ProviderId.OpenAiCompatible), await Run());
         Assert.Equal(2, aiCalls);
-        Assert.Equal(1, edgeCalls);
+        Assert.Equal(expectedEdgeCalls, edgeCalls);
+    }
+
+    [Fact]
+    public async Task OutgoingTranslationCanRetainAChinesePlayerName()
+    {
+        const string translated = "Group up with 守望先锋!";
+        using var gate = new PolicyGate(new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = false },
+            (_, _) => new Handler((_, _) => Task.FromResult(Reply(AiCompletion(translated)))));
+        var translator = new HybridTranslator(gate, new GlossaryStore());
+        var request = new TranslationRequest("跟守望先锋集合", DetectedLanguage.Chinese, DetectedLanguage.English,
+            TranslationDirection.Outgoing, gate.Snapshot.Generation);
+        Assert.Equal(translated, (await translator.TranslateAsync(request, TimeSpan.FromSeconds(3), default))?.Text);
+    }
+
+    [Fact]
+    public async Task ProtectedReplyEchoIsRejectedBeforeRestoringAndCachingTerms()
+    {
+        const string input = "你们先别放大招等我回来";
+        const string translated = "Wait until I return before using your ult.";
+        int posts = 0;
+        var config = new AppConfig { TranslationMode = TranslationMode.Free };
+        using var gate = new PolicyGate(config, (_, _) => new Handler(async (req, ct) =>
+        {
+            if (req.RequestUri!.Host == "api.mymemory.translated.net")
+                return Reply(JsonSerializer.Serialize(new { responseData = new { translatedText = translated }, responseStatus = 200 }));
+            if (req.Method == HttpMethod.Get) return Reply(Page());
+            var fields = System.Web.HttpUtility.ParseQueryString(await req.Content!.ReadAsStringAsync(ct));
+            string text = fields["text"]!;
+            Assert.NotEqual(input, text);
+            posts++;
+            return Reply(JsonSerializer.Serialize(new[] { new { translations = new[] { new { text } } } }));
+        }));
+        var translator = new HybridTranslator(gate, new GlossaryStore());
+        var request = new TranslationRequest(input, DetectedLanguage.Chinese, DetectedLanguage.English,
+            TranslationDirection.Outgoing, gate.Snapshot.Generation);
+        for (int i = 0; i < 2; i++)
+            Assert.Equal(new(translated, ProviderId.MyMemory),
+                await translator.TranslateAsync(request, HybridTranslator.RequestBudget(config), default));
+        Assert.Equal(1, posts);
     }
 
     [Fact]
