@@ -73,6 +73,33 @@ public sealed class TimelineTests
     }
 
     [Fact]
+    public void IsolatedRepeatAfterOtherChatCanBeConfirmedAgain()
+    {
+        Observe("group up");
+        Observe("group up");
+        Observe("take the right stairs");
+        Observe("take the right stairs");
+        now += 10_000;
+        Assert.Empty(Observe("group up"));
+        Assert.Equal(3, Assert.Single(Observe("group up")).Message.Seq);
+        Assert.Empty(Observe("group up"));
+    }
+
+    [Fact]
+    public void OldMultiLineViewReturningAfterUnrelatedChatOnlyCommitsNewTail()
+    {
+        Observe("group up", "wait for me");
+        Observe("group up", "wait for me");
+        Observe("take the right stairs");
+        Observe("take the right stairs");
+        now += 10_000;
+        Assert.Empty(Observe("group up", "wait for me", "go now"));
+        var added = Assert.Single(Observe("group up", "wait for me", "go now")).Message;
+        Assert.Equal("go now", added.Body);
+        Assert.Equal(4, added.Seq);
+    }
+
+    [Fact]
     public void NoOverlapJumpAppendsFromTopAndMarksAmbiguity()
     {
         Observe("old message");

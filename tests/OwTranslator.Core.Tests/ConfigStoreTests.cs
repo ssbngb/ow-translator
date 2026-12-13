@@ -46,6 +46,65 @@ public sealed class ConfigStoreTests
     }
 
     [Fact]
+    public void HotkeyMigrationPreservesOldBindingsWhenNewDefaultsWouldCollideWithCustomization()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        var saved = new HotkeySettings("F6", "F7", "F8", "F5");
+        File.WriteAllText(path, """
+            {"Hotkeys":{"Reply":"F6","Calibrate":"F7","Pause":"F8","ToggleOverlay":"F5"}}
+            """);
+
+        var store = new ConfigStore(path);
+        var config = store.Load();
+
+        Assert.Equal(saved, config.Hotkeys);
+        Assert.Contains("快捷键", store.RecoveryNotice);
+        Assert.Contains("冲突", store.RecoveryNotice);
+        Assert.Equal(saved, store.Load().Hotkeys);
+        Assert.Null(store.RecoveryNotice);
+    }
+
+    [Fact]
+    public void HotkeyMigrationKeepsTheOriginalPauseBindingWhenOverlayUsesF7()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        File.WriteAllText(path, """
+            {"Hotkeys":{"Reply":"Ctrl+R","Calibrate":"Ctrl+C","Pause":"F8","ToggleOverlay":"F7"}}
+            """);
+        var store = new ConfigStore(path);
+        Assert.Equal(new HotkeySettings("Ctrl+R", "Ctrl+C", "F8", "F7"), store.Load().Hotkeys);
+    }
+
+    [Fact]
+    public void HotkeyMigrationRepairsPreviouslyPersistedCollision()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        File.WriteAllText(path, """
+            {"Hotkeys":{"Reply":"F5","Calibrate":"F6","Pause":"F7","ToggleOverlay":"F5"}}
+            """);
+        var store = new ConfigStore(path);
+        var expected = new HotkeySettings("F6", "F7", "F8", "F5");
+
+        Assert.Equal(expected, store.Load().Hotkeys);
+        Assert.Contains("冲突", store.RecoveryNotice);
+        Assert.Equal(expected, new ConfigStore(path).Load().Hotkeys);
+    }
+
+    [Fact]
+    public void HotkeyMigrationRespectsNewlySavedBindingsEvenWhenTheyMatchOldDefaults()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        var saved = new HotkeySettings("F6", "F7", "F8", "F9");
+        new ConfigStore(path).Save(new AppConfig { Hotkeys = saved });
+
+        Assert.Equal(saved, new ConfigStore(path).Load().Hotkeys);
+    }
+
+    [Fact]
     public void V013ConfigKeepsSavedModelAndMigratesAnchorAndSafeDefaults()
     {
         var folder = Directory.CreateTempSubdirectory();

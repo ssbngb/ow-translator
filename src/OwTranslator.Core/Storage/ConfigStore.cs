@@ -11,6 +11,7 @@ namespace OwTranslator.Core.Storage;
 public sealed class ConfigStore(string? path = null)
 {
     public const int MaxConfigBytes = 1024 * 1024;
+    private const string HotkeysMigrated = "HotkeysMigrated";
     internal string FilePath => filePath;
 
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
@@ -47,14 +48,11 @@ public sealed class ConfigStore(string? path = null)
             bool sanitize = SanitizeProxy(root);
             bool migrated = false;
             var config = ReadConfig(root, validate: false);
-            if (config.Hotkeys is { } configuredHotkeys)
+            if (config.Hotkeys is { } configuredHotkeys && root.ContainsKey(nameof(AppConfig.Hotkeys)) &&
+                !root.ContainsKey(HotkeysMigrated))
             {
-                var migratedHotkeys = MigratePreviousDefaultHotkeys(configuredHotkeys);
-                if (migratedHotkeys != configuredHotkeys)
-                {
-                    config = config with { Hotkeys = migratedHotkeys };
-                    migrated = true;
-                }
+                config = config with { Hotkeys = MigratePreviousDefaultHotkeys(configuredHotkeys) };
+                migrated = true;
             }
             if (config.HasAcceptedPrivacyNotice && !root.ContainsKey(nameof(AppConfig.EnableAiContext)))
             {
@@ -106,22 +104,36 @@ public sealed class ConfigStore(string? path = null)
         finally { CryptographicOperations.ZeroMemory(original); }
     }
 
-    private static HotkeySettings MigratePreviousDefaultHotkeys(HotkeySettings configured)
+    private HotkeySettings MigratePreviousDefaultHotkeys(HotkeySettings configured)
     {
         var previousDefaults = new HotkeySettings("F6", "F7", "F8", "F9");
         var currentDefaults = new HotkeySettings();
-        static string Migrate(string value, string previousDefault, string currentDefault) =>
-            string.Equals(value?.Trim(), previousDefault, StringComparison.OrdinalIgnoreCase)
-                ? currentDefault
-                : value ?? "";
-
-        return configured with
+        static string[] Keys(HotkeySettings keys) => [keys.Reply, keys.Calibrate, keys.Pause, keys.ToggleOverlay];
+        var bindings = Keys(configured);
+        var oldKeys = Keys(previousDefaults);
+        var newKeys = Keys(currentDefaults);
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < bindings.Length; i++)
         {
-            Reply = Migrate(configured.Reply, previousDefaults.Reply, currentDefaults.Reply),
-            Calibrate = Migrate(configured.Calibrate, previousDefaults.Calibrate, currentDefaults.Calibrate),
-            Pause = Migrate(configured.Pause, previousDefaults.Pause, currentDefaults.Pause),
-            ToggleOverlay = Migrate(configured.ToggleOverlay, previousDefaults.ToggleOverlay, currentDefaults.ToggleOverlay)
-        };
+            string key = bindings[i]?.Trim() ?? throw new JsonException("Missing hotkey.");
+            if (key.Equals(oldKeys[i], StringComparison.OrdinalIgnoreCase)) bindings[i] = newKeys[i];
+            else if (!key.Equals(newKeys[i], StringComparison.OrdinalIgnoreCase)) used.Add(key);
+        }
+
+        // Earlier releases could persist a collision. Reserve custom keys first,
+        // then move affected defaults back in order (F5 -> F6 -> F7 -> F8).
+        bool conflict = false;
+        for (int i = 0; i < bindings.Length; i++)
+        {
+            if (!bindings[i].Trim().Equals(newKeys[i], StringComparison.OrdinalIgnoreCase) || used.Add(newKeys[i]))
+                continue;
+            conflict = true;
+            bindings[i] = !used.Contains(oldKeys[i]) ? oldKeys[i] : oldKeys.First(key => !used.Contains(key));
+            used.Add(bindings[i]);
+        }
+        if (conflict)
+            AddFileRecoveryNotice("升级时检测到快捷键冲突，已保留自定义键位并调整冲突的默认键。请在「悬浮窗与过滤」中查看。");
+        return new(bindings[0], bindings[1], bindings[2], bindings[3]);
     }
 
     private void RecoverMigration()
@@ -239,7 +251,7 @@ public sealed class ConfigStore(string? path = null)
     {
         foreach (var (name, value) in actual)
         {
-            if (allowProtected && name is "ProtectedApiKey" or "ProtectedApiBaseUrl") continue;
+            if (allowProtected && name is "ProtectedApiKey" or "ProtectedApiBaseUrl" or HotkeysMigrated) continue;
             if (allowProtected && name == nameof(AppConfig.CaptureAnchors) && value is JsonObject anchors)
             {
                 var shape = JsonSerializer.SerializeToNode(new CaptureAnchor(0, 0, 1, 1, 1, 1))!.AsObject();
@@ -373,6 +385,7 @@ public sealed class ConfigStore(string? path = null)
 
     private static JsonObject SerializeProtected(AppConfig config, JsonObject root)
     {
+        root[HotkeysMigrated] = true;
         WriteProtected(root, "ProtectedApiKey", config.ApiKey, config.UnreadableApiKey);
         WriteProtected(root, "ProtectedApiBaseUrl",
             config.ApiBaseUrl == AppConfig.DefaultApiBaseUrl ? "" : config.ApiBaseUrl, config.UnreadableApiBaseUrl);

@@ -109,7 +109,7 @@ public sealed class MultiFrameConsensus
             if (!ReferenceEquals(frame, inFlight) || !IsCurrent(frame))
                 return [];
             inFlight = null;
-            int known = Timeline.FindNewRows(visible);
+            int known = Timeline.FindNewRows(visible, frame.CapturedAtMs);
             int previousIndex = 0;
             int firstUnmatched = known;
             List<Candidate> next = [];

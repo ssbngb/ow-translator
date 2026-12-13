@@ -9,6 +9,7 @@ public sealed class TimelineAligner
 {
     public const int Capacity = 40;
     private const int ObservationWindow = 3;
+    private const long IsolatedReplayWindowMs = 3000;
     private sealed record Entry(ChatMessage Message, MatchRow Row, string FirstSpelling);
     private sealed record VisibleView(MatchRow[] Rows, int PrefixLength);
     private readonly record struct Alignment(int Length, int Exact, int End);
@@ -58,7 +59,7 @@ public sealed class TimelineAligner
         }
     }
 
-    internal int FindNewRows(IReadOnlyList<ParsedMessage> visible)
+    internal int FindNewRows(IReadOnlyList<ParsedMessage> visible, long capturedAtMs)
     {
         if (visible.Count == 0)
         {
@@ -86,8 +87,8 @@ public sealed class TimelineAligner
             var observed = FindOverlap(lastView.Rows, (i, j) => ExactHistoryText(lastView.Rows[i], currentRows[j]));
             if (observed.Length > best.Length) best = observed;
         }
-        if (best.End == 0 && MatchesPreviousHistory(currentRows[0]))
-            best = new(1, 1, 1);
+        if (best.End == 0 && historyStart > 0)
+            best = FindReplayedPrefix();
         Alignment exactScroll = default;
         Alignment gappedScroll = default;
         if (TryRecoverPreviousView(currentRows, activeHistory) is { Length: > 0 } recovered)
@@ -165,14 +166,24 @@ public sealed class TimelineAligner
             return MatchesHistoryEntry(entry, currentRows[j]);
         }
 
-        bool MatchesPreviousHistory(MatchRow row)
+        Alignment FindReplayedPrefix()
         {
-            for (int i = history.Count - 1; i >= 0; i--)
+            // A disjoint view breaks the old scroll sequence. Only a short
+            // transition or multiple consecutive rows still identify a replay.
+            int longest = 0;
+            for (int i = 0; i < historyStart - longest; i++)
             {
-                Entry entry = history[i];
-                if (entry.Row.Value.Channel == row.Value.Channel && MatchesHistoryEntry(entry, row)) return true;
+                int length = 0;
+                while (length < currentRows.Length && i + length < historyStart &&
+                    MatchesHistoryEntry(history[i + length], currentRows[length]))
+                    length++;
+                if (length == 1 && (history[i].Row.Value.Channel != currentRows[0].Value.Channel ||
+                    capturedAtMs - history[historyStart].Message.FirstObservedAtMs >= IsolatedReplayWindowMs))
+                    continue;
+                longest = Math.Max(longest, length);
+                if (longest == currentRows.Length) break;
             }
-            return false;
+            return new(longest, longest, longest);
         }
 
         Alignment FindOverlap(MatchRow[] prior, Func<int, int, bool> matches)
