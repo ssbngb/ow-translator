@@ -36,6 +36,11 @@ public sealed partial class GlossaryEngine
         "闪光", "閃光", "美", "天使", "慈悲", "回声", "迴音", "堡垒", "无畏", "無畏", "災害", "宿怨"
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
+    private static readonly string[] ExcludedHanCompounds =
+    [
+        "大招牌", "大招揽", "大招攬", "辅助线", "輔助線", "辅助器", "輔助器", "辅助工具", "輔助工具", "炮台山", "砲台山"
+    ];
+
     internal GlossaryEngine(IEnumerable<GlossaryEntry> values)
     {
         entries = values.ToFrozenDictionary(e => GetKey(e.Source, e.SourceLang, e.TargetLang));
@@ -85,10 +90,13 @@ public sealed partial class GlossaryEngine
     public ProtectedPhrase Protect(string text, DetectedLanguage source, DetectedLanguage target)
     {
         var matcher = matchers.GetOrAdd((source, target), pair => BuildMatcher(pair.Item1, pair.Item2));
-        List<string> replacements = [];
-        var body = new StringBuilder(text.Length);
-        string markerPrefix = $"OWX{Convert.ToHexString(RandomNumberGenerator.GetBytes(4))}";
+        List<string>? replacements = null;
+        StringBuilder? body = null;
+        string? markerPrefix = null;
+        int copied = 0;
         var literal = ProtectedPhrase.InputMarker().Match(text);
+        var normalized = NormalizeForLookup(text, out int[]? boundaries);
+        int cursor = 0;
         for (int i = 0; i < text.Length;)
         {
             string? translation = null;
@@ -102,19 +110,64 @@ public sealed partial class GlossaryEngine
             else
             {
                 var node = matcher;
-                for (int j = i; j < text.Length && node.Children.TryGetValue(char.ToUpperInvariant(text[j]), out node); j++)
+                if (boundaries == null) cursor = i;
+                else while (cursor < normalized.Length && boundaries[cursor] < i) cursor++;
+                if (boundaries == null || boundaries[cursor] == i)
                 {
-                    if (node.Translation is { } candidate && !EmbeddedInWord(text, i, j + 1))
-                        (translation, end) = (candidate, j + 1);
+                    for (int j = cursor; j < normalized.Length &&
+                        node.Children.TryGetValue(char.ToUpperInvariant(normalized[j]), out node); j++)
+                    {
+                        if (node.Translation is not { } candidate ||
+                            boundaries != null && boundaries[j] == boundaries[j + 1] ||
+                            EmbeddedInWord(normalized, cursor, j + 1)) continue;
+                        (translation, end) = (candidate, boundaries?[j + 1] ?? j + 1);
+                    }
                 }
             }
-            if (translation is null) { body.Append(text[i++]); continue; }
+            if (translation is null) { i++; continue; }
+            replacements ??= [];
+            body ??= new StringBuilder(text.Length);
+            markerPrefix ??= CreatePrefix();
+            body.Append(text.AsSpan(copied, i - copied));
+            copied = end;
             body.Append('⟪').Append(markerPrefix).Append('_')
                 .Append(replacements.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append('⟫');
             replacements.Add(translation);
             i = end;
         }
-        return new ProtectedPhrase(body.ToString(), markerPrefix, replacements);
+        return body == null ? new ProtectedPhrase(text, "", []) :
+            new ProtectedPhrase(body.Append(text.AsSpan(copied)).ToString(), markerPrefix!, replacements!);
+    }
+
+    private static string CreatePrefix()
+    {
+        Span<byte> bytes = stackalloc byte[4];
+        RandomNumberGenerator.Fill(bytes);
+        return "OWX" + Convert.ToHexString(bytes);
+    }
+
+    // Each normalized code unit maps to its original grapheme. Never emit the normalized copy.
+    private static string NormalizeForLookup(string text, out int[]? boundaries)
+    {
+        boundaries = null;
+        if (text.IsNormalized(NormalizationForm.FormKC) && !text.Contains("  ") &&
+            !text.Any(c => c != ' ' && char.IsWhiteSpace(c))) return text;
+        var result = new StringBuilder();
+        var offsets = new List<int>();
+        var parts = System.Globalization.StringInfo.GetTextElementEnumerator(text);
+        while (parts.MoveNext())
+        {
+            foreach (char c in parts.GetTextElement().Normalize(NormalizationForm.FormKC))
+            {
+                bool space = char.IsWhiteSpace(c);
+                if (space && result.Length > 0 && result[^1] == ' ') continue;
+                offsets.Add(parts.ElementIndex);
+                result.Append(space ? ' ' : c);
+            }
+        }
+        offsets.Add(text.Length);
+        boundaries = offsets.ToArray();
+        return result.ToString();
     }
 
     private sealed class TermNode
@@ -135,7 +188,7 @@ public sealed partial class GlossaryEngine
                 AmbiguousHeroNames.Contains(term))) continue;
             if (!TryTranslate(term, source, target, out var translation)) continue;
             var node = root;
-            foreach (char c in term)
+            foreach (char c in GetKey(term, entry.SourceLang, target).Text)
             {
                 char key = char.ToUpperInvariant(c);
                 if (!node.Children.TryGetValue(key, out var child)) node.Children.Add(key, child = new());
@@ -152,8 +205,17 @@ public sealed partial class GlossaryEngine
         bool Joins(char a, char b) => char.IsLetterOrDigit(a) && char.IsLetterOrDigit(b) &&
             ((LanguageDetector.IsLatin(a) || char.IsDigit(a)) && (LanguageDetector.IsLatin(b) || char.IsDigit(b)) ||
              LanguageDetector.IsHangul(a) && LanguageDetector.IsHangul(b) || Katakana(a) && Katakana(b));
-        return (start > 0 && Joins(text[start - 1], text[start])) ||
-            (end < text.Length && Joins(text[end - 1], text[end]));
+        if (start > 0 && Joins(text[start - 1], text[start])) return true;
+        if (end == text.Length) return false;
+        if (LanguageDetector.IsHangul(text[end - 1]) && "이가을를은는도와과에로".Contains(text[end]) &&
+            (end + 1 == text.Length || !LanguageDetector.IsHangul(text[end + 1]))) return false;
+        if (LanguageDetector.IsHan(text[end - 1]) && LanguageDetector.IsHan(text[end]))
+        {
+            ReadOnlySpan<char> tail = text.AsSpan(start);
+            foreach (string compound in ExcludedHanCompounds)
+                if (tail.StartsWith(compound, StringComparison.Ordinal)) return true;
+        }
+        return Joins(text[end - 1], text[end]);
     }
 }
 
@@ -167,7 +229,12 @@ public sealed partial class ProtectedPhrase
     private const string Close = "[⟫＞］）]";
     private const string Separator = "[_＿]";
     private const RegexOptions MarkerOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
-    private readonly Regex? markers;
+    private const string PrefixPattern = "[OＯ]" + Gap + "[WＷ]" + Gap + "[XＸ]" + Gap + "(?:" + Hex + Gap + "){8}";
+    [GeneratedRegex(Open + Gap + PrefixPattern + Separator + Gap + Slot + Gap + Close + "|" + PrefixPattern, MarkerOptions)]
+    private static partial Regex Marker();
+    private readonly string prefix;
+    [GeneratedRegex(Open + Gap + "[OＯ]" + Gap + "[WＷ]" + Gap + "[XＸ]" + Gap + "(?:" + Hex + Gap + "){4,7}(?!" + Gap + Hex + ")", MarkerOptions)]
+    private static partial Regex PartialMarker();
     private readonly IReadOnlyList<string> replacements;
 
     [GeneratedRegex(Open + Gap + "[OＯ]" + Gap + "[WＷ]" + Gap + "(?:[XＸ]" + Gap + "(?:" + Hex + Gap +
@@ -177,34 +244,71 @@ public sealed partial class ProtectedPhrase
     internal ProtectedPhrase(string text, string markerPrefix, IReadOnlyList<string> replacements)
     {
         Text = text;
+        prefix = markerPrefix;
         this.replacements = replacements;
-        if (replacements.Count > 0)
-        {
-            string prefix = string.Join(Gap, markerPrefix.Select(c => $"[{c}{(char)(c + 0xfee0)}]"));
-            // A full slot and a malformed copy of its prefix share the same
-            // matcher, so validation and retry filtering accept the same variants.
-            markers = new Regex($"{Open}{Gap}{prefix}{Gap}{Separator}{Gap}(?<slot>{Slot}){Gap}{Close}|{prefix}", MarkerOptions);
-        }
+
     }
     public string Text { get; }
 
-    internal bool HasArtifact(ReadOnlySpan<char> response) => markers?.IsMatch(response) ?? false;
+    internal bool HasArtifact(ReadOnlySpan<char> response)
+    {
+        if (replacements.Count == 0) return false;
+        if (ContainsPartial(response)) return true;
+        foreach (var match in Marker().EnumerateMatches(response))
+            if (MatchesPrefix(response.Slice(match.Index, match.Length))) return true;
+        return false;
+    }
+
+    private bool MatchesPrefix(ReadOnlySpan<char> token)
+    {
+        int index = 0;
+        foreach (char c in token)
+        {
+            if (c is '⟪' or '＜' or '［' or '（' || char.IsWhiteSpace(c) ||
+                char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format) continue;
+            char folded = c >= '！' && c <= '～' ? (char)(c - 0xfee0) : c;
+            if (char.ToUpperInvariant(folded) != prefix[index++]) return false;
+            if (index == prefix.Length) return true;
+        }
+        return false;
+    }
+
+    private bool ContainsPartial(ReadOnlySpan<char> response)
+    {
+        foreach (var match in PartialMarker().EnumerateMatches(response))
+        {
+            int index = 0;
+            foreach (char c in response.Slice(match.Index + 1, match.Length - 1))
+            {
+                if (char.IsWhiteSpace(c) || char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format) continue;
+                char folded = c >= '！' && c <= '～' ? (char)(c - 0xfee0) : c;
+                if (char.ToUpperInvariant(folded) != prefix[index++]) { index = 0; break; }
+            }
+            if (index >= 7) return true;
+        }
+        return false;
+    }
 
     public bool TryRestore(string? response, out string translation)
     {
         translation = "";
         if (string.IsNullOrWhiteSpace(response)) return false;
-        if (markers == null)
+        if (replacements.Count == 0)
         {
             translation = response.Trim();
             return true;
         }
+        if (ContainsPartial(response)) return false;
         var seen = new bool[replacements.Count];
         var output = new StringBuilder(response.Length);
         int start = 0;
-        foreach (Match match in markers.Matches(response))
+        foreach (var match in Marker().EnumerateMatches(response))
         {
-            var digits = match.Groups["slot"].ValueSpan;
+            var token = response.AsSpan(match.Index, match.Length);
+            if (!MatchesPrefix(token)) continue;
+            int separator = token.IndexOfAny('_', '＿');
+            if (separator < 0) return false;
+            var digits = token[(separator + 1)..];
             if (!TryReadSlot(digits, out int slot) || slot >= seen.Length || seen[slot])
                 return false;
             seen[slot] = true;
@@ -232,4 +336,3 @@ public sealed partial class ProtectedPhrase
                 System.Globalization.CultureInfo.InvariantCulture, out slot);
     }
 }
-

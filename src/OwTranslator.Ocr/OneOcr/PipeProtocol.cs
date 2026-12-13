@@ -42,7 +42,9 @@ public static class OneOcrPipeProtocol
         await pipe.WriteAsync(frame.BgraData, ct).ConfigureAwait(false);
     }
 
-    public static async Task<Request> ReadRequestAsync(Stream pipe, CancellationToken ct)
+    public static Task<Request> ReadRequestAsync(Stream pipe, CancellationToken ct) => ReadRequestAsync(pipe, ct, null);
+
+    internal static async Task<Request> ReadRequestAsync(Stream pipe, CancellationToken ct, byte[]? reusable)
     {
         byte[] header = new byte[32];
         await pipe.ReadExactlyAsync(header, ct).ConfigureAwait(false);
@@ -62,7 +64,7 @@ public static class OneOcrPipeProtocol
             throw new InvalidDataException("Invalid worker frame dimensions, scale, or ID.");
         try { GetWireScale(width, height, scale); }
         catch (ArgumentOutOfRangeException ex) { throw new InvalidDataException("Unsupported OCR frame scale.", ex); }
-        byte[] pixels = GC.AllocateUninitializedArray<byte>(length);
+        byte[] pixels = reusable?.Length == length ? reusable : GC.AllocateUninitializedArray<byte>(length);
         await pipe.ReadExactlyAsync(pixels, ct).ConfigureAwait(false);
         return new(id, new CaptureFrame(width, height, stride, pixels, 0, 0, 0), scale, flags == 1);
     }
@@ -85,7 +87,11 @@ public static class OneOcrPipeProtocol
     }
 
     // Zero is reserved for the readiness handshake on every new connection.
-    public static async Task<IReadOnlyList<OcrLine>> ReadMatchingAsync(Stream pipe, uint id, CancellationToken ct)
+    public static async Task<IReadOnlyList<OcrLine>> ReadMatchingAsync(Stream pipe, uint id, CancellationToken ct) =>
+        await ReadFrameAsync(pipe, id, ct).ConfigureAwait(false) ??
+        throw new InvalidDataException("Worker rejected the OCR operation.");
+
+    internal static async Task<IReadOnlyList<OcrLine>?> ReadFrameAsync(Stream pipe, uint id, CancellationToken ct)
     {
         byte[] header = new byte[12];
         while (true)
@@ -97,7 +103,9 @@ public static class OneOcrPipeProtocol
             byte[] json = GC.AllocateUninitializedArray<byte>(length);
             await pipe.ReadExactlyAsync(json, ct).ConfigureAwait(false);
             if (BinaryPrimitives.ReadUInt32LittleEndian(header) != id) continue;
-            if (BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4)) != 0)
+            int status = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
+            if (id != 0 && status == 1 && json.AsSpan().SequenceEqual("[]"u8)) return null;
+            if (status != 0)
                 throw new InvalidDataException("Worker rejected the OCR operation.");
             return JsonSerializer.Deserialize<OcrLine[]>(json) ??
                 throw new InvalidDataException("Missing OCR results.");

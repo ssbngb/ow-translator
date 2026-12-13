@@ -36,6 +36,8 @@ public sealed partial class SelfEchoFilter
         }
     }
 
+    internal void Reset() { lock (sync) recent.Clear(); }
+
     // Called once while committing a newly assigned sequence under the timeline lock.
     internal CommitResult ApplyCommitted(ChatMessage message, FilterSettings settings)
     {

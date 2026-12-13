@@ -172,18 +172,41 @@ internal sealed class OpenAiCompatibleTranslator(PolicyGate gate, TimeProvider? 
         long maxLength = simplify
             ? Math.Clamp((long)request.Text.Length * 3 + 24, 32, MaxOutputLength)
             : Math.Clamp((long)request.Text.Length * 6 + 32, 48, MaxOutputLength);
-        if (text.Length > maxLength || ContainsPromptLeakage(text, input))
+        if (text.Length > maxLength || ContainsPromptLeakage(text, input) ||
+            simplify && request.Direction == TranslationDirection.Incoming &&
+            !text.EnumerateRunes().Any(r => OwTranslator.Core.Parsing.LanguageDetector.IsHan(r.Value)) &&
+            input.Count(char.IsLetter) >= 8 && Fold(text) == Fold(input))
             return (null, true);
         return (text, false);
     }
 
     private static bool ContainsHistoryEcho(string output, string input, IEnumerable<string> history) =>
-        history.Any(body => IsNewFragment(output, input, body));
+        history.Any(body =>
+        {
+            if (body.Length < 3 || input.Contains(body, StringComparison.OrdinalIgnoreCase)) return false;
+            if (IsNewFragment(output, input, body)) return true;
+            var phrase = Fold(body);
+            var result = Fold(output);
+            if (phrase.Length < 5 || phrase.Length * 2 < result.Length || Fold(input).Contains(phrase)) return false;
+            for (int start = 0; start <= result.Length - phrase.Length; start++)
+            {
+                int differences = 0;
+                for (int i = 0; i < phrase.Length && differences <= 1; i++)
+                    if (result[start + i] != phrase[i]) differences++;
+                if (differences <= 1) return true;
+            }
+            return false;
+        });
+
+    private static string Fold(string text) => new string(text.Normalize(System.Text.NormalizationForm.FormKC)
+        .Where(char.IsLetterOrDigit).ToArray()).ToUpperInvariant();
 
     private static bool ContainsPromptLeakage(string output, string input) =>
         PromptEchoes.Any(phrase => IsNewFragment(output, input, phrase)) ||
         PromptLeakSignatures.Where(group => group.Any(phrase => IsNewFragment(output, input, phrase))).Skip(1).Any() ||
-        input.Length <= 12 && HasShortTranslationDirective(output, input);
+        input.Length <= 12 && HasShortTranslationDirective(output, input) ||
+        !UserTranslationTerms.Any(term => input.Contains(term, StringComparison.OrdinalIgnoreCase)) &&
+        System.Text.RegularExpressions.Regex.IsMatch(output, @"^(请)?(只|仅)(返回|输出|提供)(一行|单行)?(翻译结果|译文|翻译)[。！!]*$");
 
     private static bool HasShortTranslationDirective(string output, string input) =>
         InlineTranslationVerbs.Any(phrase => IsNewFragment(output, input, phrase)) &&

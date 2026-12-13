@@ -21,12 +21,15 @@ public static class OcrImagePreprocessor
         return (int)size;
     }
 
-    public static ScaledOcrImage Resize(CaptureFrame frame, double scale)
+    public static ScaledOcrImage Resize(CaptureFrame frame, double scale) => ResizeInto(frame, scale, null);
+
+    internal static ScaledOcrImage ResizeInto(CaptureFrame frame, double scale, byte[]? reusable)
     {
         ArgumentNullException.ThrowIfNull(frame);
         var (width, height) = GetScaledDimensions(frame.Width, frame.Height, scale);
         int stride = checked(width * 4);
-        var data = new byte[checked(stride * height)];
+        int length = checked(stride * height);
+        var data = reusable?.Length == length ? reusable : GC.AllocateUninitializedArray<byte>(length);
         if (width == frame.Width && height == frame.Height)
         {
             for (int row = 0; row < height; row++)
@@ -37,7 +40,7 @@ public static class OcrImagePreprocessor
             return new(width, height, stride, data);
         }
 
-        var columns = new AxisSample[width];
+        Span<AxisSample> columns = width <= 1024 ? stackalloc AxisSample[width] : new AxisSample[width];
         for (int x = 0; x < width; x++) columns[x] = SampleAxis(x, width, frame.Width, 4);
         for (int y = 0; y < height; y++)
         {

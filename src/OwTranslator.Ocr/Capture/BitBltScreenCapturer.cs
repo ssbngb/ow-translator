@@ -9,6 +9,12 @@ public sealed class BitBltScreenCapturer : IScreenCapturer
     private readonly ICaptureDesktop desktop;
     private readonly TimeProvider clock;
     private long displayGeneration;
+    private byte[]? unused;
+    internal void ReturnUnsubmitted(CaptureFrame frame)
+    {
+        if (desktop is Win32CaptureDesktop && frame.CaptureGeneration >= 0)
+            Interlocked.CompareExchange(ref unused, frame.BgraData, null);
+    }
 
     public BitBltScreenCapturer() : this(new WindowOcclusionChecker(new Win32WindowMonitor()), new Win32CaptureDesktop()) { }
     public BitBltScreenCapturer(IWindowMonitor monitor, TimeProvider clock)
@@ -37,7 +43,9 @@ public sealed class BitBltScreenCapturer : IScreenCapturer
             var rect = before.Region;
             if (selection.DisplayGeneration != DisplayGeneration) return new(CaptureStatus.DisplayChanged);
             long capturedAt = clock.GetElapsedTime(0, clock.GetTimestamp()).Ticks / TimeSpan.TicksPerMillisecond;
-            var pixels = desktop.CopyPixels(rect);
+            var pixels = desktop is Win32CaptureDesktop native
+                ? native.CopyPixels(rect, Interlocked.Exchange(ref unused, null))
+                : desktop.CopyPixels(rect);
             var after = checker.Inspect(selection);
             if (selection.DisplayGeneration != DisplayGeneration) return new(CaptureStatus.DisplayChanged);
             if (after.Status != CaptureStatus.Captured) return new(after.Status);

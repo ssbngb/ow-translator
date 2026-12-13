@@ -15,7 +15,7 @@ internal sealed partial class EdgeFreeTranslator(PolicyGate gate, TimeProvider c
     private Session? cached;
     private long failureVersion;
     private long failedGeneration;
-    private TranslationHttpException? sessionHttpFailure;
+    internal sealed class SharedPageFailure : Exception;
 
     private sealed record Session(long Generation, long Started, TimeSpan Lifetime, string Ig,
         string Iid, string Key, string Token, CookieContainer Cookies);
@@ -50,9 +50,7 @@ internal sealed partial class EdgeFreeTranslator(PolicyGate gate, TimeProvider c
                 return current;
             if (priorFailure != failureVersion && failedGeneration == request.PolicyGeneration)
             {
-                if (sessionHttpFailure is { } failure)
-                    throw new TranslationHttpException(failure.StatusCode.GetValueOrDefault(), failure.RetryAfter);
-                throw new InvalidDataException("Translation session unavailable.");
+                throw new SharedPageFailure();
             }
 
             cached = null;
@@ -93,7 +91,6 @@ internal sealed partial class EdgeFreeTranslator(PolicyGate gate, TimeProvider c
             if (priorFailure == failureVersion)
             {
                 failedGeneration = request.PolicyGeneration;
-                sessionHttpFailure = ex as TranslationHttpException;
                 Interlocked.Increment(ref failureVersion);
             }
             throw;

@@ -23,7 +23,9 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
     private volatile Task faultRegistration = Task.CompletedTask;
     private uint requestId;
     private bool previousFault, crashInSequence;
-    private int forcedReplacements;
+    private int forcedReplacements, rejectedFrames;
+    private const int RejectionLimit = 8;
+    private Task abandonedLaunch = Task.CompletedTask;
     private int disposed;
     private readonly object disposeSync = new();
     private Task? disposal;
@@ -104,16 +106,14 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
             if (++requestId == 0) requestId++; // Zero belongs to the handshake.
             using var timer = new CancellationTokenSource(frameTimeout, clock);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(linked.Token, timer.Token);
+            IReadOnlyList<OcrLine>? lines;
             try
             {
                 using var abort = deadline.Token.Register(connection.Dispose);
                 await OneOcrPipeProtocol.WriteRequestAsync(connection, requestId, frame, scale, deadline.Token, includeGeometry)
                     .ConfigureAwait(false);
-                var lines = await OneOcrPipeProtocol.ReadMatchingAsync(connection, requestId, deadline.Token).ConfigureAwait(false);
+                lines = await OneOcrPipeProtocol.ReadFrameAsync(connection, requestId, deadline.Token).ConfigureAwait(false);
                 deadline.Token.ThrowIfCancellationRequested();
-                previousFault = crashInSequence = false;
-                forcedReplacements = 0;
-                return lines;
             }
             catch (Exception ex) when (IsConnectionFailure(ex))
             {
@@ -140,6 +140,27 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
                 else StopWorker();
                 throw new OcrFrameDroppedException(reason);
             }
+            if (lines is null)
+            {
+                lastFailure = "OCR frame rejected.";
+                if (++rejectedFrames >= RejectionLimit)
+                {
+                    lastFailure = "Repeated OCR frame rejections.";
+                    state = OcrEngineState.OcrUnavailable;
+                    StopWorker();
+                }
+                else if (rejectedFrames > 2)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(100 * rejectedFrames), clock, linked.Token)
+                        .ConfigureAwait(false);
+                }
+                throw new OcrFrameDroppedException(lastFailure);
+            }
+            rejectedFrames = 0;
+            lastFailure = null;
+            previousFault = crashInSequence = false;
+            forcedReplacements = 0;
+            return lines;
         }
         finally { if (releaseSlot) slot.Release(); }
     }
@@ -169,6 +190,24 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
 
     private async Task EnsureStartedAsync(CancellationToken ct)
     {
+        try { await StartAttemptsAsync(ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            StopWorker();
+            needsStartup = true;
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            state = OcrEngineState.OcrUnavailable;
+            lastFailure = "Worker setup failed.";
+            StopWorker();
+        }
+    }
+
+    private async Task StartAttemptsAsync(CancellationToken ct)
+    {
+        await abandonedLaunch.WaitAsync(startupTimeout, clock, ct).ConfigureAwait(false);
         while (pipe is null && state != OcrEngineState.OcrUnavailable)
         {
             needsStartup = false;
@@ -197,11 +236,12 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
             }
             catch (OperationCanceledException) when (timer.IsCancellationRequested)
             {
-                bool launchStillRunning = !pendingLaunch.IsCompleted;
                 ObserveAbortedLaunch(pendingLaunch);
                 StopWorker();
                 lastFailure = "OCR worker setup timed out.";
-                if (!RecordFault(crash: false, terminal: launchStillRunning)) return;
+                if (!RecordFault(crash: false)) return;
+                // Never race a late locator, copy or process creation against the retry.
+                await abandonedLaunch.WaitAsync(startupTimeout, clock, ct).ConfigureAwait(false);
                 continue;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception
@@ -216,6 +256,7 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
             try
             {
                 pipe = await ConnectReadyAsync(deadline.Token).ConfigureAwait(false);
+                lifetime.Token.ThrowIfCancellationRequested();
                 state = OcrEngineState.Ready;
             }
             catch (Exception ex) when (IsConnectionFailure(ex) || ex is UnauthorizedAccessException)
@@ -237,7 +278,7 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
 
     private void ObserveAbortedLaunch(Task<IWorkerProcess?> pending)
     {
-        if (worker is null) _ = DisposeAbortedLaunchAsync(pending);
+        if (worker is null) abandonedLaunch = DisposeAbortedLaunchAsync(pending);
     }
 
     private static async Task DisposeAbortedLaunchAsync(Task<IWorkerProcess?> pending)
@@ -296,6 +337,7 @@ public sealed class OneOcrWorkerClient : IOcrEngine, IDisposable, IAsyncDisposab
         try
         {
             pipe = await ConnectReadyAsync(watchdog.Token).ConfigureAwait(false);
+            lifetime.Token.ThrowIfCancellationRequested();
             state = OcrEngineState.Ready;
         }
         catch (Exception ex) when (IsConnectionFailure(ex) || ex is UnauthorizedAccessException)

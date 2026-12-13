@@ -32,6 +32,9 @@ public sealed class HybridTranslator : ITranslator
         free = new(gate, clock, session);
     }
 
+    internal bool TryResolveLocal(TranslationRequest request, out string text) =>
+        glossary.Snapshot.TryTranslate(request.Text, request.SourceLang, request.TargetLang, out text);
+
     public async Task<TranslationResult?> TranslateAsync(TranslationRequest request, TimeSpan remaining, CancellationToken ct)
     {
         long started = clock.GetTimestamp();

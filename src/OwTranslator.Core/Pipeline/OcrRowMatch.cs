@@ -1,0 +1,218 @@
+using System.Text;
+using OwTranslator.Core.Models;
+using OwTranslator.Core.Parsing;
+
+namespace OwTranslator.Core.Pipeline;
+
+internal sealed class MatchRow(ParsedMessage row)
+{
+    private EditText? senderEdit;
+    private EditText? bodyEdit;
+    private string? sender;
+    private string? body;
+
+    internal ParsedMessage Value { get; } = row;
+    internal string? Sender => Value.SenderName is { } name ? sender ??= OcrRowMatch.Normalize(name) : null;
+    internal string Body => body ??= OcrRowMatch.Normalize(Value.Body);
+    private EditText SenderEdit => senderEdit ??= new(Sender!);
+    private EditText BodyEdit
+    {
+        get
+        {
+            if (bodyEdit != null) return bodyEdit;
+            var trimmed = Body.AsSpan().Trim(" .,!…'\"。、‘’“”");
+            return bodyEdit = new(trimmed.Length == Body.Length ? Body : trimmed.ToString());
+        }
+    }
+
+    internal bool IsVariantOf(MatchRow other, bool stationary)
+    {
+        if (Value.Status != other.Value.Status || Value.SenderName == null || other.Value.SenderName == null ||
+            !RowAlignment.CanIgnoreHistoryColor(this, other)) return false;
+
+        var a = BodyEdit;
+        var b = other.BodyEdit;
+        if (Sender != other.Sender)
+            return a.Text == b.Text && SenderEdit.IsOneEditFrom(other.SenderEdit, sender: true);
+        return a.Text == b.Text || Value.HasWrappedBody && StartsWithCompleteWords(a.Text, b.Text) ||
+            other.Value.HasWrappedBody && StartsWithCompleteWords(b.Text, a.Text) ||
+            OcrRowMatch.SameHangulJamoSkeleton(a.Text, b.Text) ||
+            stationary && OcrRowMatch.IsStationaryHangulJamoDrop(a.Text, b.Text) ||
+            a.IsOneEditFrom(b);
+    }
+
+    private static bool StartsWithCompleteWords(string full, string prefix) =>
+        prefix.Length != 0 && full.Length > prefix.Length && full[prefix.Length] == ' ' &&
+        full.StartsWith(prefix, StringComparison.Ordinal);
+}
+
+internal sealed class EditText(string text)
+{
+    private Rune[]? composed;
+    private Rune[]? decomposed;
+    private bool? enoughLetters;
+
+    internal string Text { get; } = text;
+    private Rune[] Composed => composed ??= Text.EnumerateRunes().ToArray();
+    private Rune[] Decomposed => decomposed ??= Text.IsNormalized(NormalizationForm.FormD)
+        ? Composed : Text.Normalize(NormalizationForm.FormD).EnumerateRunes().ToArray();
+    private bool EnoughLetters => enoughLetters ??= OcrRowMatch.HasEnoughLetters(Text);
+
+    internal bool IsOneEditFrom(EditText other, bool sender = false)
+    {
+        var a = Decomposed;
+        var b = other.Decomposed;
+        bool shortBodyEdit = !sender && EnoughLetters && other.EnoughLetters;
+        if (shortBodyEdit && OcrRowMatch.IsSingleEdit(Composed, other.Composed, letterEdit: true, glyphSwap: true))
+            return true;
+        int minLength = Math.Min(a.Length, b.Length);
+        bool longEnough = minLength >= (sender ? 4 : 8);
+        return OcrRowMatch.IsSingleEdit(a, b, longEnough || shortBodyEdit, sender ? longEnough : minLength >= 2);
+    }
+}
+
+internal static class OcrRowMatch
+{
+    internal static bool Exact(ParsedMessage first, ParsedMessage second) =>
+        first.Channel == second.Channel && SameText(first, second);
+
+    internal static bool SameText(ParsedMessage first, ParsedMessage second) =>
+        first.SenderName == second.SenderName && first.Body == second.Body;
+
+    internal static bool IsKnownPlayerChannelAndUnknown(ChatChannel a, ChatChannel b) =>
+        a == ChatChannel.Unknown && b is ChatChannel.Team or ChatChannel.All or ChatChannel.Group or ChatChannel.Whisper ||
+        b == ChatChannel.Unknown && a is ChatChannel.Team or ChatChannel.All or ChatChannel.Group or ChatChannel.Whisper;
+
+    internal static bool SamePlayerSlot(ParsedMessage first, ParsedMessage second)
+    {
+        var a = first.PlayerRowAnchor;
+        var b = second.PlayerRowAnchor;
+        double height = Math.Min(a.Height, b.Height);
+        return !a.IsEmpty && !b.IsEmpty && Math.Abs(a.Top - b.Top) <= height * 0.35 &&
+            Math.Abs(a.Left - b.Left) <= height * 0.75;
+    }
+
+    internal static bool SameHistorySlot(ParsedMessage first, ParsedMessage second, double yOffset = 0) =>
+        SameHistorySlot(first.PlayerRowAnchor, second.PlayerRowAnchor, yOffset);
+
+    internal static bool SameHistorySlot(RectD a, RectD b, double yOffset = 0)
+    {
+        double height = Math.Min(a.Height, b.Height);
+        double centerDifference = a.Top + a.Height / 2 + yOffset - (b.Top + b.Height / 2);
+        // OCR may include the channel icon in one bounding box.
+        return !a.IsEmpty && !b.IsEmpty && Math.Abs(centerDifference) <= height * 0.5 &&
+            Math.Abs(a.Left - b.Left) <= height * 1.5;
+    }
+
+    internal static string Normalize(string text)
+    {
+        if (text.Any(c => c is >= '\uff01' and <= '\uff5e'))
+            text = string.Create(text.Length, text, static (folded, input) =>
+            {
+                for (int i = 0; i < input.Length; i++)
+                    folded[i] = input[i] is >= '\uff01' and <= '\uff5e' ? (char)(input[i] - 0xfee0) : input[i];
+            });
+        return string.Join(' ', text.Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    // For new candidates, compare individual Hangul Jamo and keep digits and punctuation distinct.
+    internal static bool IsOneLetterEdit(string first, string second)
+    {
+        Rune[] a = first.Normalize(NormalizationForm.FormD).EnumerateRunes().ToArray();
+        Rune[] b = second.Normalize(NormalizationForm.FormD).EnumerateRunes().ToArray();
+        return IsSingleEdit(a, b, Math.Min(a.Length, b.Length) >= 8, glyphSwap: false);
+    }
+
+    internal static bool IsSingleEdit(Rune[] a, Rune[] b, bool letterEdit, bool glyphSwap)
+    {
+        if (a.AsSpan().SequenceEqual(b)) return true;
+        if ((!letterEdit && !glyphSwap) || Math.Abs(a.Length - b.Length) > 1) return false;
+        if (a.Length > b.Length) (a, b) = (b, a);
+        int i = 0;
+        while (i < a.Length && a[i] == b[i]) i++;
+        if (a.Length < b.Length) return letterEdit && Rune.IsLetter(b[i]) && a.AsSpan(i).SequenceEqual(b.AsSpan(i + 1));
+        return (letterEdit && Rune.IsLetter(a[i]) && Rune.IsLetter(b[i]) || glyphSwap && AreSimilarGlyphs(a[i], b[i])) &&
+            a.AsSpan(i + 1).SequenceEqual(b.AsSpan(i + 1));
+    }
+
+    internal static bool HasEnoughLetters(string text)
+    {
+        int letters = 0, cjk = 0;
+        foreach (Rune rune in text.EnumerateRunes())
+        {
+            int c = rune.Value;
+            if (LanguageDetector.IsHan(c) || LanguageDetector.IsKana(c) || LanguageDetector.IsHangul(c)) cjk++;
+            if (Rune.IsLetter(rune)) letters++;
+        }
+        return letters >= 5 || cjk >= 3;
+    }
+
+    private static bool AreSimilarGlyphs(Rune a, Rune b) =>
+        a.Value is '0' or 'O' or 'o' && b.Value is '0' or 'O' or 'o' ||
+        a.Value is '1' or 'I' or 'l' && b.Value is '1' or 'I' or 'l';
+
+    internal static bool SameHangulJamoSkeleton(string first, string second)
+    {
+        Span<int> a = stackalloc int[16];
+        Span<int> b = stackalloc int[16];
+        return TryFoldHangulConsonants(first, a, out int countA) &&
+            TryFoldHangulConsonants(second, b, out int countB) &&
+            countA >= 2 && countA == countB && a[..countA].SequenceEqual(b[..countB]);
+    }
+
+    internal static bool IsStationaryHangulJamoDrop(string first, string second)
+    {
+        Span<int> a = stackalloc int[16];
+        Span<int> b = stackalloc int[16];
+        if (!TryFoldHangulConsonants(first, a, out int countA) ||
+            !TryFoldHangulConsonants(second, b, out int countB) ||
+            Math.Min(countA, countB) < 1 || Math.Abs(countA - countB) != 1)
+            return false;
+        var shorter = countA < countB ? a[..countA] : b[..countB];
+        var longer = countA < countB ? b[..countB] : a[..countA];
+        return longer[..shorter.Length].SequenceEqual(shorter) || longer[1..].SequenceEqual(shorter);
+    }
+
+    private static bool TryFoldHangulConsonants(string text, Span<int> buffer, out int count)
+    {
+        count = 0;
+        if (string.IsNullOrEmpty(text)) return false;
+        foreach (Rune rune in text.EnumerateRunes())
+        {
+            if (count >= buffer.Length || !TryFoldBareHangulConsonant(rune.Value, out int choseong))
+                return false;
+            buffer[count++] = choseong;
+        }
+        return count > 0;
+    }
+
+    private static bool TryFoldBareHangulConsonant(int cp, out int choseong)
+    {
+        if (cp is >= 0x1100 and <= 0x1112)
+        {
+            choseong = cp - 0x1100;
+            return true;
+        }
+        if (cp is >= 0xAC00 and <= 0xD7A3)
+        {
+            int offset = cp - 0xAC00;
+            // Open neutral-vowel 'ㅡ' syllables (e.g., 즈/스/그) are common OCR reads for bare jamo (ㅈ/ㅅ/ㄱ).
+            if ((offset % 588) / 28 == 18 && offset % 28 == 0)
+            {
+                choseong = offset / 588;
+                return true;
+            }
+            choseong = -1;
+            return false;
+        }
+        choseong = cp switch
+        {
+            0x3131 => 0, 0x3132 => 1, 0x3134 => 2, 0x3137 => 3, 0x3138 => 4,
+            0x3139 => 5, 0x3141 => 6, 0x3142 => 7, 0x3143 => 8, 0x3145 => 9,
+            0x3146 => 10, 0x3147 => 11, 0x3148 => 12, 0x3149 => 13, 0x314A => 14,
+            0x314B => 15, 0x314C => 16, 0x314D => 17, 0x314E => 18,
+            _ => -1
+        };
+        return choseong >= 0;
+    }
+}

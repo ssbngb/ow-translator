@@ -4,17 +4,42 @@ namespace OwTranslator.Ocr.Imaging;
 
 public static class ChannelColorSampler
 {
-    public static OcrLine Apply(CaptureFrame frame, OcrLine line)
+    public static OcrLine Apply(CaptureFrame frame, OcrLine line) => Apply(frame, line, true, true);
+
+    public static OcrLine Apply(CaptureFrame frame, OcrLine line, bool subtractBackground, bool measureInk)
     {
-        var sample = Sample(frame, line.BBox);
-        return line with { Channel = sample.Channel, ChannelConfidence = sample.Confidence };
+        var sample = Analyze(frame, line.RawBox, subtractBackground, measureInk, out var ink);
+        return line with { Channel = sample.Channel, ChannelConfidence = sample.Confidence, InkBox = ink };
     }
 
-    public static (ChatChannel Channel, double Confidence) Sample(CaptureFrame frame, RectD bbox)
+    public static (ChatChannel Channel, double Confidence) Sample(CaptureFrame frame, RectD bbox) =>
+        Analyze(frame, bbox, false, false, out _);
+
+    private static (ChatChannel Channel, double Confidence) Analyze(CaptureFrame frame, RectD bbox,
+        bool subtractBackground, bool measureInk, out RectD? ink)
     {
+        ink = null;
         var (left, top, right, bottom) = bbox.ToDiscretePixelBounds(frame.Width, frame.Height);
         Span<int> counts = stackalloc int[(int)ChatChannel.SystemAlert + 1];
         counts.Clear();
+        int ring = 0;
+        if (subtractBackground)
+        {
+            for (int y = Math.Max(0, top - 1); y <= Math.Min(frame.Height - 1, bottom); y++)
+            for (int x = Math.Max(0, left - 1); x <= Math.Min(frame.Width - 1, right); x++)
+            {
+                if (x >= left && x < right && y >= top && y < bottom) continue;
+                int p = y * frame.Stride + x * 4;
+                counts[(int)Classify(frame.BgraData[p + 2], frame.BgraData[p + 1], frame.BgraData[p])]++;
+                ring++;
+            }
+        }
+        // A strict majority outside the box is evidence of a continuous backdrop.
+        ChatChannel backdrop = ChatChannel.Unknown;
+        for (int i = 1; i < counts.Length; i++)
+            if (counts[i] > ring / 2) backdrop = (ChatChannel)i;
+        counts.Clear();
+        int x0 = right, y0 = bottom, x1 = left, y1 = top;
         int colored = 0;
         for (int y = top; y < bottom; y++)
         {
@@ -23,7 +48,12 @@ public static class ChannelColorSampler
             {
                 int pixel = row + x * 4;
                 var channel = Classify(frame.BgraData[pixel + 2], frame.BgraData[pixel + 1], frame.BgraData[pixel]);
-                if (channel == ChatChannel.Unknown) continue;
+                if (channel == ChatChannel.Unknown || channel == backdrop) continue;
+                if (measureInk)
+                {
+                    x0 = Math.Min(x0, x); x1 = Math.Max(x1, x + 1);
+                    y0 = Math.Min(y0, y); y1 = Math.Max(y1, y + 1);
+                }
                 counts[(int)channel]++;
                 colored++;
             }
@@ -34,6 +64,8 @@ public static class ChannelColorSampler
         for (int i = 1; i < counts.Length; i++)
             if (counts[i] > colored / 2)
             {
+                if (measureInk && colored >= evidenceTarget && counts[i] == colored && x1 > x0 && y1 > y0)
+                    ink = new(x0, y0, x1, y1);
                 double support = Math.Min(1, colored / (double)evidenceTarget);
                 return ((ChatChannel)i, support * counts[i] / colored);
             }

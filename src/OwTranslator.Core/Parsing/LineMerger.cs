@@ -46,7 +46,7 @@ public static class LineMerger
             i = end;
             bool adjacent = previous != null && AreAdjacent(previous, row.Line, anchorLeft, horizontal: true);
             row = row with { HadSameColorAdjacentPrev = adjacent || row.HadSameColorAdjacentPrev };
-            if (adjacent && !row.Prefix.IsStrongBoundary)
+            if (adjacent && !row.Prefix.IsStrongBoundary && !IsMapSign(row.Line.Text) && !IsMapSign(result[^1].Line.Text))
             {
                 result[^1] = Join(result[^1], row, horizontal: true);
             }
@@ -83,7 +83,7 @@ public static class LineMerger
                 }
             }
             row = row with { HadSameColorAdjacentPrev = predecessor >= 0 || row.HadSameColorAdjacentPrev };
-            if (predecessor >= 0 && !row.Prefix.IsStrongBoundary && !IsMapSign(row.Line.Text))
+            if (predecessor >= 0 && !row.Prefix.IsStrongBoundary && !IsMapSign(row.Line.Text) && !IsMapSign(result[predecessor].Line.Text))
             {
                 result[predecessor] = Join(result[predecessor], row, horizontal: false);
                 blockIndices[i] = predecessor;

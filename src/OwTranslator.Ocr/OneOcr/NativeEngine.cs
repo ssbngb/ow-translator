@@ -90,10 +90,13 @@ public sealed class OneOcrNativeEngine : IDisposable
         if (status != 0) throw new OneOcrNativeStatusException(status);
     }
 
+    // ListenAsync processes one request at a time and waits for native result cleanup.
+    private byte[]? scaledPixels;
     public IReadOnlyList<OcrLine> Recognize(CaptureFrame frame, double scaleOverride, bool includeGeometry)
     {
         ObjectDisposedException.ThrowIf(library == 0, this);
-        var input = OcrImagePreprocessor.Resize(frame, scaleOverride == 0 ? 1.5 : scaleOverride);
+        var input = OcrImagePreprocessor.ResizeInto(frame, scaleOverride == 0 ? 1.5 : scaleOverride, scaledPixels);
+        scaledPixels = input.BgraData;
         var pinned = GCHandle.Alloc(input.BgraData, GCHandleType.Pinned);
         long result = 0;
         try

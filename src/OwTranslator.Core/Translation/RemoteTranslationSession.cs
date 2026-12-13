@@ -16,6 +16,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
     private sealed record CacheKey(TranslationDirection Direction, DetectedLanguage Source, DetectedLanguage PrimarySource, DetectedLanguage Target,
         ProviderId Provider, string ModelOrEndpoint, string GlossaryVersion, string Text);
     private readonly LruCache<CacheKey, string> cache = new(256);
+    private ProxyConfig? lastProxy;
     private readonly object breakerLock = new();
     private readonly LruCache<(ProviderId, string), CircuitBreaker> breakers = new(64);
 
@@ -88,6 +89,11 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
     {
         lock (breakerLock)
         {
+            if (lastProxy != config.Proxy)
+            {
+                foreach (var item in breakers.Values) item.ResetNetworkFailures();
+                lastProxy = config.Proxy;
+            }
             var key = (service.Id, service.CacheIdentity(config));
             if (!breakers.TryGet(key, out var breaker))
             {
@@ -129,7 +135,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         {
             if (!lane.IsOpen) return null;
             bool countFailure = true;
-            bool rejectedContent = false;
+            bool rejectedContent = false, networkFailure = false;
             TimeSpan? retryAfter = null;
             try
             {
@@ -153,7 +159,8 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                         if (text != null && protectedPhrase.HasArtifact(text)) text = null;
                     }
                 }
-                if (protectedEcho || !string.IsNullOrWhiteSpace(text) && IsOutgoingSourceEcho(original, text))
+                if (protectedEcho || !string.IsNullOrWhiteSpace(text) &&
+                    (!DisplayText.IsValid(original.Text, text, original.TargetLang) || IsOutgoingSourceEcho(original, text)))
                 {
                     text = null;
                     countFailure = false;
@@ -180,6 +187,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                     }
                 }
             }
+            catch (EdgeFreeTranslator.SharedPageFailure) { countFailure = false; }
             catch (OpenAiCompatibleTranslator.RejectedContentException)
             {
                 countFailure = false;
@@ -187,6 +195,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
             }
             catch (HttpRequestException ex)
             {
+                networkFailure = ex.StatusCode == null;
                 retryAfter = (ex as TranslationHttpException)?.RetryAfter;
                 countFailure = ex.StatusCode is null or HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout ||
                     (int)ex.StatusCode >= 500;
@@ -200,7 +209,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
             ct.ThrowIfCancellationRequested();
             if (!gate.TryAccept(original.PolicyGeneration, original.TimelineEpoch, () =>
                 {
-                    if (!probe && countFailure && !ct.IsCancellationRequested) breaker.Record(ticket, false, retryAfter);
+                    if (!probe && countFailure && !ct.IsCancellationRequested) breaker.Record(ticket, false, retryAfter, networkFailure);
                 }))
                 throw new OperationCanceledException("Translation policy or timeline changed.");
             Observed?.Invoke(new(service.Id, original.PolicyGeneration,

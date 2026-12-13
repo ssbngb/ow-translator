@@ -50,7 +50,7 @@ public sealed class WindowOcclusionChecker(IWindowMonitor monitor) : IWindowOccl
         return CaptureStatus.Captured;
     }
 
-    private static bool OnMonitors(PhysicalRect rect, IReadOnlyList<PhysicalRect>? monitors)
+    public static bool OnMonitors(PhysicalRect rect, IReadOnlyList<PhysicalRect>? monitors)
     {
         if (monitors is null || monitors.Any(monitor => monitor.Contains(rect))) return true;
 

@@ -43,6 +43,7 @@ public static class OneOcrWorkerHost
     internal static async Task<int> ListenAsync(string name,
         Func<CaptureFrame, double, bool, IReadOnlyList<OcrLine>> recognize, CancellationToken ct)
     {
+        byte[]? reusable = null;
         while (true)
         {
             using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, Options);
@@ -52,7 +53,8 @@ public static class OneOcrWorkerHost
                 await OneOcrPipeProtocol.WriteResponseAsync(pipe, 0, 0, [], ct).ConfigureAwait(false);
                 while (true)
                 {
-                    var req = await OneOcrPipeProtocol.ReadRequestAsync(pipe, ct).ConfigureAwait(false);
+                    var req = await OneOcrPipeProtocol.ReadRequestAsync(pipe, ct, reusable).ConfigureAwait(false);
+                    reusable = req.Frame.BgraData;
                     IReadOnlyList<OcrLine> lines;
                     try { lines = recognize(req.Frame, req.Scale, req.IncludeGeometry); }
                     catch (Exception ex) when (IsNativeBindingFailure(ex)) { return NativeFailureExit; }

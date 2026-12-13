@@ -31,6 +31,8 @@ public sealed class LruCache<TKey, TValue> where TKey : notnull
         }
     }
 
+    internal TValue[] Values { get { lock (sync) return order.Select(pair => pair.Value).ToArray(); } }
+
     public void Set(TKey key, TValue value)
     {
         lock (sync)
@@ -43,4 +45,3 @@ public sealed class LruCache<TKey, TValue> where TKey : notnull
         }
     }
 }
-

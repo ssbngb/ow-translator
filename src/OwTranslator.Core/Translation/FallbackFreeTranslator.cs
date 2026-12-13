@@ -31,7 +31,13 @@ internal sealed class FallbackFreeTranslator(PolicyGate gate, TimeProvider clock
         foreach (var service in Services(config))
         {
             if (budget.Remaining <= TimeSpan.Zero) return null;
-            var result = await session.AttemptAsync(service, request, config, glossary, phrase, budget, ct).ConfigureAwait(false);
+            bool three = config.EnableGoogleFallback || config.Proxy.Mode != ProxyMode.Direct;
+            int reserveMs = !three || service == google ? 0 :
+                service == Primary && MyMemoryTranslator.CanSend(request) ? 1400 : 650;
+            var remaining = budget.Remaining;
+            var available = remaining - TimeSpan.FromMilliseconds(reserveMs);
+            using var lane = budget.ForProvider(available > TimeSpan.Zero ? available : remaining);
+            var result = await session.AttemptAsync(service, request, config, glossary, phrase, lane, ct).ConfigureAwait(false);
             if (result != null) return result;
         }
         return null;

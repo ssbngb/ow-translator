@@ -18,7 +18,8 @@ public sealed class AdaptivePatrolScheduler
 {
     private sealed class EngineSlot
     {
-        internal CaptureFrame? InFlight;
+        internal CaptureFrame? InFlight, LastSuccess;
+        internal long LastComparison;
         internal bool ReadingResult;
         internal long Generation;
         internal long Epoch;
@@ -59,7 +60,8 @@ public sealed class AdaptivePatrolScheduler
                 slot.BurstActivity = null;
                 slot.RetriedStaticFrame = false;
                 slot.EmptyRetryMs = 0;
-                slot.LastProbe = now;
+                slot.LastProbe = slot.LastComparison = now;
+                slot.LastSuccess = null;
             }
             else
             {
@@ -70,6 +72,11 @@ public sealed class AdaptivePatrolScheduler
                 }
 
                 bool needsScan = signature != slot.LastScannedSignature;
+                if (!needsScan && now - slot.LastComparison >= 750 && slot.LastSuccess is { } baseline)
+                {
+                    slot.LastComparison = now;
+                    needsScan = !PixelDiffDetector.SameBgr(baseline, frame);
+                }
                 if (slot.BurstActivity == null && needsScan && now - slot.LastProbe >= 150)
                 {
                     slot.LastProbe = now;
@@ -117,6 +124,8 @@ public sealed class AdaptivePatrolScheduler
             slot.ReadingResult = false;
             // Keep probing an empty static crop, backing off to one scan every four seconds.
             slot.EmptyRetryMs = empty ? Math.Clamp(slot.EmptyRetryMs * 2, 500, 4000) : 0;
+            slot.LastSuccess = cancelled ? null : frame;
+            slot.LastComparison = frame.CapturedAtMs;
             if (cancelled) slot.Signature = null;
             return true;
         }

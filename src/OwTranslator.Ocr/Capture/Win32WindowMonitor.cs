@@ -62,7 +62,7 @@ public sealed class Win32WindowMonitor : IWindowMonitor
         return string.Equals(Path.GetFileName(path.ToString()), "Overwatch.exe", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static List<PhysicalRect> ReadMonitors()
+    public static List<PhysicalRect> ReadMonitors()
     {
         var monitors = new List<PhysicalRect>();
         bool Collect(nint monitor, nint dc, ref NativeRect bounds, nint data)

@@ -23,4 +23,17 @@ public static class PixelDiffDetector
         }
         return hash;
     }
+
+    internal static bool SameBgr(CaptureFrame a, CaptureFrame b)
+    {
+        if (a.Width != b.Width || a.Height != b.Height) return false;
+        for (int y = 0; y < a.Height; y++)
+        {
+            var left = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(a.BgraData.AsSpan(y * a.Stride, a.Width * 4));
+            var right = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(b.BgraData.AsSpan(y * b.Stride, b.Width * 4));
+            for (int x = 0; x < left.Length; x++)
+                if (((left[x] ^ right[x]) & 0x00ffffff) != 0) return false;
+        }
+        return true;
+    }
 }

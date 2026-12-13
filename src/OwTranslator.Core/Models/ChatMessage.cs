@@ -12,6 +12,10 @@ public sealed record OcrLine(string Text, RectD BBox,
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public OcrNativeGeometry? NativeGeometry { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public RectD RawBox => BBox;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public RectD? InkBox { get; init; }
 }
 
 public sealed record OcrNativeGeometry(float X1, float Y1, float X2, float Y2,
@@ -21,6 +25,9 @@ public sealed record ParsedMessage(string? SenderName, string Body, ChatChannel 
     DetectedLanguage SourceLang, MessageStatus Status = MessageStatus.Pending)
 {
     internal bool IsAiContextEligible { get; init; }
+    public DetectedLanguage PrimaryLanguage { get; init; } = DetectedLanguage.Unknown;
+    public bool MayUseAsContext => IsAiContextEligible;
+    public bool MayTranslateRemotely { get; init; }
     internal RectD PlayerRowAnchor { get; init; }
     internal RectD ClosingBracketResidualAnchor { get; init; }
     internal bool HasWrappedBody { get; init; }
@@ -33,6 +40,9 @@ public sealed record ChatMessage(long Seq, string? SenderName, string Body, Chat
     internal decimal? RecoveredPosition { get; init; }
     internal (decimal Position, long Seq) DisplayOrder => (RecoveredPosition ?? Seq, Seq);
     internal bool IsAiContextEligible { get; init; }
+    public DetectedLanguage PrimaryLanguage { get; init; } = DetectedLanguage.Unknown;
+    public bool MayUseAsContext => IsAiContextEligible;
+    public bool MayTranslateRemotely { get; init; }
 }
 
 public sealed record TranslationHistoryEntry(ChatMessage Message, DateTimeOffset ObservedAt);

@@ -88,7 +88,12 @@ public sealed class GlossaryStore
         }
     }
 
-    public int Import(string inputPath)
+    private sealed record RemovedKey(string Source, DetectedLanguage SourceLang, DetectedLanguage TargetLang);
+    private sealed record Patch(int Version, GlossaryEntry[] Upserts, RemovedKey[] RemovedKeys);
+
+    public int Import(string inputPath) => Import(inputPath, false);
+
+    public int Import(string inputPath, bool applyRemovals)
     {
         using var input = File.OpenRead(inputPath);
         if (input.Length > MaxImportBytes) throw new InvalidDataException("Glossary import exceeds the size limit.");
@@ -97,8 +102,20 @@ public sealed class GlossaryStore
         if (input.ReadByte() != -1) throw new InvalidDataException("Glossary import changed during reading.");
         ReadOnlySpan<byte> json = bytes.AsSpan();
         if (json.StartsWith<byte>([0xef, 0xbb, 0xbf])) json = json[3..];
-        var imported = JsonSerializer.Deserialize<GlossaryEntry[]>(json, ImportOptions) ??
-            throw new JsonException("Invalid glossary.");
+        var reader = new Utf8JsonReader(json);
+        if (!reader.Read()) throw new JsonException();
+        RemovedKey[] removed = [];
+        GlossaryEntry[] imported;
+        if (reader.TokenType == JsonTokenType.StartArray)
+            imported = JsonSerializer.Deserialize<GlossaryEntry[]>(json, ImportOptions) ?? throw new JsonException();
+        else
+        {
+            var patch = JsonSerializer.Deserialize<Patch>(json, ImportOptions);
+            if (patch is not { Version: 1, Upserts: not null, RemovedKeys: not null })
+                throw new JsonException("Invalid glossary patch.");
+            imported = patch.Upserts;
+            removed = patch.RemovedKeys;
+        }
         Dictionary<GlossaryEngine.Key, GlossaryEntry> updates = [];
         foreach (var entry in imported)
         {
@@ -106,10 +123,25 @@ public sealed class GlossaryStore
             var trimmed = entry with { Source = entry.Source.Trim(), Translation = entry.Translation.Trim() };
             if (!updates.TryAdd(EntryKey(trimmed), trimmed)) throw new JsonException("Duplicate glossary entry.");
         }
-        if (updates.Count == 0) return 0;
+        HashSet<GlossaryEngine.Key> removals = [];
+        if (removed.Length > 0)
+        {
+            var defaults = BuiltIn.Value.Entries.Select(EntryKey).ToHashSet();
+            foreach (var item in removed)
+            {
+                if (item == null || string.IsNullOrWhiteSpace(item.Source) || item.Source.Length > MaxSourceLength)
+                    throw new JsonException("Invalid removal.");
+                var key = GlossaryEngine.GetKey(item.Source, item.SourceLang, item.TargetLang);
+                if (!defaults.Contains(key) || updates.ContainsKey(key) || !removals.Add(key))
+                    throw new JsonException("Invalid removal.");
+            }
+        }
+        if (!applyRemovals) removals.Clear();
+        if (updates.Count + removals.Count == 0) return 0;
         lock (sync)
-            Publish(snapshot.Entries.Where(entry => !updates.ContainsKey(EntryKey(entry))).Concat(updates.Values));
-        return updates.Count;
+            Publish(snapshot.Entries.Where(entry => !updates.ContainsKey(EntryKey(entry)) &&
+                !removals.Contains(EntryKey(entry))).Concat(updates.Values));
+        return updates.Count + removals.Count;
     }
 
     public int Export(string outputPath, bool changesOnly)
@@ -119,8 +151,13 @@ public sealed class GlossaryStore
         if (changesOnly)
         {
             var defaults = BuiltIn.Value.Entries.ToDictionary(EntryKey);
-            entries = entries.Where(entry => !defaults.TryGetValue(EntryKey(entry), out var original) ||
+            var present = entries.Select(EntryKey).ToHashSet();
+            var removed = defaults.Where(pair => !present.Contains(pair.Key))
+                .Select(pair => new RemovedKey(pair.Value.Source, pair.Value.SourceLang, pair.Value.TargetLang)).ToArray();
+            var updates = entries.Where(entry => !defaults.TryGetValue(EntryKey(entry), out var original) ||
                 entry != original).ToArray();
+            AtomicJsonFile.Write(outputPath, new Patch(1, updates, removed));
+            return updates.Length + removed.Length;
         }
         AtomicJsonFile.Write(outputPath, entries);
         return entries.Count;
@@ -191,4 +228,3 @@ public sealed class GlossaryStore
         return new GlossaryEngine(entries.Values);
     }
 }
-

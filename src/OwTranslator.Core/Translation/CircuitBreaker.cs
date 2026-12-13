@@ -3,7 +3,7 @@ namespace OwTranslator.Core.Translation;
 public sealed class CircuitBreaker(TimeProvider clock)
 {
     private readonly object sync = new();
-    private int failures;
+    private int failures, networkFailures;
     private long? openedAt;
     private TimeSpan cooldown = TimeSpan.FromSeconds(60);
     private bool probing;
@@ -27,7 +27,7 @@ public sealed class CircuitBreaker(TimeProvider clock)
         }
     }
 
-    public void Record(long ticket, bool success, TimeSpan? retryAfter = null)
+    public void Record(long ticket, bool success, TimeSpan? retryAfter = null, bool networkFailure = false)
     {
         lock (sync)
         {
@@ -37,15 +37,36 @@ public sealed class CircuitBreaker(TimeProvider clock)
             if (success)
             {
                 openedAt = null;
-                failures = 0;
+                failures = networkFailures = 0;
             }
-            else if (wasProbing || retryAfter.HasValue || ++failures >= 3)
+            else
             {
-                openedAt = clock.GetTimestamp();
-                cooldown = retryAfter is { } delay && delay > TimeSpan.FromSeconds(60)
-                    ? delay : TimeSpan.FromSeconds(60);
+                failures++;
+                if (networkFailure) networkFailures++;
+                if (wasProbing || retryAfter.HasValue || failures >= 3)
+                {
+                    openedAt = clock.GetTimestamp();
+                    cooldown = retryAfter is { } delay && delay > TimeSpan.FromSeconds(60)
+                        ? delay : TimeSpan.FromSeconds(60);
+                    cycle++;
+                }
+            }
+        }
+    }
+
+    internal void ResetNetworkFailures()
+    {
+        lock (sync)
+        {
+            if (networkFailures == 0) return;
+            if (networkFailures >= failures)
+            {
+                openedAt = null;
+                probing = false;
                 cycle++;
             }
+            failures = Math.Max(0, failures - networkFailures);
+            networkFailures = 0;
         }
     }
 

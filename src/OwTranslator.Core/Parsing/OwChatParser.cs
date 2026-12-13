@@ -43,6 +43,9 @@ public static class OwChatParser
             ? MessageStatus.Pending : MessageStatus.SkippedLocal;
         return new(prefix.SenderName, prefix.Body, row.Channel, language.Language, status)
         {
+            PrimaryLanguage = language.PrimaryLanguage,
+            MayTranslateRemotely = !localOnly && (prefix.Kind == ChatLinePrefixKind.Player ||
+                mode != ChatParseMode.Game && prefix.Kind == ChatLinePrefixKind.None),
             PlayerRowAnchor = prefix.Kind == ChatLinePrefixKind.Player ? line.FirstRowBounds : default,
             ClosingBracketResidualAnchor = prefix.Kind == ChatLinePrefixKind.StrongResidual && !prefix.IsParenthesisResidual
                 ? line.FirstRowBounds : default,

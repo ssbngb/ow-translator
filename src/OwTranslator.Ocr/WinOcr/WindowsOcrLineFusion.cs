@@ -47,6 +47,8 @@ internal sealed class WindowsOcrLineFusion
         {
             if (used[i]) continue;
             var anchor = clusters[i].Anchor;
+            double gap = Math.Max(anchor.Left, box.Left) - Math.Min(anchor.Right, box.Right);
+            if (gap > Math.Min(anchor.Height, box.Height)) continue;
             double iou = anchor.ComputeYIoU(box);
             double distance = Math.Abs(anchor.Top - box.Top);
             if (iou > bestIoU || (iou == bestIoU && distance < bestDistance))

@@ -5,7 +5,9 @@ namespace OwTranslator.Ocr.Capture;
 
 internal sealed class Win32CaptureDesktop : ICaptureDesktop
 {
-    public byte[] CopyPixels(PhysicalRect rect)
+    public byte[] CopyPixels(PhysicalRect rect) => CopyPixels(rect, null);
+
+    internal byte[] CopyPixels(PhysicalRect rect, byte[]? reusable)
     {
         nint screen = GetDC(0);
         if (screen == 0) throw LastError();
@@ -21,7 +23,8 @@ internal sealed class Win32CaptureDesktop : ICaptureDesktop
             if (previous == 0 || previous == -1) throw LastError();
             if (!BitBlt(memory, 0, 0, rect.Width, rect.Height, screen, rect.X, rect.Y, 0x00CC0020 /* SRCCOPY */) ||
                 !GdiFlush()) throw LastError();
-            byte[] bytes = new byte[checked(rect.Width * 4 * rect.Height)];
+            int length = checked(rect.Width * 4 * rect.Height);
+            byte[] bytes = reusable?.Length == length ? reusable : GC.AllocateUninitializedArray<byte>(length);
             Marshal.Copy(bits, bytes, 0, bytes.Length);
             return bytes;
         }

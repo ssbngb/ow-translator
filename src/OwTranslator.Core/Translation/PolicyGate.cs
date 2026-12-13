@@ -197,7 +197,7 @@ public sealed class PolicyGate : IDisposable
                 state.Release();
             }
             if (diagnostics != null)
-                RecordDiagnostic(provider, destination, state.Snapshot.Config.ApiKey, start, status, error);
+                RecordDiagnostic(state.Snapshot.Generation, provider, destination, state.Snapshot.Config.ApiKey, start, status, error);
         }
     }
 
@@ -236,7 +236,7 @@ public sealed class PolicyGate : IDisposable
         return delay > TimeSpan.Zero ? delay : null;
     }
 
-    private void RecordDiagnostic(ProviderId provider, Uri destination, string? apiKey,
+    private void RecordDiagnostic(long generation, ProviderId provider, Uri destination, string? apiKey,
         long start, int? status, TransportErrorKind error)
     {
         string host = provider == ProviderId.OpenAiCompatible &&
@@ -256,7 +256,7 @@ public sealed class PolicyGate : IDisposable
         }
         try
         {
-            diagnostics!.Record(provider, error, new(host, path, status, (long)time.GetElapsedTime(start).TotalMilliseconds));
+            diagnostics!.Record(generation, provider, error, new(host, path, status, (long)time.GetElapsedTime(start).TotalMilliseconds));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ObjectDisposedException)
         {

@@ -9,7 +9,23 @@ public sealed class MultiFrameConsensus
     private const long ConfirmationDeadlineMs = 450;
     private sealed record Candidate(ParsedMessage Evidence, long FirstObservedAtMs, long CaptureGeneration, long TimelineEpoch,
         ParsedMessage? Confirmed = null, FilterSettings? ConfirmationSettings = null, int? VisibleIndex = null,
-        long? ReplayCheckAtMs = null, long? BeforeSeq = null, long? RetryReadyAtMs = null);
+        long? ReplayCheckAtMs = null, long? BeforeSeq = null, long? RetryReadyAtMs = null,
+        long? BlockedSince = null, string? Alternate = null)
+    {
+        internal EvidenceKey Key { get; } = new(Evidence.Body);
+    }
+
+    private sealed class EvidenceKey(string body)
+    {
+        private string? normalized;
+        private System.Text.Rune[]? decomposed;
+        internal string Normalized => normalized ??= OcrRowMatch.Normalize(body);
+        private System.Text.Rune[] Runes => decomposed ??=
+            body.Normalize(System.Text.NormalizationForm.FormD).EnumerateRunes().ToArray();
+
+        internal bool Near(EvidenceKey other) => OcrRowMatch.IsSingleEdit(Runes, other.Runes,
+            Math.Min(Runes.Length, other.Runes.Length) >= 8, glyphSwap: false);
+    }
 
     private readonly Func<long> clock;
     private long generation;
@@ -25,7 +41,11 @@ public sealed class MultiFrameConsensus
         this.clock = clock ?? (() => Environment.TickCount64);
         generation = initialCaptureGeneration;
         Timeline = new TimelineAligner(initialTimelineEpoch);
-        Timeline.EpochChanged += OnCaptureGenerationChanged;
+        Timeline.EpochChanged += () =>
+        {
+            SelfEchoFilter.Reset();
+            OnCaptureGenerationChanged();
+        };
     }
 
     public TimelineAligner Timeline { get; }
@@ -128,10 +148,19 @@ public sealed class MultiFrameConsensus
             {
                 if (i < known && missing?.ContainsKey(i) != true) continue;
                 ParsedMessage row = visible[i];
-                int match = FindEvidence(row, previousIndex);
+                int match = FindEvidence(row, previousIndex, visible);
                 if (match < 0) continue;
                 AddBetweenAnchors(match, i);
                 Candidate candidate = pending[match];
+                if (candidate.Confirmed == null && candidate.Evidence.Body != row.Body &&
+                    OcrRowMatch.SameHangulJamoSkeleton(candidate.Evidence.Body, row.Body) &&
+                    candidate.Alternate != row.Body)
+                {
+                    next.Add(candidate with { Alternate = row.Body, RetryReadyAtMs = frame.CapturedAtMs });
+                    previousIndex = match + 1;
+                    firstUnmatched = i + 1;
+                    continue;
+                }
                 // Give a gradually returning block one more frame to reveal its second row.
                 if (visible.Count == 1 && candidate.Confirmed == null && candidate.ReplayCheckAtMs == null &&
                     Timeline.CouldResumeOlderBlock(row))
@@ -191,6 +220,23 @@ public sealed class MultiFrameConsensus
     {
         lastPublishedEnd = 0;
         List<CommitResult> results = [];
+        // Only a completed or cancelled frame may retire a blocker. Never steal an in-flight confirmation.
+        int blocked = pending.FindIndex(c => c.Confirmed == null);
+        if (blocked >= 0)
+        {
+            long now = clock();
+            int releaseThrough = -1;
+            for (int i = blocked + 1; i < pending.Count; i++)
+            {
+                var item = pending[i];
+                if (item.Confirmed == null) continue;
+                long since = item.BlockedSince ?? now;
+                if (item.BlockedSince == null) pending[i] = item with { BlockedSince = since };
+                if (now - since >= ConfirmationDeadlineMs) releaseThrough = i;
+            }
+            for (int i = releaseThrough - 1; i >= blocked; i--)
+                if (pending[i].Confirmed == null) pending.RemoveAt(i);
+        }
         int count = 0;
         foreach (Candidate candidate in pending)
         {
@@ -216,20 +262,28 @@ public sealed class MultiFrameConsensus
             IsAiContextEligible = false
         };
 
-    private int FindEvidence(ParsedMessage row, int start)
+    private int FindEvidence(ParsedMessage row, int start, IReadOnlyList<ParsedMessage> visible)
     {
         int sameSlotMatch = -1, nearMatch = -1;
+        var key = new EvidenceKey(row.Body);
         for (int i = start; i < pending.Count; i++)
         {
             ParsedMessage earlier = pending[i].Evidence;
             if (earlier.SenderName != row.SenderName || earlier.Status != row.Status) continue;
             var confirmed = pending[i].Confirmed;
             if (OcrRowMatch.Exact(earlier, row) || confirmed != null && OcrRowMatch.Exact(confirmed, row)) return i;
-            if (sameSlotMatch < 0 && OcrRowMatch.SamePlayerSlot(earlier, row) &&
-                (earlier.Channel == row.Channel || OcrRowMatch.IsKnownPlayerChannelAndUnknown(earlier.Channel, row.Channel)) &&
-                OcrRowMatch.Normalize(earlier.Body) == OcrRowMatch.Normalize(row.Body)) sameSlotMatch = i;
             if (earlier.Channel == row.Channel && confirmed == null && nearMatch < 0 &&
-                OcrRowMatch.IsOneLetterEdit(earlier.Body, row.Body)) nearMatch = i;
+                OcrRowMatch.SamePlayerSlot(earlier, row) && OcrRowMatch.SameHangulJamoSkeleton(earlier.Body, row.Body))
+                nearMatch = i;
+            if (sameSlotMatch < 0 && (OcrRowMatch.SamePlayerSlot(earlier, row) ||
+                OcrRowMatch.IsKnownPlayerChannelAndUnknown(earlier.Channel, row.Channel) &&
+                OcrRowMatch.SameHistorySlot(earlier, row) &&
+                visible.Count(other => OcrRowMatch.SameText(other, row)) == 1 &&
+                pending.Count(other => OcrRowMatch.SameText(other.Evidence, earlier)) == 1) &&
+                (earlier.Channel == row.Channel || OcrRowMatch.IsKnownPlayerChannelAndUnknown(earlier.Channel, row.Channel)) &&
+                pending[i].Key.Normalized == key.Normalized) sameSlotMatch = i;
+            if (earlier.Channel == row.Channel && confirmed == null && nearMatch < 0 &&
+                pending[i].Key.Near(key)) nearMatch = i;
         }
         return sameSlotMatch >= 0 ? sameSlotMatch : nearMatch;
     }

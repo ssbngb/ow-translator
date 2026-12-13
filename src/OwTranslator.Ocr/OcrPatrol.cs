@@ -32,7 +32,11 @@ public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capt
         }
         var frame = capture.Frame;
         if (!pipeline.TryBeginOcr(permit, frame, TextPresenceHeuristic.HasBrightTextBand, engine.State))
+        {
+            // Never recycle a submitted frame. It may back a native operation or a diff baseline.
+            if (capturer is BitBltScreenCapturer bitBlt) bitBlt.ReturnUnsubmitted(frame);
             return new(capture.Status, pipeline.CheckConsensusDeadline(target));
+        }
         try
         {
             var lines = await engines.RecognizeSelectedAsync(engine, frame, scaleOverride, permit.CancellationToken)
