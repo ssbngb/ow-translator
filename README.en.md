@@ -82,9 +82,13 @@ Global hotkeys can be recorded directly in **Overlay & Filters** (`Backspace` / 
 | `F6` | Global (customizable) | Calibrate chat region (saved per client resolution; auto-starts monitoring) |
 | `F7` | Global (customizable) | Pause / resume monitoring while keeping current history |
 | `F8` | Global (customizable) | Show / hide the floating translation HUD |
-| `Enter` / `Esc` | Reply Bar | Translate & copy (or preview first, release & press again to copy when confirmation is enabled); `Esc` cancels anytime |
+| `Enter` / `Esc` | Reply Bar | Translate & copy (or preview first, release & press again to copy when confirmation is enabled); `Esc` cancels before clipboard acceptance |
 | `Ctrl+Tab` / `Alt+1–4` | Reply Bar | Cycle target languages or jump directly to Auto / EN / KO / JA |
 | `Alt+5–9` | Reply Bar | Trigger the first 5 tactical callouts (preserving any typed draft) |
+
+The table lists the defaults. The tray and dashboard show active bindings. Letters, digits and Space require a modifier. A conflict during reset leaves the saved appearance, filters and hotkeys intact.
+
+The glossary changes export is a version 1 JSON patch. Imports merge additions and updates by default. Removing built-in entries requires explicit confirmation. Legacy arrays still import as merges.
 
 > [!TIP]
 > **Streamer Mode ("Hide My Name")**: Because *Overwatch* assigns a random anonymous BattleTag, disable **Self-Echo Suppression** (or leave your display name blank) in **Overlay & Filters** to avoid rare accidental name collisions.
@@ -134,6 +138,7 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 | Area | Guarantee & Implementation Boundary |
 | :--- | :--- |
 | **Anti-Cheat Boundary** | Uses only standard Windows desktop APIs (BitBlt screen capture, read-only window metadata, external topmost windows, system clipboard). **Zero DLL injection, zero game memory reading, zero graphics API hooking, and zero simulated keyboard/mouse input.**<br>*Disclaimer: These describe how the tool operates; final compliance and enforcement decisions belong solely to the game operator.* |
+| **Transport and copy** | Remote endpoints require HTTPS. Only explicit localhost, 127.0.0.1 and [::1] loopback endpoints allow HTTP and bypass the proxy. Closing or clearing history cannot revoke a clipboard write once the clipboard thread reserves it. |
 | **Local vs. Remote Data** | Screenshots, capture coordinates, the 100-item in-memory match history, and parsed **player sender name fields** stay local (history is never written to disk and clears on reset or exit). In live game mode, unprefixed map/HUD text, damaged prefixes and ambiguous parenthetical lines (`Ambiguous`), system notices, and voice/ping wheel lines **never leave the machine or enter AI context**—even when the system filter checkbox is disabled. Incoming AI requests can optionally include up to 3 filtered message bodies from the same timeline within the last 60 seconds (enabled after privacy consent on fresh installs; existing users upgrading from prior versions keep single-message requests until opted in). Rejected AI outputs (prompt echoes, history echoes, etc.) are never shown or cached. Names typed inside the message body remain part of the body. |
 | **Credentials, Files & Registry** | API keys, custom API endpoints, and unreadable configuration backups are encrypted with current-user **Windows DPAPI** in `%AppData%\OWTranslator\config.json`. If a custom endpoint cannot be decrypted, AI dispatch is hard-blocked to prevent sending keys to the default endpoint. Glossary export blocks overwriting app-managed config/glossary files. Optional sign-in startup writes only to current-user `HKCU\...\Run` and reconciles on startup. Diagnostics record only redacted `Host`, allowlisted `Path`, `HTTP Status`, and elapsed milliseconds—**never chat text, context, query strings, keys, tokens, or cookies**. |
 | **Clipboard Privacy** | Replies, tactical callouts, and match history copies all carry Windows exclusion flags for clipboard history, cloud sync, and clipboard monitors (DWORD `0`), while remaining ready for manual `Ctrl+V` pasting. |
@@ -143,8 +148,9 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## Current Beta Status & Pending Sign-Offs
 
-Current release: **v0.2.1 (Beta)** (**1,045** automated tests passing; 15/15 negative release audit fixtures rejected). The latest hardening round addressed live-reported false-positive map/system/wheel translations, AI prompt-leakage and cache contamination, and duplicate re-translations across chat fade-out, post-match movement, channel color jitter, and Hangul consonant OCR jitter. The following items remain pending live sign-off (baseline details in the [Win11 Verification Report](docs/superpowers/verification/2026-12-10-win11-verification.md)):
+Current release: **v0.2.1 (Beta)** (**1,156** automated tests passing; 15/15 negative release audit fixtures rejected). The latest hardening round addressed live-reported false-positive map/system/wheel translations, AI prompt-leakage and cache contamination, and duplicate re-translations across chat fade-out, post-match movement, channel color jitter, and Hangul consonant OCR jitter. The following items remain pending live sign-off (baseline details in the [Win11 Verification Report](docs/superpowers/verification/2026-12-10-win11-verification.md)):
 
+- **Release blocked** by the [labeled replay results](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md). With only Simplified Chinese installed, WinOCR parsed 5/56 labels exactly at 1.5× and had a raw box P95 error of 71 px.
 - **OneOCR BBox Metric**: On the 56-item synthetic labeled replay at 1.5×, OneOCR scores **56/56** for channel and exact parsing, with zero missed, split, or extra lines. BBox P95 is `3.333 px` against the `≤ 1.5 px` target. Exact box-boundary conventions still need verification on independently annotated game frames.
 - **Pending Hardware Sign-Offs**: Extended live *Overwatch* match re-verification of the latest portable build and 60-second CPU/FPS benchmarks, unpackaged portable verification on target Windows 10 x64, real game-frame replay with all four Windows OCR language packs installed, mixed-DPI multi-monitor and real Chinese IME candidate-window interaction, cross-device clipboard sync, live Windows sign-in startup, and authorized live AI key connectivity.
 
@@ -155,7 +161,7 @@ Current release: **v0.2.1 (Beta)** (**1,045** automated tests passing; 15/15 neg
 Install the **.NET 10 SDK** on Windows x64 and run from the repository root:
 
 ```powershell
-# 1. Release build and full test suite (1,045 tests)
+# 1. Release build and full test suite (1,156 tests)
 dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 
