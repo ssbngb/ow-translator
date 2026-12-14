@@ -158,10 +158,10 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## 当前 Beta 验证状态与待签收项
 
-当前版本：**v0.3.0 (Beta)**
+当前版本：**v0.3.1 (Beta)**
 
-- **自动化测试与安全审计**：Release 零警告零错误；**1,241 / 1,241** 项自动化测试全部通过（零失败、零跳过），原生 Worker 冒烟 **10/10**（IPC P95 `1.37 ms`，OneOCR 端到端 P95 `99.0 ms`），**15/15** 发布安全负向夹具全部拒绝。详见 [2026-12-13 修复验收报告](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md) 与两轮源码审计报告（[维度 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [维度 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)）。
-- **《守望先锋》实机复测**：已完成两轮 50 项 + 11 项交叉复审加固及实机标点空格抖动/淡出灰条重现导致的重复翻译修复，最新便携包已通过实机复测。
+- **自动化测试与安全审计**：Release 零警告零错误；**1,262 / 1,262** 项自动化测试全部通过（零失败、零跳过），原生 Worker 冒烟 **10/10**，**15/15** 发布安全负向夹具全部拒绝。详见 [2026-12-13 修复验收报告](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md) 与两轮源码审计报告（[维度 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [维度 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)）。
+- **《守望先锋》实机复测**：已完成多轮源码审计加固、实机标点空格/淡出灰条去重，以及日服实机短东亚 ID 拉丁误读（如 `[てんい]` → `[Tht]`/`[Thl]`/`[Thti]`）二次隔离恢复、频道图标前缀兼容与全链路多重 OCR 抖动防重加固。
 - **双 OCR 标注回放实测（56 条合成四语标注）**：
   - **OneOCR 1.5×**：频道与精确解析均达 **56/56**（0 漏行 / 拆行 / 多余行），影子 InkBox P95 为 **`1.000 px`**（原始原生框 P95 为 `3.333 px`，待后续结合更多真实游戏画面标注统一几何口径）；
   - **Windows OCR 1.5×（默认运行缩放）**：跨语种包络子片段剪枝与括号单字母粘合后，拆行归零（行错 **`0/56`**）、频道 **`56/56`**，总精确解析提升至 **`41/56`**（默认三语 EN `13/14`、KO `11/14`、JA **`14/14`** 满贯）；
@@ -175,7 +175,7 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 在 Windows x64 安装 **.NET 10 SDK** 后，于仓库根目录执行：
 
 ```powershell
-# 1. Release 构建与全量测试（1,241 项）
+# 1. Release 构建与全量测试（1,262 项）
 dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 

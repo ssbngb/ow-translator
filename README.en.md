@@ -158,10 +158,10 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## Current Beta Verification Status
 
-Current release: **v0.3.0 (Beta)**
+Current release: **v0.3.1 (Beta)**
 
-- **Automated Tests & Release Audit**: Release builds with **0 warnings / 0 errors**; **1,241 / 1,241** automated tests passing (0 failed, 0 skipped), native Worker smoke **10/10** (IPC P95 `1.37 ms`, OneOCR E2E P95 `99.0 ms`), and **15/15** negative release audit fixtures rejected. See the [2026-12-13 Fix Verification Report](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md) and both audit reports ([Dimensions 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [Dimensions 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)).
-- **Live *Overwatch* Verification**: Completed 50 audit fixes + 11 independent cross-review fixes + live-captured punctuation-spacing / faded-gray replay deduplication fix; latest portable build verified in live *Overwatch* chat testing.
+- **Automated Tests & Release Audit**: Release builds with **0 warnings / 0 errors**; **1,262 / 1,262** automated tests passing (0 failed, 0 skipped), native Worker smoke **10/10**, and **15/15** negative release audit fixtures rejected. See the [2026-12-13 Fix Verification Report](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md) and both audit reports ([Dimensions 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [Dimensions 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)).
+- **Live *Overwatch* Verification**: Hardened across multi-round audits, live punctuation-spacing & faded-gray replay deduplication, and JP-server cross-script East Asian sender recovery (e.g. `[てんい]` misread as `[Tht]`/`[Thl]`/`[Thti]`), channel-badge prefix parsing, and full-pipeline multi-jitter deduplication.
 - **Dual-OCR Labeled Replay (56 synthetic 4-language labels)**:
   - **OneOCR 1.5×**: **56/56** channel and exact parsing (0 missed, split, or extra lines), shadow InkBox P95 = **`1.000 px`** (raw native box P95 = `3.333 px`; boundary conventions to be harmonized against annotated real game frames);
   - **Windows OCR 1.5× (default runtime scale)**: With enclosed cross-language sub-fragment pruning and bracketed single-ASCII join, split lines dropped to **`0/56`** (`0/56` row errors), channel reached **`56/56`**, and exact parsing rose to **`41/56`** (EN `13/14`, KO `11/14`, JA **`14/14`**);
@@ -175,7 +175,7 @@ Current release: **v0.3.0 (Beta)**
 Install the **.NET 10 SDK** on Windows x64 and run from the repository root:
 
 ```powershell
-# 1. Release build and full test suite (1,241 tests)
+# 1. Release build and full test suite (1,262 tests)
 dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 
