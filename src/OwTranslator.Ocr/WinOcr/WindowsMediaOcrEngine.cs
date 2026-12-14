@@ -13,6 +13,7 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
     private readonly TimeProvider clock;
     private readonly object sync = new();
     private bool busy;
+    private byte[]? scaledPixels;
     private string[] languagePriority;
     private bool pendingUpdate;
     private OcrEngineState state;
@@ -97,7 +98,11 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
             catch (OperationCanceledException) when (grace.IsCancellationRequested)
             {
                 if (!draining.IsCompleted)
-                    lock (sync) state = OcrEngineState.OcrEngineStalled;
+                    lock (sync)
+                    {
+                        state = OcrEngineState.OcrEngineStalled;
+                        scaledPixels = null;
+                    }
             }
             cancellationToken.ThrowIfCancellationRequested();
             throw new OcrFrameDroppedException("Windows OCR exceeded the frame deadline.");
@@ -144,20 +149,25 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
         cancellationToken.ThrowIfCancellationRequested();
         double limit = maxDimension / (double)Math.Max(frame.Width, frame.Height);
         double scale = Math.Min(scaleOverride == 0 ? 1.5 : scaleOverride, limit);
-        var image = OcrImagePreprocessor.Resize(frame, scale);
+        // WinRtOcrBackend synchronously copies pixels into a SoftwareBitmap before WinRT async starts,
+        // so the scaled buffer is never retained by an abandoned native call.
+        var image = backend is WinRtOcrBackend
+            ? OcrImagePreprocessor.ResizeInto(frame, scale, Interlocked.Exchange(ref scaledPixels, null))
+            : OcrImagePreprocessor.Resize(frame, scale);
         var fusion = new WindowsOcrLineFusion();
         for (int index = 0; index < Languages.Count; index++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var raw = await backend.RecognizeAsync(Languages[index], image, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            fusion.AddLanguage(Languages[index], index, NormalizeLines(raw, frame, image));
+            fusion.AddLanguage(Languages[index], index, NormalizeLines(raw, Languages[index], frame, image));
         }
+        if (backend is WinRtOcrBackend) Volatile.Write(ref scaledPixels, image.BgraData);
         return fusion.Result();
     }
 
-    private static IEnumerable<OcrLine> NormalizeLines(IReadOnlyList<WindowsOcrLine> lines, CaptureFrame frame,
-        ScaledOcrImage image)
+    private static IEnumerable<OcrLine> NormalizeLines(IReadOnlyList<WindowsOcrLine> lines, string language,
+        CaptureFrame frame, ScaledOcrImage image)
     {
         foreach (var line in lines)
         {
@@ -172,7 +182,11 @@ public sealed class WindowsMediaOcrEngine : IOcrEngine
                 union = union.IsEmpty ? box : new RectD(Math.Min(union.Left, box.Left), Math.Min(union.Top, box.Top),
                     Math.Max(union.Right, box.Right), Math.Max(union.Bottom, box.Bottom));
             }
-            if (!union.IsEmpty) yield return new OcrLine(line.Text.Trim(), union);
+            if (!union.IsEmpty)
+            {
+                string text = WindowsOcrTextNormalizer.Normalize(line, language);
+                if (!string.IsNullOrWhiteSpace(text)) yield return new OcrLine(text, union);
+            }
         }
     }
 }

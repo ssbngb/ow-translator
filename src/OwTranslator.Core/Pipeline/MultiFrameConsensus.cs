@@ -255,36 +255,108 @@ public sealed class MultiFrameConsensus
     private bool IsCurrent(CaptureFrame frame) =>
         frame.CaptureGeneration == generation && frame.TimelineEpoch == Timeline.TimelineEpoch;
 
-    private static ParsedMessage Confirm(ParsedMessage row, ParsedMessage earlier) =>
-        row.Channel == earlier.Channel ? row : row with
+    private static ParsedMessage Confirm(ParsedMessage row, ParsedMessage earlier)
+    {
+        string? sender = SelectConfirmedSender(row.SenderName, earlier.SenderName);
+        var channel = row.Channel == earlier.Channel
+            ? row.Channel
+            : row.Channel == ChatChannel.Unknown ? earlier.Channel
+            : row.Channel == ChatChannel.SystemAlert && earlier.Channel == ChatChannel.All ? earlier.Channel
+            : row.Channel;
+        bool sameChannel = row.Channel == earlier.Channel;
+        if (sameChannel && sender == row.SenderName) return row;
+        return row with
         {
-            Channel = row.Channel == ChatChannel.Unknown ? earlier.Channel : row.Channel,
-            IsAiContextEligible = false
+            SenderName = sender,
+            Channel = channel,
+            IsAiContextEligible = sameChannel && row.IsAiContextEligible
         };
+    }
+
+    private static string? SelectConfirmedSender(string? current, string? earlier)
+    {
+        if (current == earlier || string.IsNullOrEmpty(earlier)) return current;
+        if (string.IsNullOrEmpty(current)) return earlier;
+        int currentGarbage = CountSenderGarbage(current);
+        int earlierGarbage = CountSenderGarbage(earlier);
+        if (earlierGarbage != currentGarbage)
+            return earlierGarbage < currentGarbage ? earlier : current;
+        // When OCR oscillates between an East Asian sender name (e.g. "てんい") and an ASCII Latin
+        // misread ("Thl") at the same slot with the same body, prefer the East Asian reading.
+        bool currentEastAsian = OcrRowMatch.HasEastAsianScript(current);
+        bool earlierEastAsian = OcrRowMatch.HasEastAsianScript(earlier);
+        if (earlierEastAsian != currentEastAsian)
+            return earlierEastAsian ? earlier : current;
+        // Prefer the reading without phantom CJK OCR spaces (e.g. "てんい" over "てん い").
+        int currentExtraSpaces = current.Length - OcrRowMatch.NormalizeSender(current).Length;
+        int earlierExtraSpaces = earlier.Length - OcrRowMatch.NormalizeSender(earlier).Length;
+        return earlierExtraSpaces < currentExtraSpaces ? earlier : current;
+    }
+
+    private static int CountSenderGarbage(string text)
+    {
+        int count = 0;
+        foreach (var rune in text.EnumerateRunes())
+            if (rune.Value is '\\' or '`' or '{' or '}' or '|' or '§' or '¦' or '¬' or 0xFFFD)
+                count++;
+        return count;
+    }
+
+    private static bool AreChannelsCompatible(ParsedMessage a, ParsedMessage b) =>
+        a.Channel == b.Channel ||
+        OcrRowMatch.IsKnownPlayerChannelAndUnknown(a.Channel, b.Channel) ||
+        !a.PlayerRowAnchor.IsEmpty && !b.PlayerRowAnchor.IsEmpty &&
+        (a.Channel == ChatChannel.All && b.Channel == ChatChannel.SystemAlert ||
+         a.Channel == ChatChannel.SystemAlert && b.Channel == ChatChannel.All);
+
+    private static bool SameNormalizedSender(string? a, string? b)
+    {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        return string.Equals(OcrRowMatch.NormalizeSender(a), OcrRowMatch.NormalizeSender(b), StringComparison.OrdinalIgnoreCase);
+    }
 
     private int FindEvidence(ParsedMessage row, int start, IReadOnlyList<ParsedMessage> visible)
     {
-        int sameSlotMatch = -1, nearMatch = -1;
+        int sameSlotMatch = -1, nearMatch = -1, senderJitterMatch = -1;
         var key = new EvidenceKey(row.Body);
         for (int i = start; i < pending.Count; i++)
         {
             ParsedMessage earlier = pending[i].Evidence;
-            if (earlier.SenderName != row.SenderName || earlier.Status != row.Status) continue;
+            if (earlier.Status != row.Status) continue;
             var confirmed = pending[i].Confirmed;
+            bool sameSender = SameNormalizedSender(earlier.SenderName, row.SenderName) ||
+                confirmed != null && SameNormalizedSender(confirmed.SenderName, row.SenderName);
+            bool channelCompat = AreChannelsCompatible(earlier, row) ||
+                confirmed != null && AreChannelsCompatible(confirmed, row);
+            if (!sameSender)
+            {
+                if (senderJitterMatch < 0 &&
+                    earlier.SenderName != null && row.SenderName != null &&
+                    channelCompat &&
+                    (OcrRowMatch.SamePlayerSlot(earlier, row) || confirmed != null && OcrRowMatch.SamePlayerSlot(confirmed, row)) &&
+                    (string.Equals(pending[i].Key.Normalized, key.Normalized, StringComparison.OrdinalIgnoreCase) ||
+                     confirmed == null && pending[i].Key.Near(key)) &&
+                    visible.Count(other => string.Equals(OcrRowMatch.NormalizeForMatch(other.Body), key.Normalized, StringComparison.OrdinalIgnoreCase)) == 1 &&
+                    pending.Count(other => string.Equals(other.Key.Normalized, pending[i].Key.Normalized, StringComparison.OrdinalIgnoreCase)) == 1)
+                    senderJitterMatch = i;
+                continue;
+            }
             if (OcrRowMatch.Exact(earlier, row) || confirmed != null && OcrRowMatch.Exact(confirmed, row)) return i;
             if (earlier.Channel == row.Channel && confirmed == null && nearMatch < 0 &&
                 OcrRowMatch.SamePlayerSlot(earlier, row) && OcrRowMatch.SameHangulJamoSkeleton(earlier.Body, row.Body))
                 nearMatch = i;
-            if (sameSlotMatch < 0 && (OcrRowMatch.SamePlayerSlot(earlier, row) ||
-                OcrRowMatch.IsKnownPlayerChannelAndUnknown(earlier.Channel, row.Channel) &&
+            if (sameSlotMatch < 0 && channelCompat && (OcrRowMatch.SamePlayerSlot(earlier, row) ||
+                confirmed != null && OcrRowMatch.SamePlayerSlot(confirmed, row) ||
                 OcrRowMatch.SameHistorySlot(earlier, row) &&
-                visible.Count(other => OcrRowMatch.SameText(other, row)) == 1 &&
-                pending.Count(other => OcrRowMatch.SameText(other.Evidence, earlier)) == 1) &&
-                (earlier.Channel == row.Channel || OcrRowMatch.IsKnownPlayerChannelAndUnknown(earlier.Channel, row.Channel)) &&
-                pending[i].Key.Normalized == key.Normalized) sameSlotMatch = i;
+                visible.Count(other => SameNormalizedSender(other.SenderName, row.SenderName) &&
+                    string.Equals(OcrRowMatch.NormalizeForMatch(other.Body), key.Normalized, StringComparison.OrdinalIgnoreCase)) == 1 &&
+                pending.Count(other => SameNormalizedSender(other.Evidence.SenderName, earlier.SenderName) &&
+                    string.Equals(other.Key.Normalized, pending[i].Key.Normalized, StringComparison.OrdinalIgnoreCase)) == 1) &&
+                string.Equals(pending[i].Key.Normalized, key.Normalized, StringComparison.OrdinalIgnoreCase)) sameSlotMatch = i;
             if (earlier.Channel == row.Channel && confirmed == null && nearMatch < 0 &&
                 pending[i].Key.Near(key)) nearMatch = i;
         }
-        return sameSlotMatch >= 0 ? sameSlotMatch : nearMatch;
+        return sameSlotMatch >= 0 ? sameSlotMatch : nearMatch >= 0 ? nearMatch : senderJitterMatch;
     }
 }

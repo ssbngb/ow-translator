@@ -24,6 +24,7 @@ public sealed class PipelineCoordinator : IDisposable
     private readonly Action<CancellationTokenSource?> cancelAndDispose;
     private readonly MultiFrameConsensus consensus;
     private readonly AdaptivePatrolScheduler patrol = new();
+    private readonly SessionHealthTracker health = new();
     private readonly OverlayLineBuffer overlay;
     private readonly SortedList<(decimal Position, long Seq), TranslationHistoryEntry> history = new(HistoryCapacity);
     private readonly Queue<AiContextLine> aiContext = new(ContextCapacity);
@@ -61,8 +62,8 @@ public sealed class PipelineCoordinator : IDisposable
         public void Dispose()
         {
             DeadlineRegistration.Unregister();
-            Deadline.Dispose();
             Linked.Dispose();
+            Deadline.Dispose();
         }
     }
 
@@ -83,6 +84,7 @@ public sealed class PipelineCoordinator : IDisposable
     public IReadOnlyList<ChatMessage> Messages { get { lock (sync) return consensus.Timeline.Messages; } }
     public IReadOnlyList<ChatMessage> Visible { get { lock (sync) return overlay.Visible; } }
     public IReadOnlyList<TranslationHistoryEntry> History { get { lock (sync) return history.Values.ToArray(); } }
+    public SessionHealthTracker Health => health;
     public CancellationToken ActiveEpochToken { get { lock (sync) return epochCts.Token; } }
     public void SetMaxVisibleLines(int count) => overlay.SetCapacity(count);
     public void RecordCopiedReply(string text, long copiedAtMs) => RecordCopiedReply(TimelineEpoch, text, copiedAtMs);
@@ -282,7 +284,8 @@ public sealed class PipelineCoordinator : IDisposable
                 while (aiContext.TryPeek(out var old) && NowMs - old.ObservedAtMs >= ContextAgeMs)
                     aiContext.Dequeue();
                 context = aiContext.ToArray();
-                if (message.MayUseAsContext && policy.Config.Filters.IsChannelEnabled(message.Channel) &&
+                if (message.MayUseAsContext && !message.RecoveredPosition.HasValue &&
+                    policy.Config.Filters.IsChannelEnabled(message.Channel) &&
                     (message.Status is MessageStatus.Pending or MessageStatus.SkippedLocal) &&
                     message.Body.Length <= ContextBodyLimit && NowMs - message.FirstObservedAtMs < ContextAgeMs)
                 {
@@ -306,21 +309,42 @@ public sealed class PipelineCoordinator : IDisposable
             {
                 var expired = message with { Status = MessageStatus.Expired };
                 consensus.Timeline.SetTerminalMessage(expired);
+                health.RecordQueueDropOrExpire();
                 scheduled.Add(new(commit, Task.FromResult(expired)));
                 continue;
             }
             var request = new TranslationRequest(message.Body, message.SourceLang, target, TranslationDirection.Incoming,
                 policy.Generation, message.TimelineEpoch, CaptureGeneration) { PrimarySourceLang = message.PrimaryLanguage };
-            var job = new Job(message, request, context, maxAgeMs, TimeSpan.FromMilliseconds(remaining), clock, epochCts.Token);
-            if (translator is HybridTranslator hybrid && hybrid.TryResolveLocal(request, out string direct))
+            long fastContextCutoff = NowMs - ContextAgeMs;
+            ImmutableArray<AiContextLine> fastContext = context.Length == 0 ? [] :
+                [.. context.Where(row => row.ObservedAtMs > fastContextCutoff)];
+            if (translator is HybridTranslator hybrid)
             {
-                unfinished.Add(job);
-                scheduled.Add(new(commit, job.Finished.Task));
-                if (!gate.TryAccept(request.PolicyGeneration, request.TimelineEpoch,
-                    () => Finish(job, RemainingMs(message, maxAgeMs) > 0 ? MessageStatus.Translated : MessageStatus.Expired, direct)))
-                    Finish(job, MessageStatus.Cancelled);
-                continue;
+                bool resolvedLocally = false;
+                ChatMessage resolved = message with { Status = MessageStatus.Cancelled };
+                bool accepted = gate.TryAccept(request.PolicyGeneration, request.TimelineEpoch, () =>
+                {
+                    if (!hybrid.TryResolveLocalWithConfig(request with { AiContext = fastContext }, policy.Config, out string direct, out _))
+                        return;
+                    resolvedLocally = true;
+                    var fastStatus = RemainingMs(message, maxAgeMs) > 0 ? MessageStatus.Translated : MessageStatus.Expired;
+                    if (fastStatus == MessageStatus.Translated) health.RecordLocalFastHit();
+                    else health.RecordQueueDropOrExpire();
+                    resolved = RecordTerminal(message, fastStatus, fastStatus == MessageStatus.Translated ? direct : null);
+                });
+                if (!accepted)
+                {
+                    resolved = RecordTerminal(message, MessageStatus.Cancelled, null);
+                    scheduled.Add(new(commit, Task.FromResult(resolved)));
+                    continue;
+                }
+                if (resolvedLocally)
+                {
+                    scheduled.Add(new(commit, Task.FromResult(resolved)));
+                    continue;
+                }
             }
+            var job = new Job(message, request, context, maxAgeMs, TimeSpan.FromMilliseconds(remaining), clock, epochCts.Token);
             if (waiting.Count == MaxQueue)
             {
                 preferNewest = true;
@@ -414,6 +438,11 @@ public sealed class PipelineCoordinator : IDisposable
                             {
                                 long elapsed = Math.Max(0, NowMs - start);
                                 recentServiceMs = recentServiceMs == 0 ? elapsed : (recentServiceMs * 3 + elapsed) / 4;
+                                health.RecordRemoteTranslated();
+                            }
+                            else if (status == MessageStatus.Translated)
+                            {
+                                health.RecordLocalFastHit();
                             }
                             Finish(job, status, translated?.Text);
                         }
@@ -437,7 +466,16 @@ public sealed class PipelineCoordinator : IDisposable
             job.Node = null;
             if (waiting.Count == 0) overloaded = preferNewest = false;
         }
-        var terminal = job.Message with { Status = status, TranslatedText = status == MessageStatus.Translated ? text : null };
+        if (status is MessageStatus.Expired or MessageStatus.DroppedBackpressure)
+            health.RecordQueueDropOrExpire();
+        var terminal = RecordTerminal(job.Message, status, text);
+        job.Finished.TrySetResult(terminal);
+        if (!job.Running) job.Dispose();
+    }
+
+    private ChatMessage RecordTerminal(ChatMessage message, MessageStatus status, string? text)
+    {
+        var terminal = message with { Status = status, TranslatedText = status == MessageStatus.Translated ? text : null };
         consensus.Timeline.SetTerminalMessage(terminal);
         if (status == MessageStatus.Translated)
         {
@@ -448,8 +486,7 @@ public sealed class PipelineCoordinator : IDisposable
                 history.Add(terminal.DisplayOrder, new(terminal, clock.GetLocalNow().AddMilliseconds(terminal.FirstObservedAtMs - NowMs)));
             }
         }
-        job.Finished.TrySetResult(terminal);
-        if (!job.Running) job.Dispose();
+        return terminal;
     }
 
     private static void CancelAndDispose(CancellationTokenSource? source)

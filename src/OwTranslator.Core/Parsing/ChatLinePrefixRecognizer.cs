@@ -22,7 +22,7 @@ public static partial class ChatLinePrefixRecognizer
         "System", "系统", "系統", "시스템", "システム"
     };
 
-    private const string BracketedName = @"^[\[［(（](?<name>[^\[\]［］()（）\r\n]+)[\]］)）]\s*";
+    private const string BracketedName = @"^[\[［【(（](?<name>[^\[\]［］【】()（）\r\n]+)[\]］】)）]\s*";
     private const string HeroSuffix = @"[（(](?<hero>[^()（）\r\n]+)[）)]\s*[:：]";
 
     [GeneratedRegex(BracketedName + HeroSuffix)]
@@ -67,7 +67,7 @@ public static partial class ChatLinePrefixRecognizer
     [GeneratedRegex(BracketedName + @"[:：]")]
     private static partial Regex Player();
 
-    [GeneratedRegex(@"^[\]］)）]\s*[:：]\s*(?=\S)")]
+    [GeneratedRegex(@"^[\]］】)）]\s*[:：]\s*(?=\S)")]
     private static partial Regex StrongResidual();
 
     [GeneratedRegex(@"^[:：]\s+(?=\S)")]
@@ -85,18 +85,40 @@ public static partial class ChatLinePrefixRecognizer
     [GeneratedRegex(@"^[0-9０-９]{1,2}[:：][0-9０-９]{1,2}(?:$|[^\S\r\n]+[^\s:：])")]
     private static partial Regex TimeOrScore();
 
-    public static ChatLinePrefix Recognize(string text)
+    /// <summary>
+    /// Returns the index of an opening chat prefix bracket, skipping at most one leading channel-badge glyph
+    /// read by OCR right before '[' / '［' / '【' (e.g. "※[てんい]:", "i[てんい]:", "• [Kim]:").
+    /// Returns -1 when no opening bracket is present at the start.
+    /// </summary>
+    public static int FindLeadingBracketStart(string text)
     {
-        text = text.Trim();
+        int i = 0;
+        while (i < text.Length && char.IsWhiteSpace(text[i])) i++;
+        if (i >= text.Length) return -1;
+        if (text[i] is '[' or '［' or '【' or '(' or '（') return i;
+        if (!System.Text.Rune.TryGetRuneAt(text, i, out var first)) return -1;
+        if (first.Value is ']' or '］' or '】' or ')' or '）' or ':' or '：' or '"' or '\'' or '“' or '”' or '‘' or '’')
+            return -1;
+        int next = i + first.Utf16SequenceLength;
+        if (next >= text.Length) return -1;
+        if (text[next] is '[' or '［' or '【') return next;
+        if (!System.Text.Rune.IsLetterOrDigit(first))
+        {
+            while (next < text.Length && char.IsWhiteSpace(text[next])) next++;
+            if (next < text.Length && text[next] is '[' or '［' or '【') return next;
+        }
+        return -1;
+    }
+
+    private static ChatLinePrefix? TryRecognizeBracketed(string text)
+    {
         var match = VoiceWheel().Match(text);
         if (match.Success)
         {
             string name = match.Groups["name"].Value.Trim();
             string hero = match.Groups["hero"].Value.Trim();
             if (name.Length > 0 && !SystemNames.Contains(name) && HeroNames.Contains(hero))
-            {
                 return new(ChatLinePrefixKind.VoiceWheel, $"{name} ({hero})", text[match.Length..].TrimStart());
-            }
         }
 
         match = Player().Match(text);
@@ -107,6 +129,17 @@ public static partial class ChatLinePrefixRecognizer
             if (SystemNames.Contains(name)) return new(ChatLinePrefixKind.System, null, body);
             if (name.Length > 0) return new(ChatLinePrefixKind.Player, name, body);
         }
+
+        return null;
+    }
+
+    public static ChatLinePrefix Recognize(string text)
+    {
+        text = text.Trim();
+        if (TryRecognizeBracketed(text) is { } direct) return direct;
+        int bracketStart = FindLeadingBracketStart(text);
+        if (bracketStart > 0 && TryRecognizeBracketed(text[bracketStart..]) is { } afterIcon)
+            return afterIcon;
 
         if (RecognizeWheelVariant(text) is { } wheel) return wheel;
 
@@ -120,7 +153,7 @@ public static partial class ChatLinePrefixRecognizer
         if (MissingBrackets().IsMatch(text) && !TimeOrScore().IsMatch(text))
             return new(ChatLinePrefixKind.Ambiguous, null, text);
 
-        match = StrongResidual().Match(text);
+        var match = StrongResidual().Match(text);
         if (match.Success) return new(ChatLinePrefixKind.StrongResidual, null, text[match.Length..],
             IsParenthesisResidual: text[0] is ')' or '）');
 

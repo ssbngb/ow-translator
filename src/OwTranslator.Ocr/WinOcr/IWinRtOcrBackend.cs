@@ -3,7 +3,7 @@ using OwTranslator.Ocr.Imaging;
 
 namespace OwTranslator.Ocr.WinOcr;
 
-public sealed record WindowsOcrLine(string Text, IReadOnlyList<RectD> WordBounds);
+public sealed record WindowsOcrLine(string Text, IReadOnlyList<RectD> WordBounds, IReadOnlyList<string>? WordTexts = null);
 
 public interface IWinRtOcrBackend
 {

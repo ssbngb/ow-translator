@@ -12,6 +12,20 @@ internal sealed class FallbackFreeTranslator(PolicyGate gate, TimeProvider clock
         config.EnableGoogleFallback || config.Proxy.Mode != ProxyMode.Direct
             ? [Primary, memory, google] : [Primary, memory];
 
+    internal bool TryFindCachedFast(TranslationRequest request, AppConfig config, GlossaryEngine glossary,
+        out string text, out ProviderId provider)
+    {
+        foreach (var service in Services(config))
+            if (session.TryFindCachedFast(service, request, config, glossary, out text))
+            {
+                provider = service.Id;
+                return true;
+            }
+        text = "";
+        provider = default;
+        return false;
+    }
+
     internal TranslationResult? FindCached(TranslationRequest request, AppConfig config,
         GlossaryEngine glossary, TranslationBudget budget, CancellationToken ct)
     {

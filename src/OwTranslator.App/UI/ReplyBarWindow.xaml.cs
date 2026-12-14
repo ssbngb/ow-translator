@@ -45,7 +45,8 @@ public partial class ReplyBarWindow : Window
         this.layoutProvider = layoutProvider;
         InitializeComponent();
         TextCompositionManager.AddPreviewTextInputStartHandler(InputBox, (_, _) => composingText = true);
-        TextCompositionManager.AddPreviewTextInputUpdateHandler(InputBox, (_, _) => composingText = true);
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(InputBox,
+            (_, e) => composingText = !string.IsNullOrEmpty(e.TextComposition.CompositionText));
         TextCompositionManager.AddPreviewTextInputHandler(InputBox, (_, _) => composingText = false);
         InputBox.LostKeyboardFocus += (_, _) => composingText = false;
         InputBox.CommandBindings.Add(new CommandBinding(ApplicationCommands.Copy, BlockDirectClipboard, BlockDirectClipboard));
@@ -251,6 +252,7 @@ public partial class ReplyBarWindow : Window
             case ReplyBarState.ClipboardFailed:
                 StatusText.Foreground = (Brush)FindResource("BannerDemoTextBrush");
                 StatusText.Text = $"待复制 ({ShortLang(snapshot.PendingTarget ?? snapshot.AutoTarget)}) · {snapshot.RetryText}";
+                if (!InputBox.IsKeyboardFocusWithin) InputBox.Focus();
                 break;
         }
     }

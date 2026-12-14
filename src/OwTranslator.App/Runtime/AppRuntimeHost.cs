@@ -30,6 +30,7 @@ public sealed class AppRuntimeHost : IDisposable
     private readonly OcrRuntimeManager engines;
     private readonly OcrPatrol patrol;
     private readonly IScreenCapturer capturer;
+    private readonly IDisposable? ownedCapturer;
     private readonly IGameWindowLocator games;
     private readonly WindowsMediaOcrEngine windows;
     private readonly Win32ReplyClipboard? ownedClipboard;
@@ -45,6 +46,7 @@ public sealed class AppRuntimeHost : IDisposable
     private AppConfig config;
     private bool autoMonitoringConfigured;
     private ProviderHealth health = new();
+    private int? lastObservedWorkerPid;
     private RuntimeStatusSnapshot? publishedStatus;
     private IReadOnlyList<ChatMessage> visible = [];
     private bool disposed, manuallyPaused, calibrating, replyVisible, replyOverlap, redetecting;
@@ -109,7 +111,13 @@ public sealed class AppRuntimeHost : IDisposable
         {
             if (source != null) shutdown.Track(CancelCaptureAsync(source));
         });
-        this.capturer = capturer ?? new BitBltScreenCapturer(new Win32WindowMonitor(), clock);
+        if (capturer == null)
+        {
+            var created = new BitBltScreenCapturer(new Win32WindowMonitor(), clock);
+            this.capturer = created;
+            ownedCapturer = created;
+        }
+        else this.capturer = capturer;
         this.windows = windows ?? new WindowsMediaOcrEngine(config.OcrLanguagePriority);
         string appExe = Path.Combine(AppContext.BaseDirectory, "OwTranslator.App.exe");
         var runtimeLocator = new OneOcrRuntimeLocator();
@@ -138,6 +146,11 @@ public sealed class AppRuntimeHost : IDisposable
     public RuntimeStatusSnapshot Status { get { lock (sync) return BuildStatus(); } }
     public IReadOnlyList<ChatMessage> VisibleLines { get { lock (sync) return visible; } }
     public IReadOnlyList<TranslationHistoryEntry> History => pipeline.History;
+    public SessionHealthSnapshot ReadHealthSnapshot()
+    {
+        var (workingSetMiB, gdi, user) = ProcessResourceProbe.ReadCurrent();
+        return pipeline.Health.Snapshot(workingSetMiB, gdi, user);
+    }
     public PhysicalRect? CurrentCaptureRect { get { lock (sync) return observedRect; } }
     public string? SuggestedDisplayName { get { lock (sync) return suggestedName; } }
     public DetectedLanguage LastSpeakerLanguage { get { lock (sync) return lastLanguage; } }
@@ -361,6 +374,10 @@ public sealed class AppRuntimeHost : IDisposable
                 try { shutdown.Track(Task.Run(() => ObserveAsync(engine, selection, permit, epoch))); }
                 catch { monitoring.Release(engine); throw; }
             }
+            else if (engine == null || engine.State != OcrEngineState.Ready)
+            {
+                foreach (var commit in pipeline.CheckConsensusDeadline()) AcceptCommit(commit);
+            }
             PublishStatus();
         }
         catch (Exception e) when (e is Win32Exception or InvalidOperationException or OverflowException or IOException)
@@ -557,6 +574,19 @@ public sealed class AppRuntimeHost : IDisposable
                 if (recalibrationReason == CaptureStatus.InvalidSelection) recalibrationReason = null;
                 pipeline.InvalidateCaptureGeneration();
             }
+            PublishStatus();
+        }
+    }
+
+    public void NotifySystemResumed()
+    {
+        lock (sync)
+        {
+            if (disposed) return;
+            capturer.NotifyDisplayChanged();
+            desktopFailureAt = null;
+            if (captureBlock == CaptureStatus.DesktopUnavailable) captureBlock = null;
+            pipeline.InvalidateCaptureGeneration();
             PublishStatus();
         }
     }
@@ -759,6 +789,7 @@ public sealed class AppRuntimeHost : IDisposable
                 EnsureOpen();
                 previous = worker;
                 worker = candidate;
+                lastObservedWorkerPid = worker.WorkerProcessId;
                 engines.ReplaceOneOcr(worker);
                 state = worker.State;
                 candidate = null;
@@ -798,6 +829,23 @@ public sealed class AppRuntimeHost : IDisposable
     { lock (settingsWrites) { lock (sync) EnsureOpen(); glossary.RestoreDefaults(); } }
     public bool RestoreGlossaryEntry(GlossaryEntry entry)
     { lock (settingsWrites) { lock (sync) EnsureOpen(); return glossary.RestoreDefaultEntry(entry.Source, entry.SourceLang, entry.TargetLang); } }
+    public int ExportQuickCallouts(string path)
+    {
+        lock (settingsWrites)
+        {
+            AppConfig current;
+            lock (sync) { EnsureOpen(); current = config; }
+            return QuickCalloutStore.Export(path, current.QuickCallouts, [store.FilePath, glossary.FilePath], ocrCacheDirectory);
+        }
+    }
+    public System.Collections.Immutable.ImmutableArray<string> ImportQuickCallouts(string path)
+    {
+        var imported = QuickCalloutStore.Import(path);
+        UpdateConfig(current => current with { QuickCallouts = imported });
+        return imported;
+    }
+    public void RestoreDefaultQuickCallouts() =>
+        UpdateConfig(current => current with { QuickCallouts = AppConfig.DefaultQuickCallouts });
     public IReadOnlyList<string> GetInstalledWindowsOcrLanguages() => windows.AvailableLanguages;
     public void RefreshWindowsOcrLanguages()
     {
@@ -807,6 +855,12 @@ public sealed class AppRuntimeHost : IDisposable
 
     private RuntimeStatusSnapshot BuildStatus()
     {
+        if (worker.WorkerProcessId is int pid)
+        {
+            if (lastObservedWorkerPid is int prev && prev != pid)
+                pipeline.Health.RecordWorkerRestart();
+            lastObservedWorkerPid = pid;
+        }
         var active = engines.ActiveEngine;
         var block = transientBlock ?? captureBlock;
         bool paused = manuallyPaused || recalibrationReason.HasValue;
@@ -861,6 +915,7 @@ public sealed class AppRuntimeHost : IDisposable
         translator.ProviderObserved -= OnProviderObserved;
         ReplyBar.Dispose();
         ownedClipboard?.Dispose();
+        ownedCapturer?.Dispose();
         pipeline.Dispose();
         OcrShutdown = FinishOcrShutdownAsync(ownedWorker, cancellation);
         policy.Dispose();

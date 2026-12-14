@@ -343,4 +343,374 @@ public sealed class WindowsMediaOcrTests
         manager.Mode = OcrEngineMode.OneOcr;
         Assert.Single(await manager.RecognizeSelectedAsync(one, Frame(), 0, default));
     }
+
+    [Fact]
+    public async Task WinRtNormalizesArtificialCjkAndBracketSpacesWhilePreservingGenuineGaps()
+    {
+        var backend = new Backend("en-US", "ko-KR", "ja-JP");
+        backend.Read = (tag, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>(tag switch
+        {
+            "ja-JP" =>
+            [
+                // Artificial spaces between Japanese words and split sender "[M ei] :"
+                new("[ M ei ] : タ ン ク 差",
+                    [new(0, 0, 4, 20), new(5, 0, 16, 20), new(18, 4, 30, 20), new(31, 0, 35, 20), new(36, 2, 39, 20),
+                     new(48, 0, 62, 20), new(64, 0, 78, 20), new(80, 0, 94, 20), new(96, 0, 114, 20)],
+                    ["[", "M", "ei", "]", ":", "タ", "ン", "ク", "差"]),
+                // Tight Latin+Kana boundary ("Anaを守って", gap = 2px = 0.10 * height)
+                new("[Luna]: Ana を 守 っ て",
+                    [new(0, 30, 45, 50), new(52, 30, 82, 50), new(84, 30, 98, 50), new(100, 30, 116, 50),
+                     new(118, 34, 130, 50), new(132, 30, 148, 50)],
+                    ["[Luna]:", "Ana", "を", "守", "っ", "て"]),
+                // Wide intentional Latin+Han space ("Ana 在右侧", gap = 8px = 0.40 * height)
+                new("[Ana]: Ana 在 右 侧",
+                    [new(0, 60, 40, 80), new(48, 60, 78, 80), new(86, 60, 102, 80), new(104, 60, 120, 80),
+                     new(122, 60, 138, 80)],
+                    ["[Ana]:", "Ana", "在", "右", "侧"])
+            ],
+            "ko-KR" =>
+            [
+                // Genuine Korean word spaces must never be collapsed
+                new("[Genji]: 힐 좀 주세요",
+                    [new(0, 90, 55, 110), new(64, 90, 80, 110), new(88, 90, 104, 110), new(112, 90, 160, 110)],
+                    ["[Genji]:", "힐", "좀", "주세요"])
+            ],
+            _ => []
+        });
+        var engine = new WindowsMediaOcrEngine(["en-US", "ko-KR", "ja-JP"], backend);
+        var lines = await engine.RecognizeAsync(Frame(200, 130), 1);
+        Assert.Equal([
+            "[Mei]: タンク差",
+            "[Luna]: Anaを守って",
+            "[Ana]: Ana 在右侧",
+            "[Genji]: 힐 좀 주세요"
+        ], lines.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task FallbackCjkNormalizationCollapsesJapaneseSpacesWithoutTouchingKoreanOrEnglish()
+    {
+        var backend = new Backend("en-US", "ko-KR", "ja-JP");
+        backend.Read = (tag, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>(tag switch
+        {
+            "ja-JP" => [new("[Ana]: 回 復", [new(0, 0, 80, 20)])],
+            "ko-KR" => [new("[Genji]: 힐 좀 주세요", [new(0, 30, 140, 50)])],
+            "en-US" => [new("[Mercy]: I need healing", [new(0, 60, 160, 80)])],
+            _ => []
+        });
+        var engine = new WindowsMediaOcrEngine(["en-US", "ko-KR", "ja-JP"], backend);
+        var lines = await engine.RecognizeAsync(Frame(200, 100), 1);
+        Assert.Equal(["[Ana]: 回復", "[Genji]: 힐 좀 주세요", "[Mercy]: I need healing"], lines.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task JapaneseMisreadOfHangulCannotOutscoreKoreanOrSpawnDuplicateFragmentCluster()
+    {
+        var backend = new Backend("en-US", "ko-KR", "ja-JP");
+        backend.Read = (tag, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>(tag switch
+        {
+            "en-US" => [new("[Genji]: ???", [new(10, 0, 120, 20)])],
+            "ko-KR" =>
+            [
+                new("[Genji]: 힐 좀 주세요", [new(10, 0, 200, 20)]),
+                new("[Genji]: 화물 밀어요", [new(10, 30, 200, 50)])
+            ],
+            "ja-JP" =>
+            [
+                // Misreads Hangul as kanji+kana+Latin fragments on the same rows
+                new("[Gen. 」 i]: 己 ロ 丁", [new(10, 0, 110, 20)]),
+                new("司 丕 入 刈 豆", [new(120, 0, 200, 20)]),
+                new("[Genji]: 留 OI 豆", [new(10, 30, 190, 50)])
+            ],
+            _ => []
+        });
+        var engine = new WindowsMediaOcrEngine(["en-US", "ko-KR", "ja-JP"], backend);
+        var lines = await engine.RecognizeAsync(Frame(220, 80), 1);
+        Assert.Equal(["[Genji]: 힐 좀 주세요", "[Genji]: 화물 밀어요"], lines.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task KoreanCrossScriptMisreadsCannotStealJapaneseOrEnglishLines()
+    {
+        var backend = new Backend("en-US", "ko-KR", "ja-JP");
+        backend.Read = (tag, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>(tag switch
+        {
+            "en-US" =>
+            [
+                new("[Nova]: Group up on point", [new(10, 0, 220, 20)]),
+                new("[Ana]: ??", [new(10, 30, 120, 50)]),
+                new("[Mei]: ??", [new(10, 60, 120, 80)]),
+                new("[Mercy]: ??", [new(10, 90, 120, 110)]),
+                new("[Ana]: ??", [new(10, 120, 120, 140)]),
+                new("[Nova]: Ana ???", [new(10, 150, 180, 170)])
+            ],
+            "ko-KR" =>
+            [
+                // ko-KR misreads English "on" as Hangul "이가"
+                new("[Nova]: Group up 이가 point", [new(10, 0, 220, 20)]),
+                // ko-KR misreads Japanese kanji+kana as Hanja+Hangul+garbage salad
+                new("[Ana]: 高台춘取/) 5", [new(10, 30, 180, 50)]),
+                new("[Mei]: 口- 卜수춘押", [new(10, 60, 180, 80)]),
+                new("[Mercy]: 룻`/수2力§後/)", [new(10, 90, 180, 110)]),
+                new("[Ana]: 味方춘f寺o(", [new(10, 120, 180, 140)]),
+                // Genuine Korean with an English hero name must still win
+                new("[Nova]: Ana 뒤에 있어", [new(10, 150, 180, 170)])
+            ],
+            "ja-JP" =>
+            [
+                new("[Nova]: Group up on point", [new(10, 0, 220, 20)]),
+                new("[Ana]: 高台を取ろう", [new(10, 30, 180, 50)]),
+                new("[Mei]: ペイロードを押して", [new(10, 60, 180, 80)]),
+                new("[Mercy]: ゲンジが後ろ", [new(10, 90, 180, 110)]),
+                new("[Ana]: 味方を待って", [new(10, 120, 180, 140)]),
+                new("[Nova]: Ana 留 OI", [new(10, 150, 180, 170)])
+            ],
+            _ => []
+        });
+        var engine = new WindowsMediaOcrEngine(["en-US", "ko-KR", "ja-JP"], backend);
+        var lines = await engine.RecognizeAsync(Frame(240, 190), 1);
+        Assert.Equal([
+            "[Nova]: Group up on point",
+            "[Ana]: 高台を取ろう",
+            "[Mei]: ペイロードを押して",
+            "[Mercy]: ゲンジが後ろ",
+            "[Ana]: 味方を待って",
+            "[Nova]: Ana 뒤에 있어"
+        ], lines.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task WinRtNormalizerHandlesYuGothicKerningAndNeverGluesMultiLetterEnglishWords()
+    {
+        var backend = new Backend("ja-JP");
+        backend.Read = (_, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>([
+            // Yu Gothic Latin->Kana gap ~0.24 * height should stay tight ("Anaを守って")
+            new("[Mei]: Ana を 守 っ て",
+                [new(0, 0, 45, 20), new(53, 0, 83, 20), new(87.8, 0, 102, 20), new(106.8, 0, 122, 20),
+                 new(127.2, 4, 139, 20), new(143, 0, 159, 20)],
+                ["[Mei]:", "Ana", "を", "守", "っ", "て"]),
+            // YaHei intentional Latin->Han space ~0.37 * height should keep a space ("Ana 在右侧")
+            new("[Kite]: Ana 在 右 侧",
+                [new(0, 30, 48, 50), new(56, 30, 86, 50), new(93.4, 30, 110, 50), new(112, 30, 128, 50),
+                 new(130, 30, 146, 50)],
+                ["[Kite]:", "Ana", "在", "右", "侧"]),
+            // Two multi-letter English words with tight gap in ja-JP pass must NOT be glued ("Tracer left")
+            new("[Nova]: Tracer left flank",
+                [new(0, 60, 50, 80), new(58, 60, 106, 80), new(108.5, 60, 134, 80), new(141, 60, 180, 80)],
+                ["[Nova]:", "Tracer", "left", "flank"])
+        ]);
+        var engine = new WindowsMediaOcrEngine(["ja-JP"], backend);
+        var lines = await engine.RecognizeAsync(Frame(220, 100), 1);
+        Assert.Equal([
+            "[Mei]: Anaを守って",
+            "[Kite]: Ana 在右侧",
+            "[Nova]: Tracer left flank"
+        ], lines.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task CrossLanguageFullLinePrunesEnclosedLosingSubFragment()
+    {
+        var backend = new Backend("en-US", "ko-KR", "ja-JP");
+        backend.Read = (tag, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>(tag switch
+        {
+            // en-US splits a Korean row into an inner stray fragment plus a partial line.
+            "en-US" =>
+            [
+                new("61", [new(88, 10, 105, 22)]),
+                new("[Genji]: a", [new(15, 4, 163, 30)])
+            ],
+            // ko-KR recognizes the full line covering both boxes.
+            "ko-KR" =>
+            [
+                new("[Genji]: 힐 좀 주세요", [new(15, 4, 205, 30)])
+            ],
+            // ja-JP upgrades the orphaned inner fragment with kanji noise inside the ko-KR bounds.
+            "ja-JP" =>
+            [
+                new("司 丕 入刈豆", [new(88, 8, 205, 29)]),
+                new("[Gen.」 i]: 己 ロ 丁", [new(15, 4, 163, 30)])
+            ],
+            _ => []
+        });
+        var engine = new WindowsMediaOcrEngine(["en-US", "ko-KR", "ja-JP"], backend);
+        var lines = await engine.RecognizeAsync(Frame(240, 48), 1);
+        Assert.Equal(["[Genji]: 힐 좀 주세요"], lines.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task NormalizerJoinsBracketedSingleAsciiLetterFragmentInCjkPass()
+    {
+        var backend = new Backend("ja-JP");
+        backend.Read = (_, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>([
+            // WinRT ja-JP at 1.5x splits "[Mei]:" into "[M" + "ei]" + ":" with gapRatio = 5/33 = 0.1515.
+            new("[M ei] : 左 か ら 行 こ う",
+                [new(40, 4, 78, 37), new(83, 4, 119, 37), new(126, 12, 130, 29),
+                 new(144, 6, 175, 35), new(180, 8, 209, 35), new(218, 6, 241, 35),
+                 new(248, 4, 279, 36), new(286, 10, 309, 34), new(322, 6, 341, 35)],
+                ["[M", "ei]", ":", "左", "か", "ら", "行", "こ", "う"]),
+            // Two multi-letter bracketed words with an intentional space must still stay separated.
+            new("[Team Lead]: 集合",
+                [new(10, 50, 70, 80), new(81, 50, 140, 80), new(144, 58, 148, 75),
+                 new(160, 52, 190, 80), new(194, 52, 224, 80)],
+                ["[Team", "Lead]", ":", "集", "合"])
+        ]);
+        var engine = new WindowsMediaOcrEngine(["ja-JP"], backend);
+        var lines = await engine.RecognizeAsync(Frame(360, 100), 1);
+        Assert.Equal([
+            "[Mei]: 左から行こう",
+            "[Team Lead]: 集合"
+        ], lines.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task WinRtNormalizerPreservesSpacesAroundAsciiEmoticonsAndAfterChatPrefix()
+    {
+        var backend = new Backend("en-US", "ja-JP");
+        backend.Read = (tag, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>(tag switch
+        {
+            "en-US" =>
+            [
+                // Chat prefix followed directly by an emoticon must keep the space after `]:`
+                new("[Ana]: :)",
+                    [new(0, 0, 48, 20), new(56, 0, 72, 20)],
+                    ["[Ana]:", ":)"]),
+                // Emoticons starting with `:` or ending with `(` must not glue onto adjacent words
+                new("[Nova]: good :)",
+                    [new(0, 30, 54, 50), new(62, 30, 100, 50), new(108, 30, 124, 50)],
+                    ["[Nova]:", "good", ":)"]),
+                new("[Nova]: :( rip",
+                    [new(0, 60, 54, 80), new(62, 60, 78, 80), new(86, 60, 114, 80)],
+                    ["[Nova]:", ":(", "rip"]),
+                new("[Mei]: gg :D",
+                    [new(0, 90, 48, 110), new(56, 90, 78, 110), new(86, 90, 106, 110)],
+                    ["[Mei]:", "gg", ":D"]),
+                // Real parentheses still stay tight around enclosed text
+                new("[Mei]: ( team ) push",
+                    [new(0, 120, 48, 140), new(56, 120, 62, 140), new(66, 120, 102, 140), new(106, 120, 112, 140), new(120, 120, 158, 140)],
+                    ["[Mei]:", "(", "team", ")", "push"])
+            ],
+            "ja-JP" =>
+            [
+                // Fallback path without word texts must also preserve spaces for `[Ana]: :)` and `:( rip`
+                new("[Ana]: :)", [new(0, 150, 80, 170)]),
+                new("[Nova]: :( rip", [new(0, 180, 120, 200)])
+            ],
+            _ => []
+        });
+        var engine = new WindowsMediaOcrEngine(["en-US", "ja-JP"], backend);
+        var lines = await engine.RecognizeAsync(Frame(240, 220), 1);
+        Assert.Equal([
+            "[Ana]: :)",
+            "[Nova]: good :)",
+            "[Nova]: :( rip",
+            "[Mei]: gg :D",
+            "[Mei]: (team) push",
+            "[Ana]: :)",
+            "[Nova]: :( rip"
+        ], lines.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task SingleHangulSyllableCalloutAfterEnglishHeroNameStillBeatsEnglishMisread()
+    {
+        var backend = new Backend("en-US", "ko-KR", "ja-JP");
+        backend.Read = (tag, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>(tag switch
+        {
+            "en-US" =>
+            [
+                // en-US misreads single Korean syllable callouts after an English hero name
+                new("[Hanzo]: Ana E", [new(10, 0, 140, 20)]),
+                new("[Hanzo]: Genji T", [new(10, 30, 160, 50)]),
+                // Genuine English rows that ko-KR misreads with bare jamo or inside multi-word English
+                new("[Nova]: Ana I", [new(10, 60, 130, 80)]),
+                new("[Nova]: Push left now", [new(10, 90, 200, 110)])
+            ],
+            "ko-KR" =>
+            [
+                new("[Hanzo]: Ana 힐", [new(10, 0, 140, 20)]),
+                new("[Hanzo]: Genji 궁", [new(10, 30, 160, 50)]),
+                new("[Nova]: Ana ㅣ", [new(10, 60, 130, 80)]),
+                new("[Nova]: Push 럐 now", [new(10, 90, 200, 110)])
+            ],
+            _ => []
+        });
+        var engine = new WindowsMediaOcrEngine(["en-US", "ko-KR", "ja-JP"], backend);
+        var lines = await engine.RecognizeAsync(Frame(240, 130), 1);
+        Assert.Equal([
+            "[Hanzo]: Ana 힐",
+            "[Hanzo]: Genji 궁",
+            "[Nova]: Ana I",
+            "[Nova]: Push left now"
+        ], lines.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task FusionPenalizesOcrGarbageInSenderNameSoJapaneseSenderBeatsEnglishGarbage()
+    {
+        var backend = new Backend("en-US", "ko-KR", "ja-JP");
+        backend.Read = (tag, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>(tag switch
+        {
+            "en-US" =>
+            [
+                new("[Th'tv\\]: 67", [new(10, 0, 140, 22)]),
+                new("[Ch-Jtv\\]: caonima.", [new(10, 30, 190, 52)]),
+                // Clean English sender must still win over Japanese pass on English body
+                new("[Mercy]: Push the payload", [new(10, 60, 210, 82)])
+            ],
+            "ja-JP" =>
+            [
+                new("[てんい]: 67", [new(10, 0, 140, 22)]),
+                new("[てんい]: caonima", [new(10, 30, 190, 52)]),
+                new("[Mercy]: Push the payload", [new(10, 60, 210, 82)])
+            ],
+            _ => []
+        });
+        var engine = new WindowsMediaOcrEngine(["en-US", "ko-KR", "ja-JP"], backend);
+        var lines = await engine.RecognizeAsync(Frame(240, 100), 1);
+        Assert.Equal([
+            "[てんい]: 67",
+            "[てんい]: caonima",
+            "[Mercy]: Push the payload"
+        ], lines.Select(l => l.Text));
+    }
+
+    [Fact]
+    public async Task FusionPrefersCleanNativeEastAsianSenderOverCleanLatinMisread()
+    {
+        var backend = new Backend("en-US", "ko-KR", "ja-JP");
+        backend.Read = (tag, _, _) => Task.FromResult<IReadOnlyList<WindowsOcrLine>>(tag switch
+        {
+            "en-US" =>
+            [
+                new("[360]: push the payload", [new(10, 0, 220, 22)]),
+                new("[CAO]: lonely night", [new(10, 30, 190, 52)]),
+                new("[Bob]: push point", [new(10, 60, 180, 82)]),
+                // Clean English sender & body must still beat a Japanese pass that mangles the English body
+                new("[Mercy]: I need healing", [new(10, 90, 210, 112)]),
+                new("[Yui]: group up now", [new(10, 120, 190, 142)])
+            ],
+            "ko-KR" =>
+            [
+                new("[봄속에]: push point", [new(10, 60, 180, 82)])
+            ],
+            "ja-JP" =>
+            [
+                new("[あおい]: push the payload", [new(10, 0, 220, 22)]),
+                new("[てんい]: lonely night", [new(10, 30, 190, 52)]),
+                new("[Mercy]:l need healing", [new(10, 90, 210, 112)]),
+                new("[ゆい]: 9 「oup up now", [new(10, 120, 190, 142)])
+            ],
+            _ => []
+        });
+        var engine = new WindowsMediaOcrEngine(["en-US", "ko-KR", "ja-JP"], backend);
+        var lines = await engine.RecognizeAsync(Frame(260, 160), 1);
+        Assert.Equal([
+            "[あおい]: push the payload",
+            "[てんい]: lonely night",
+            "[봄속에]: push point",
+            "[Mercy]: I need healing",
+            "[Yui]: group up now"
+        ], lines.Select(l => l.Text));
+    }
 }

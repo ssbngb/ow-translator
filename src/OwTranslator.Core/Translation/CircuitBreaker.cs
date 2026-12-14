@@ -2,10 +2,12 @@ namespace OwTranslator.Core.Translation;
 
 public sealed class CircuitBreaker(TimeProvider clock)
 {
+    public static readonly TimeSpan MinCooldown = TimeSpan.FromSeconds(60);
+    public static readonly TimeSpan MaxRetryAfterCooldown = TimeSpan.FromMinutes(15);
     private readonly object sync = new();
     private int failures, networkFailures;
     private long? openedAt;
-    private TimeSpan cooldown = TimeSpan.FromSeconds(60);
+    private TimeSpan cooldown = MinCooldown;
     private bool probing;
     private long cycle;
 
@@ -46,8 +48,9 @@ public sealed class CircuitBreaker(TimeProvider clock)
                 if (wasProbing || retryAfter.HasValue || failures >= 3)
                 {
                     openedAt = clock.GetTimestamp();
-                    cooldown = retryAfter is { } delay && delay > TimeSpan.FromSeconds(60)
-                        ? delay : TimeSpan.FromSeconds(60);
+                    cooldown = retryAfter is { } delay && delay > MinCooldown
+                        ? (delay < MaxRetryAfterCooldown ? delay : MaxRetryAfterCooldown)
+                        : MinCooldown;
                     cycle++;
                 }
             }

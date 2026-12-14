@@ -1,4 +1,7 @@
+using System.Diagnostics;
 using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace OwTranslator.App.UI;
@@ -7,6 +10,7 @@ internal sealed class TrayIconService : IDisposable
 {
     private readonly NotifyIcon notifyIcon;
     private readonly Icon appIcon;
+    private readonly Font showItemFont;
     private readonly ToolStripMenuItem pauseItem;
     private readonly ToolStripMenuItem overlayItem;
     private readonly ToolStripMenuItem replyItem;
@@ -26,7 +30,8 @@ internal sealed class TrayIconService : IDisposable
         var menu = new ContextMenuStrip();
 
         var showItem = new ToolStripMenuItem("显示主控面板", null, (_, _) => onShowMain());
-        showItem.Font = new Font(showItem.Font, FontStyle.Bold);
+        showItemFont = new Font(showItem.Font, FontStyle.Bold);
+        showItem.Font = showItemFont;
         pauseItem = new ToolStripMenuItem("暂停 / 继续监控", null, (_, _) => onTogglePause());
         overlayItem = new ToolStripMenuItem("显示 / 隐藏悬浮窗", null, (_, _) => onToggleOverlay());
         replyItem = new ToolStripMenuItem("打开安全回话条", null, (_, _) => onOpenReply());
@@ -98,7 +103,10 @@ internal sealed class TrayIconService : IDisposable
                 return new Icon(stream, new Size(32, 32));
             }
         }
-        catch { /* Fallback to exe icon */ }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ExternalException or ArgumentException or InvalidOperationException)
+        {
+            Trace.TraceInformation("Tray resource icon fallback ({0}).", ex.GetType().Name);
+        }
 
         try
         {
@@ -109,7 +117,10 @@ internal sealed class TrayIconService : IDisposable
                 if (extracted != null) return (Icon)extracted.Clone();
             }
         }
-        catch { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ExternalException or ArgumentException or InvalidOperationException)
+        {
+            Trace.TraceInformation("Tray executable icon fallback ({0}).", ex.GetType().Name);
+        }
 
         return (Icon)SystemIcons.Application.Clone();
     }
@@ -121,6 +132,7 @@ internal sealed class TrayIconService : IDisposable
         notifyIcon.Visible = false;
         notifyIcon.ContextMenuStrip?.Dispose();
         notifyIcon.Dispose();
+        showItemFont.Dispose();
         appIcon.Dispose();
     }
 }

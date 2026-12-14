@@ -229,6 +229,13 @@
                             </Border>
                         </Grid>
 
+                        <TextBlock x:Name="RuntimeHealthSummaryText"
+                                   Text="运行健康：正常 · 内存与句柄自检待机（仅驻留内存，零隐私落盘）"
+                                   Foreground="{DynamicResource TextTertiaryBrush}"
+                                   FontSize="11.5"
+                                   Margin="6,10,6,0"
+                                   TextTrimming="CharacterEllipsis" />
+
                         <!-- Live Sandbox Card -->
                         <TextBlock Text="即时试译" Style="{StaticResource GroupHeader}" />
                         <Border Style="{StaticResource InsetGroupCard}" Padding="16,15">
@@ -613,7 +620,12 @@
                                 <CheckBox x:Name="ShowCalloutsCheck" Style="{StaticResource SwitchCheckBox}" Content="在回话条显示战术短语" Margin="0,0,0,9" />
                                 <TextBlock Text="每行一个短语，按显示顺序填写。最多 12 条，每条最多 48 字符。" Style="{StaticResource MutedHint}" />
                                 <TextBox x:Name="CalloutsBox" AcceptsReturn="True" Height="104" VerticalScrollBarVisibility="Auto"
-                                         TextWrapping="Wrap" MaxLength="650" Margin="0,5,0,12" />
+                                         TextWrapping="Wrap" MaxLength="650" Margin="0,5,0,8" />
+                                <WrapPanel Margin="0,0,0,12">
+                                    <Button x:Name="ImportCalloutsBtn" Style="{StaticResource SecondaryButton}" Content="导入短语 JSON" Margin="0,0,6,0" Click="ImportCallouts_Click" />
+                                    <Button x:Name="ExportCalloutsBtn" Style="{StaticResource SecondaryButton}" Content="导出短语 JSON" Margin="0,0,6,0" Click="ExportCallouts_Click" />
+                                    <Button x:Name="RestoreCalloutsBtn" Style="{StaticResource SecondaryButton}" Content="恢复默认短语" Click="RestoreCallouts_Click" />
+                                </WrapPanel>
                                 <CheckBox x:Name="LaunchAtStartupCheck" Style="{StaticResource SwitchCheckBox}" Content="随当前 Windows 用户登录启动" Margin="0,0,0,9" />
                                 <CheckBox x:Name="StartInTrayCheck" Style="{StaticResource SwitchCheckBox}" Content="启动时缩到系统托盘" Margin="0,0,0,9" />
                                 <CheckBox x:Name="AutoMonitorCheck" Style="{StaticResource SwitchCheckBox}" Content="检测到有已保存选区的游戏窗口时自动监控" Margin="0,0,0,12" />

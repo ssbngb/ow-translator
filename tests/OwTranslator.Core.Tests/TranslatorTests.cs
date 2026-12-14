@@ -1470,4 +1470,83 @@ public sealed class TranslatorTests
             TimeSpan.FromSeconds(4), default);
         Assert.Equal(new TranslationResult("困了", ProviderId.MyMemory), result);
     }
+
+    [Fact]
+    public void ExtremeRetryAfterHeaderIsCappedToPreventSessionLockout()
+    {
+        var clock = new ManualTimeProvider();
+        var breaker = new CircuitBreaker(clock);
+        Assert.True(breaker.TryEnter(out long ticket));
+        breaker.Record(ticket, success: false, retryAfter: TimeSpan.FromHours(24), networkFailure: false);
+        Assert.True(breaker.IsCoolingDown);
+
+        clock.Advance(CircuitBreaker.MaxRetryAfterCooldown - TimeSpan.FromSeconds(1));
+        Assert.True(breaker.IsCoolingDown);
+        Assert.False(breaker.TryEnter(out _));
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.False(breaker.IsCoolingDown);
+        Assert.True(breaker.TryEnter(out long probe));
+        breaker.Record(probe, success: true);
+        Assert.False(breaker.IsCoolingDown);
+    }
+
+    [Fact]
+    public async Task ProxySwitchReleasesCircuitOpenedByTimeoutsAndIoErrorsButKeepsHttp429Cooldown()
+    {
+        var clock = new ManualTimeProvider();
+        int calls = 0;
+        var mode = 0;
+        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = false, AiTimeoutMs = 1500 };
+        using var gate = new PolicyGate(config, (_, _) => new Handler(async (_, ct) =>
+        {
+            calls++;
+            return mode switch
+            {
+                0 => await WaitTimeout(ct),
+                1 => throw new TimeoutException("gateway stalled"),
+                2 => throw new IOException("connection reset"),
+                3 => new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                    { Headers = { RetryAfter = new(TimeSpan.FromSeconds(90)) } },
+                _ => Reply(AiCompletion("集合推车"))
+            };
+            async Task<HttpResponseMessage> WaitTimeout(CancellationToken token)
+            {
+                var task = Task.Delay(Timeout.InfiniteTimeSpan, token);
+                clock.Advance(TimeSpan.FromMilliseconds(1500));
+                await task;
+                return Reply("");
+            }
+        }), timeProvider: clock);
+        var hybrid = new HybridTranslator(gate, new GlossaryStore(), clock);
+
+        // 3 transport/timeout failures open the circuit breaker.
+        mode = 0;
+        Assert.Null(await hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default));
+        mode = 1;
+        Assert.Null(await hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default));
+        mode = 2;
+        Assert.Null(await hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default));
+        Assert.Equal(3, calls);
+
+        // While on the same route, the 4th call is blocked by cooldown.
+        mode = 4;
+        Assert.Null(await hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default));
+        Assert.Equal(3, calls);
+
+        // Switching proxy must immediately release a circuit opened by timeouts/IO errors.
+        gate.UpdatePolicy(config with { Proxy = new ProxyConfig(ProxyMode.System) });
+        var recovered = await hybrid.TranslateAsync(Request(gate), TimeSpan.FromSeconds(3), default);
+        Assert.Equal("集合推车", recovered?.Text);
+        Assert.Equal(4, calls);
+
+        // Server-side 429 Retry-After must NOT be cleared by switching proxy.
+        mode = 3;
+        Assert.Null(await hybrid.TranslateAsync(Request(gate) with { Text = "another line" }, TimeSpan.FromSeconds(3), default));
+        Assert.Equal(5, calls);
+        mode = 4;
+        gate.UpdatePolicy(config with { Proxy = new ProxyConfig(ProxyMode.Http, new Uri("http://127.0.0.1:7890")) });
+        Assert.Null(await hybrid.TranslateAsync(Request(gate) with { Text = "another line" }, TimeSpan.FromSeconds(3), default));
+        Assert.Equal(5, calls);
+    }
 }

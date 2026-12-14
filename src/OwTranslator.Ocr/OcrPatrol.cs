@@ -39,13 +39,16 @@ public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capt
         }
         try
         {
+            long ocrStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var lines = await engines.RecognizeSelectedAsync(engine, frame, scaleOverride, permit.CancellationToken)
                 .ConfigureAwait(false);
+            pipeline.Health.RecordOcrFrame((long)System.Diagnostics.Stopwatch.GetElapsedTime(ocrStart).TotalMilliseconds);
             var commits = pipeline.CompleteOcr(permit, frame, lines.Select(line => ChannelColorSampler.Apply(frame, line)), target);
             return new(capture.Status, commits);
         }
         catch (OcrFrameDroppedException)
         {
+            pipeline.Health.RecordOcrDrop();
             return new(capture.Status, pipeline.CancelOcr(permit, frame, target));
         }
         catch (OperationCanceledException) when (permit.CancellationToken.IsCancellationRequested)

@@ -33,7 +33,57 @@ public sealed class HybridTranslator : ITranslator
     }
 
     internal bool TryResolveLocal(TranslationRequest request, out string text) =>
-        glossary.Snapshot.TryTranslate(request.Text, request.SourceLang, request.TargetLang, out text);
+        TryResolveLocal(request, out text, out _);
+
+    internal bool TryResolveLocal(TranslationRequest request, out string text, out ProviderId provider)
+    {
+        var snapshot = gate.Snapshot;
+        if (snapshot.Generation != request.PolicyGeneration || !gate.IsCurrent(request.PolicyGeneration, request.TimelineEpoch))
+        {
+            provider = default;
+            text = "";
+            return false;
+        }
+        return TryResolveLocalWithConfig(request, snapshot.Config, out text, out provider);
+    }
+
+    // Must be called when the caller has already verified (or holds a PolicyGate read lock on)
+    // request.PolicyGeneration and request.TimelineEpoch; does not re-enter PolicyGate.
+    internal bool TryResolveLocalWithConfig(TranslationRequest request, AppConfig config, out string text, out ProviderId provider)
+    {
+        if (request.SourceLang == DetectedLanguage.Mixed && request.PrimarySourceLang == DetectedLanguage.Unknown)
+            request = request with { PrimarySourceLang = LanguageDetector.Analyze(request.Text).PrimaryLanguage };
+        var terms = glossary.Snapshot;
+        if (terms.TryTranslate(request.Text, request.SourceLang, request.TargetLang, out text))
+        {
+            provider = ProviderId.LocalGlossary;
+            return true;
+        }
+        if (config.TranslationMode == TranslationMode.LocalOnly)
+        {
+            provider = default;
+            text = "";
+            return false;
+        }
+        if (config.TranslationMode == TranslationMode.Ai && !config.HasUnreadableApiBaseUrl)
+        {
+            if (session.TryFindCachedFast(ai, request, config, terms, out text))
+            {
+                provider = ProviderId.OpenAiCompatible;
+                return true;
+            }
+            provider = default;
+            return false;
+        }
+        if (config.TranslationMode == TranslationMode.Free &&
+            free.TryFindCachedFast(request, config, terms, out text, out provider))
+        {
+            return true;
+        }
+        provider = default;
+        text = "";
+        return false;
+    }
 
     public async Task<TranslationResult?> TranslateAsync(TranslationRequest request, TimeSpan remaining, CancellationToken ct)
     {

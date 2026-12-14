@@ -28,6 +28,12 @@ public sealed class ParserTests
     [InlineData("(Kim]: I switched to Ana")]
     [InlineData("[Kim): I switched to Ana")]
     [InlineData("(Kim): I switched to Ana")]
+    [InlineData("【Kim】: I switched to Ana")]
+    [InlineData("【Kim]: I switched to Ana")]
+    [InlineData("[Kim】: I switched to Ana")]
+    [InlineData("※[Kim]: I switched to Ana")]
+    [InlineData("i[Kim]: I switched to Ana")]
+    [InlineData("• [Kim]: I switched to Ana")]
     public void PlayerTextTakesPriorityOverSystemTemplate(string text)
     {
         foreach (bool systemFilter in new[] { false, true })
@@ -37,6 +43,15 @@ public sealed class ParserTests
             Assert.Equal("I switched to Ana", parsed.Body);
             Assert.Equal(MessageStatus.Pending, parsed.Status);
         }
+    }
+
+    [Theory]
+    [InlineData("foo[Kim]: not a prefix")]
+    [InlineData("I [Kim]: spaced letter is not an icon")]
+    [InlineData("a(Kim): paren is not a square bracket")]
+    public void MultiCharOrSpacedLetterBeforeBracketIsNotStrippedAsChannelIcon(string text)
+    {
+        Assert.NotEqual(ChatLinePrefixKind.Player, ChatLinePrefixRecognizer.Recognize(text).Kind);
     }
 
     [Theory]
@@ -73,6 +88,7 @@ public sealed class ParserTests
     [Theory]
     [InlineData("[Kim] （安娜）：需要治疗")]
     [InlineData("［Kim］（安娜）：需要治疗")]
+    [InlineData("※[Kim] (Ana): I need healing")]
     public void FullwidthVoiceWheelRequiresKnownHero(string text) =>
         Assert.Equal(ChatLinePrefixKind.VoiceWheel, ChatLinePrefixRecognizer.Recognize(text).Kind);
 

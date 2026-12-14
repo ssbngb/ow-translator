@@ -23,6 +23,30 @@ namespace OwTranslator.App.UI;
 
 public partial class MainWindow : Window
 {
+    private static readonly SolidColorBrush StatusGreenBrush = Freeze(Color.FromRgb(48, 209, 88));
+    private static readonly SolidColorBrush StatusYellowBrush = Freeze(Color.FromRgb(255, 214, 10));
+    private static readonly SolidColorBrush StatusBlueBrush = Freeze(Color.FromRgb(100, 210, 255));
+    private static readonly SolidColorBrush StatusSlateBrush = Freeze(Color.FromRgb(155, 176, 201));
+    private static readonly SolidColorBrush StatusOrangeBrush = Freeze(Color.FromRgb(255, 94, 58));
+    private static readonly SolidColorBrush StatusGrayBrush = Freeze(Color.FromRgb(120, 120, 128));
+    private static readonly SolidColorBrush StatusRedBrush = Freeze(Color.FromRgb(255, 69, 58));
+    private static readonly SolidColorBrush LightBlueBrush = Freeze(Color.FromRgb(0, 122, 255));
+    private static readonly SolidColorBrush LightAmberBrush = Freeze(Color.FromRgb(230, 162, 0));
+    private static readonly SolidColorBrush LightAmberTextBrush = Freeze(Color.FromRgb(140, 88, 0));
+    private static readonly SolidColorBrush DarkAmberTextBrush = Freeze(Color.FromRgb(255, 230, 128));
+    private static readonly SolidColorBrush NeutralGrayBrush = Freeze(Color.FromRgb(142, 142, 147));
+    private static readonly SolidColorBrush LightGreenBrush = Freeze(Color.FromRgb(36, 138, 61));
+    private static readonly SolidColorBrush LightRedBrush = Freeze(Color.FromRgb(215, 0, 21));
+    private static readonly SolidColorBrush LightRedTextBrush = Freeze(Color.FromRgb(196, 30, 30));
+    private static readonly SolidColorBrush DarkRedTextBrush = Freeze(Color.FromRgb(255, 180, 174));
+
+    private static SolidColorBrush Freeze(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
     private readonly AppRuntimeHost host;
     internal readonly TranslationOverlayWindow overlayWindow;
     private readonly ReplyBarWindow replyBarWindow;
@@ -170,7 +194,7 @@ public partial class MainWindow : Window
         if (!hotkeys.TryRebind(host.Config.Hotkeys, out string? error))
         {
             HotkeyStatusText.Text = $"⚠ 部分热键注册失败：{error}";
-            HotkeyStatusText.Foreground = new SolidColorBrush(Color.FromRgb(255, 214, 10));
+            HotkeyStatusText.Foreground = StatusYellowBrush;
         }
         RefreshHotkeySummary();
         ApplyStatus(host.Status);
@@ -234,17 +258,24 @@ public partial class MainWindow : Window
                 case HotkeyAction.ToggleOverlay: ToggleOverlayAction(); break;
             }
         }
-        else OnDisplayMessage(msg);
+        else OnDisplayMessage(msg, wParam);
         return 0;
     }
 
     internal int DisplayRevision { get; private set; }
 
-    internal void OnDisplayMessage(int message)
+    internal void OnDisplayMessage(int message, nint wParam = 0)
     {
-        const int settingChanged = 0x001a, dpiChanged = 0x02e0;
-        if (isExiting || message is not (Win32WindowStyles.WmDisplayChange or settingChanged or dpiChanged)) return;
-        if (message == Win32WindowStyles.WmDisplayChange)
+        const int settingChanged = 0x001a, dpiChanged = 0x02e0, powerBroadcast = 0x0218;
+        const int pbtResumeSuspend = 0x0007, pbtResumeAutomatic = 0x0012;
+        if (isExiting) return;
+        if (message == powerBroadcast)
+        {
+            if (wParam != pbtResumeSuspend && wParam != pbtResumeAutomatic) return;
+            host.NotifySystemResumed();
+        }
+        else if (message is not (Win32WindowStyles.WmDisplayChange or settingChanged or dpiChanged)) return;
+        else if (message == Win32WindowStyles.WmDisplayChange)
         {
             host.NotifyDisplayChanged();
             calibration?.Close();
@@ -297,6 +328,7 @@ public partial class MainWindow : Window
         Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
+        RefreshRuntimeHealthSummary();
     }
 
     internal void ExitApplication()
@@ -324,6 +356,7 @@ public partial class MainWindow : Window
         if (NavDashboard.IsChecked == true)
         {
             PageDashboard.Visibility = Visibility.Visible;
+            RefreshRuntimeHealthSummary();
             AnimatePageEnter(PageDashboardBody, PageDashboardSlide);
         }
         else if (NavTranslation.IsChecked == true)
@@ -409,20 +442,20 @@ public partial class MainWindow : Window
         DockPauseBtn.Content = needsCalibration ? $"需重新框选 {KeyLabel(HotkeyAction.Calibrate)}" : paused ? $"继续 {KeyLabel(HotkeyAction.Pause)}" : $"暂停 {KeyLabel(HotkeyAction.Pause)}";
         DockPauseBtn.IsEnabled = status.MonitoringState != MonitoringState.Calibrating;
 
-        var (dockTitle, heroHeadline, color) = status.MonitoringState switch
+        var (dockTitle, heroHeadline, dotBrush) = status.MonitoringState switch
         {
-            MonitoringState.Monitoring => ("实时监控中", "正在实时翻译", Color.FromRgb(48, 209, 88)),
-            MonitoringState.Paused when needsCalibration => ("待重新框选", "请重新框选聊天区域", Color.FromRgb(255, 214, 10)),
-            MonitoringState.Paused => ("已暂停监控", "监控已暂停", Color.FromRgb(255, 214, 10)),
-            MonitoringState.Calibrating => ("框选区域中", "正在框选聊天区域", Color.FromRgb(100, 210, 255)),
-            MonitoringState.WaitingForGame => ("等待游戏窗口", "等待 Overwatch.exe 启动", Color.FromRgb(155, 176, 201)),
-            MonitoringState.WaitingForSelection => ("待框选区域", "请先框选聊天区域", Color.FromRgb(255, 94, 58)),
-            MonitoringState.Blocked => ("抓屏暂缓中", "抓屏已自动暂缓", Color.FromRgb(255, 214, 10)),
-            _ => ("未启动监控", "准备就绪", Color.FromRgb(120, 120, 128))
+            MonitoringState.Monitoring => ("实时监控中", "正在实时翻译", StatusGreenBrush),
+            MonitoringState.Paused when needsCalibration => ("待重新框选", "请重新框选聊天区域", StatusYellowBrush),
+            MonitoringState.Paused => ("已暂停监控", "监控已暂停", StatusYellowBrush),
+            MonitoringState.Calibrating => ("框选区域中", "正在框选聊天区域", StatusBlueBrush),
+            MonitoringState.WaitingForGame => ("等待游戏窗口", "等待 Overwatch.exe 启动", StatusSlateBrush),
+            MonitoringState.WaitingForSelection => ("待框选区域", "请先框选聊天区域", StatusOrangeBrush),
+            MonitoringState.Blocked => ("抓屏暂缓中", "抓屏已自动暂缓", StatusYellowBrush),
+            _ => ("未启动监控", "准备就绪", StatusGrayBrush)
         };
 
         DockStatusTitle.Text = dockTitle;
-        DockStatusDot.Fill = new SolidColorBrush(color);
+        DockStatusDot.Fill = dotBrush;
         UpdatePulseAnimation(status.MonitoringState == MonitoringState.Monitoring);
         HeroStateHeadline.Text = heroHeadline;
         MonitorDetailText.Text = DescribeStatusDetail(status, cfg);
@@ -442,12 +475,12 @@ public partial class MainWindow : Window
             OcrEngineState.OcrUnavailable => "· 不可用",
             _ => $"· {status.OcrState}"
         };
-        OcrHealthStateText.Foreground = new SolidColorBrush(status.OcrState switch
+        OcrHealthStateText.Foreground = status.OcrState switch
         {
-            OcrEngineState.Ready => Color.FromRgb(48, 209, 88),
-            OcrEngineState.Recovering => Color.FromRgb(255, 214, 10),
-            _ => Color.FromRgb(255, 69, 58)
-        });
+            OcrEngineState.Ready => StatusGreenBrush,
+            OcrEngineState.Recovering => StatusYellowBrush,
+            _ => StatusRedBrush
+        };
         OcrDiagnosticText.Text = string.IsNullOrWhiteSpace(status.OcrFailure)
             ? (status.ActiveOcr == OcrEngineMode.OneOcr ? "独立隔离进程运行" : "系统原生兜底")
             : status.OcrFailure;
@@ -469,6 +502,7 @@ public partial class MainWindow : Window
             TranslationMode.Ai => $"AI：{FormatProvider(status.Providers.Ai)} · Bing：{FormatProvider(status.Providers.Edge)}",
             _ => $"Bing：{FormatProvider(status.Providers.Edge)} · MyMemory：{FormatProvider(status.Providers.MyMemory)}"
         };
+        RefreshRuntimeHealthSummary();
 
         string rectBrief = status.CaptureRect is { Width: > 0, Height: > 0 } r ? $"{r.Width}×{r.Height}" : "未选区";
         DockStatusSub.Text = $"{rectBrief} · {ocrName} · {modeLabel}";
@@ -517,6 +551,28 @@ public partial class MainWindow : Window
         if (status.LastTransport is { } diag)
             return diag.StatusCode is int code ? $"HTTP {code} ({diag.LatencyMs}ms)" : $"网络异常 ({diag.LatencyMs}ms)";
         return "待机";
+    }
+
+    private void RefreshRuntimeHealthSummary()
+    {
+        if (RuntimeHealthSummaryText == null || !IsVisible || PageDashboard.Visibility != Visibility.Visible) return;
+        var h = host.ReadHealthSnapshot();
+        string levelText = h.Level switch
+        {
+            SessionHealthLevel.Warning => "偏高（建议重检 OCR 或重启）",
+            SessionHealthLevel.Degraded => "轻微波动",
+            _ => "正常"
+        };
+        string ocrPart = h.OcrFramesCompleted > 0 ? $"OCR P95 {h.OcrP95Ms}ms ({h.OcrFramesCompleted} 帧)" : "OCR 待机";
+        string restartPart = h.WorkerRestarts > 0 ? $" · 重启 {h.WorkerRestarts} 次" : "";
+        RuntimeHealthSummaryText.Text =
+            $"运行健康：{levelText} · {ocrPart} · 快通 {h.LocalFastHits} / 远端 {h.RemoteTranslated}{restartPart} · 内存 {h.WorkingSetMiB} MiB · GDI {h.GdiHandles}";
+        RuntimeHealthSummaryText.Foreground = (Brush)FindResource(h.Level switch
+        {
+            SessionHealthLevel.Warning => "DangerBtnTextBrush",
+            SessionHealthLevel.Degraded => "BannerDemoTextBrush",
+            _ => "TextTertiaryBrush"
+        });
     }
 
     internal void UpdateDemoWarningBanner(AppConfig cfg) =>
@@ -619,6 +675,62 @@ public partial class MainWindow : Window
         replyBarWindow.RefreshCallouts();
         replyBarWindow.QueueLayout();
         LoadExperienceControls(host.Config);
+    }
+
+    private void ImportCallouts_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "战术短语 JSON (*.json)|*.json" };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            var imported = host.ImportQuickCallouts(dialog.FileName);
+            CalloutsBox.Text = string.Join(Environment.NewLine, host.Config.QuickCallouts);
+            replyBarWindow.RefreshCallouts();
+            replyBarWindow.QueueLayout();
+            ShowFeedback($"已导入 {imported.Length} 条战术短语。");
+        }
+        catch (Exception error) when (error is InvalidDataException or JsonException or IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            ShowFeedback("导入战术短语失败。请检查文件格式（最多 12 条、每条 ≤ 48 字符且不重复）。", isError: true);
+        }
+    }
+
+    private void ExportCallouts_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Filter = "战术短语 JSON (*.json)|*.json", DefaultExt = ".json", FileName = "OWTranslator-callouts.json"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            int count = host.ExportQuickCallouts(dialog.FileName);
+            ShowFeedback($"已导出 {count} 条战术短语。");
+        }
+        catch (OwTranslator.Core.Storage.ManagedExportPathException)
+        {
+            ShowFeedback("不能导出到应用管理的配置或词典文件，请改选其他路径。", isError: true);
+        }
+        catch (Exception error) when (error is InvalidDataException or JsonException or IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            ShowFeedback("导出战术短语失败，请检查目标目录写入权限。", isError: true);
+        }
+    }
+
+    private void RestoreCallouts_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            host.RestoreDefaultQuickCallouts();
+            CalloutsBox.Text = string.Join(Environment.NewLine, host.Config.QuickCallouts);
+            replyBarWindow.RefreshCallouts();
+            replyBarWindow.QueueLayout();
+            ShowFeedback("已恢复 6 条默认战术短语。");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            ShowFeedback("恢复默认战术短语失败，请稍后重试。", isError: true);
+        }
     }
 
     private bool IsHotkeyRecorder(TextBox box) =>
@@ -842,6 +954,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
+            Trace.TraceInformation("Suggested display name bind failed ({0}).", ex.GetType().Name);
             ShowFeedback("无法保存显示名，请稍后重试。", isError: true);
         }
     }
@@ -881,7 +994,7 @@ public partial class MainWindow : Window
 
         SandboxRunButton.IsEnabled = false;
         bool isLight = ThemeManager.CurrentTheme == AppTheme.Light;
-        SandboxAccentBar.Background = new SolidColorBrush(isLight ? Color.FromRgb(0, 122, 255) : Color.FromRgb(100, 210, 255));
+        SandboxAccentBar.Background = isLight ? LightBlueBrush : StatusBlueBrush;
         SandboxResultText.Foreground = (Brush)FindResource("TextSecondaryBrush");
         SandboxResultText.Text = "正在解析与试译…";
         try
@@ -890,29 +1003,29 @@ public partial class MainWindow : Window
             if (isExiting || sandboxRequest != request) return;
             if (res.Parsed == null)
             {
-                SandboxAccentBar.Background = new SolidColorBrush(isLight ? Color.FromRgb(230, 162, 0) : Color.FromRgb(255, 214, 10));
-                SandboxResultText.Foreground = new SolidColorBrush(isLight ? Color.FromRgb(140, 88, 0) : Color.FromRgb(255, 230, 128));
+                SandboxAccentBar.Background = isLight ? LightAmberBrush : StatusYellowBrush;
+                SandboxResultText.Foreground = isLight ? LightAmberTextBrush : DarkAmberTextBrush;
                 SandboxResultText.Text = "已按规则拦截（系统消息 / 语音轮盘 / 非有效聊天）。";
                 return;
             }
             if (res.Parsed.Status == MessageStatus.SkippedLocal)
             {
-                SandboxAccentBar.Background = new SolidColorBrush(Color.FromRgb(142, 142, 147));
+                SandboxAccentBar.Background = NeutralGrayBrush;
                 SandboxResultText.Foreground = (Brush)FindResource("TextSecondaryBrush");
                 SandboxResultText.Text = $"仅本地处理：{res.Parsed.Body}";
                 return;
             }
             if (res.Translation is { } tr && !string.IsNullOrWhiteSpace(tr.Text))
             {
-                SandboxAccentBar.Background = new SolidColorBrush(isLight ? Color.FromRgb(36, 138, 61) : Color.FromRgb(48, 209, 88));
+                SandboxAccentBar.Background = isLight ? LightGreenBrush : StatusGreenBrush;
                 SandboxResultText.Foreground = (Brush)FindResource("TextPrimaryBrush");
                 string senderLabel = string.IsNullOrWhiteSpace(res.Parsed.SenderName) ? "" : $"[{res.Parsed.SenderName}] ";
                 SandboxResultText.Text = $"{senderLabel}{tr.Text}   ({tr.Provider} · {res.Parsed.SourceLang})";
             }
             else
             {
-                SandboxAccentBar.Background = new SolidColorBrush(isLight ? Color.FromRgb(215, 0, 21) : Color.FromRgb(255, 69, 58));
-                SandboxResultText.Foreground = new SolidColorBrush(isLight ? Color.FromRgb(196, 30, 30) : Color.FromRgb(255, 180, 174));
+                SandboxAccentBar.Background = isLight ? LightRedBrush : StatusRedBrush;
+                SandboxResultText.Foreground = isLight ? LightRedTextBrush : DarkRedTextBrush;
                 SandboxResultText.Text = host.Config.TranslationMode == TranslationMode.LocalOnly
                     ? $"离线模式未命中本地词典：{res.Parsed.Body}"
                     : "未取得译文，请检查网络、代理或 API Key。";
@@ -921,8 +1034,8 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             if (isExiting || sandboxRequest != request) return;
-            SandboxAccentBar.Background = new SolidColorBrush(isLight ? Color.FromRgb(215, 0, 21) : Color.FromRgb(255, 69, 58));
-            SandboxResultText.Foreground = new SolidColorBrush(isLight ? Color.FromRgb(196, 30, 30) : Color.FromRgb(255, 180, 174));
+            SandboxAccentBar.Background = isLight ? LightRedBrush : StatusRedBrush;
+            SandboxResultText.Foreground = isLight ? LightRedTextBrush : DarkRedTextBrush;
             SandboxResultText.Text = $"试译失败（{ex.GetType().Name}）。";
         }
         finally
@@ -1021,7 +1134,7 @@ public partial class MainWindow : Window
         bool IsCurrent() => !isExiting && revision == draftRevision && next == BuildTranslationConfig(confirmEndpoint: false, out _);
         testingConnectivity = true;
         TestConnectivityBtn.IsEnabled = false;
-        ConnectivityResultText.Foreground = new SolidColorBrush(Color.FromRgb(100, 210, 255));
+        ConnectivityResultText.Foreground = StatusBlueBrush;
         ConnectivityResultText.Text = "探测主通道中…";
         var sw = Stopwatch.StartNew();
         try
@@ -1029,14 +1142,14 @@ public partial class MainWindow : Window
             bool ok = await host.TestDraftConnectivityAsync(next);
             if (!IsCurrent()) { if (!isExiting) ConnectivityResultText.Text = ""; return; }
             sw.Stop();
-            ConnectivityResultText.Foreground = new SolidColorBrush(ok ? Color.FromRgb(48, 209, 88) : Color.FromRgb(255, 69, 58));
+            ConnectivityResultText.Foreground = ok ? StatusGreenBrush : StatusRedBrush;
             ConnectivityResultText.Text = ok ? $"✓ 连通成功 ({sw.ElapsedMilliseconds} ms)" : $"✗ 探测失败 ({sw.ElapsedMilliseconds} ms)";
         }
         catch (Exception ex)
         {
             if (!IsCurrent()) { if (!isExiting) ConnectivityResultText.Text = ""; return; }
             sw.Stop();
-            ConnectivityResultText.Foreground = new SolidColorBrush(Color.FromRgb(255, 69, 58));
+            ConnectivityResultText.Foreground = StatusRedBrush;
             ConnectivityResultText.Text = $"连接失败（{ex.GetType().Name}）。";
         }
         finally
@@ -1166,9 +1279,10 @@ public partial class MainWindow : Window
             host.UpdateConfig(live);
             overlayWindow.UpdateConfig(host.Config);
         }
-        catch
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             // Keep live preview responsive; explicit Save button will surface validation errors.
+            System.Diagnostics.Trace.TraceInformation("Live overlay auto-save deferred ({0}).", ex.GetType().Name);
         }
     }
 
@@ -1268,8 +1382,7 @@ public partial class MainWindow : Window
         hotkeys.TryRebind(next.Hotkeys, () =>
             TryApplyConfig(next, null, Section.Appearance), out string? error);
 
-        HotkeyStatusText.Foreground = new SolidColorBrush(error == null
-            ? Color.FromRgb(48, 209, 88) : Color.FromRgb(255, 69, 58));
+        HotkeyStatusText.Foreground = error == null ? StatusGreenBrush : StatusRedBrush;
         HotkeyStatusText.Text = error ?? $"✓ 已绑定：{next.Hotkeys.Reply} · {next.Hotkeys.Calibrate} · {next.Hotkeys.Pause} · {next.Hotkeys.ToggleOverlay}";
         RefreshHotkeySummary();
         ApplyStatus(host.Status);
@@ -1503,7 +1616,7 @@ public partial class MainWindow : Window
     {
         if (isExiting) return;
         toastTimer.Stop();
-        ToastDot.Fill = new SolidColorBrush(isError ? Color.FromRgb(255, 69, 58) : Color.FromRgb(48, 209, 88));
+        ToastDot.Fill = isError ? StatusRedBrush : StatusGreenBrush;
         FeedbackBannerText.Text = message;
         FeedbackToast.Visibility = Visibility.Visible;
 

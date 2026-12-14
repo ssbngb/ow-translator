@@ -284,8 +284,9 @@ public partial class TranslationOverlayWindow : Window
                 currentConfig.OverlayGapDip,
                 preferredWidthDip: preferredWidthDip);
         }
-        catch
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or OverflowException)
         {
+            System.Diagnostics.Trace.TraceInformation("Overlay layout deferred ({0}).", ex.GetType().Name);
             return (null, null);
         }
     }
@@ -309,8 +310,9 @@ public partial class TranslationOverlayWindow : Window
             int y = display.WorkArea.Y + (display.WorkArea.Height - h) / 2;
             return new PhysicalRect(x, y, w, h);
         }
-        catch
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or OverflowException)
         {
+            System.Diagnostics.Trace.TraceInformation("Preview display query deferred ({0}).", ex.GetType().Name);
             return new PhysicalRect(48, 420, 480, 120);
         }
     }

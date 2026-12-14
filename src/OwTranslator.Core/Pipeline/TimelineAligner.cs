@@ -98,20 +98,32 @@ public sealed class TimelineAligner
             best = FindReplayedPrefix();
         if (historyStart > 0 && best.End < visible.Count)
         {
-            // A restored chat can span several disjoint views with OCR dropouts.
+            // A restored chat can span several disjoint views with OCR dropouts or sender jitter.
             // Consume each retained occurrence at most once, leaving repeats below it new.
-            int matched = 0, end = 0, previous = -1;
+            int matched = 0, exact = 0, end = 0, previous = -1;
             for (int j = 0; j < currentRows.Length; j++)
             {
                 int index = history.FindIndex(previous + 1, entry => MatchesHistoryEntry(entry, currentRows[j]));
+                bool isExact = index >= 0;
+                if (index < 0 && matched > 0)
+                {
+                    index = history.FindIndex(previous + 1, entry =>
+                    {
+                        bool stationary = OcrRowMatch.SameHistorySlot(entry.Row.Value, currentRows[j].Value);
+                        return CompatibleColor(entry.Row, currentRows[j]) &&
+                            (entry.Row.IsVariantOf(currentRows[j], stationary) ||
+                             entry.Row.IsSameBodySenderVariantOf(currentRows[j], stationary));
+                    });
+                }
                 if (matched == 0 && (index < 0 || index >= historyStart)) break;
                 if (index < 0) continue;
                 previous = index;
                 end = j + 1;
                 matched++;
+                if (isExact) exact++;
             }
-            if (matched >= 2 && end > best.End && previous >= historyStart)
-                best = new(matched, matched, end);
+            if (matched >= 2 && exact >= 1 && end > best.End && previous >= historyStart)
+                best = new(matched, exact, end);
         }
         // An already-confirmed row can scroll away while an earlier row holds up
         // publication. In that case the observed suffix differs from the Seq suffix.
@@ -144,9 +156,9 @@ public sealed class TimelineAligner
             TrackScrolledRows(best.End);
         if (currentRows.Length == 1 && best.End == 1 && activeHistory.Length > 0 &&
             OcrRowMatch.SamePlayerSlot(activeHistory[^1].Value, currentRows[0].Value) &&
-            activeHistory[^1].Sender == currentRows[0].Sender &&
+            activeHistory[^1].SameSender(currentRows[0]) &&
             activeHistory[^1].IsVariantOf(currentRows[0], stationary: true) &&
-            activeHistory[^1].Body != currentRows[0].Body)
+            !string.Equals(activeHistory[^1].Body, currentRows[0].Body, StringComparison.OrdinalIgnoreCase))
         {
             long seq = history[^1].Message.Seq;
             string spelling = currentRows[0].Body;
@@ -176,12 +188,13 @@ public sealed class TimelineAligner
         {
             // Only a later, still visible message proves that an earlier one
             // has scrolled away. Blank frames alone must never age out chat.
+            // Count OCR-variant and sender-jitter matches as still visible so a jittering row is never aged out.
             bool laterVisible = false;
             for (int i = history.Count - 1; i >= historyStart; i--)
             {
                 var entry = history[i];
                 int j = 0;
-                while (j < known && !MatchesHistoryEntry(entry, currentRows[j])) j++;
+                while (j < known && !StillVisibleMatch(entry, currentRows[j])) j++;
                 if (j < known)
                 {
                     entry.ScrolledOffAtMs = null;
@@ -189,6 +202,14 @@ public sealed class TimelineAligner
                 }
                 else if (laterVisible)
                     entry.ScrolledOffAtMs ??= capturedAtMs;
+            }
+
+            static bool StillVisibleMatch(Entry entry, MatchRow current)
+            {
+                if (MatchesHistoryEntry(entry, current)) return true;
+                bool stationary = OcrRowMatch.SameHistorySlot(entry.Row.Value, current.Value);
+                return entry.Row.IsVariantOf(current, stationary) ||
+                    entry.Row.IsSameBodySenderVariantOf(current, stationary);
             }
         }
 
@@ -212,10 +233,12 @@ public sealed class TimelineAligner
 
             if (visible.Count <= 1) return;
             // Identical rows can make a scroll anchor non-unique. Check the
-            // retained tail at the top, or where it would land as the box grows.
+            // retained tail at the top, where it lands as the box grows, or at any interior exact match.
             ConsiderTailScroll(0);
-            if (prior.Length > 1 && visible.Count > prior.Length)
-                ConsiderTailScroll(prior.Length - 1);
+            for (int index = 1; index < visible.Count - 1; index++)
+                if (index == prior.Length - 1 && visible.Count > prior.Length ||
+                    SamePlayerHistoryText(prior[^1], currentRows[index]))
+                    ConsiderTailScroll(index);
 
             void ConsiderTailScroll(int index)
             {
@@ -273,7 +296,9 @@ public sealed class TimelineAligner
                     var old = history[i + length];
                     var current = currentRows[length];
                     if (MatchesHistoryEntry(old, current)) { exact++; length++; }
-                    else if (old.Row.IsVariantOf(current, stationary: false) && CompatibleColor(old.Row, current)) length++;
+                    else if ((old.Row.IsVariantOf(current, stationary: false) ||
+                        old.Row.IsSameBodySenderVariantOf(current, stationary: false)) &&
+                        CompatibleColor(old.Row, current)) length++;
                     else break;
                 }
                 if (exact == 0) continue;
@@ -300,7 +325,9 @@ public sealed class TimelineAligner
                             var old = history[i + length];
                             var current = currentRows[offset + length];
                             if (MatchesHistoryEntry(old, current)) { exact++; length++; }
-                            else if (old.Row.IsVariantOf(current, stationary: false) && CompatibleColor(old.Row, current)) length++;
+                            else if ((old.Row.IsVariantOf(current, stationary: false) ||
+                                old.Row.IsSameBodySenderVariantOf(current, stationary: false)) &&
+                                CompatibleColor(old.Row, current)) length++;
                             else break;
                         }
                         if (length >= 2 && exact >= 1 && (length > result.Length || length == result.Length && offset + length < result.End))

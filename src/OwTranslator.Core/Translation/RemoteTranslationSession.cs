@@ -81,6 +81,17 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         return copied >= 2 && copied * 3 >= 2 * source.Length && copied * 2 >= result.Length;
     }
 
+    internal bool TryFindCachedFast(RemoteTranslator service, TranslationRequest request, AppConfig config,
+        GlossaryEngine glossary, out string text)
+    {
+        if (service.Id == ProviderId.OpenAiCompatible && !request.AiContext.IsDefaultOrEmpty)
+        {
+            text = "";
+            return false;
+        }
+        return cache.TryGet(Key(service, request, config, glossary), out text!);
+    }
+
     internal TranslationResult? FindCached(RemoteTranslator service, TranslationRequest request, AppConfig config,
         GlossaryEngine glossary, TranslationBudget budget, CancellationToken ct)
     {
@@ -212,10 +223,15 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                 countFailure = ex.StatusCode is null or HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout ||
                     (int)ex.StatusCode >= 500;
             }
-            catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException or TimeoutException) { }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException) { }
+            catch (Exception ex) when (ex is IOException or TimeoutException)
+            {
+                networkFailure = true;
+            }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested && gate.IsCurrent(original.PolicyGeneration, original.TimelineEpoch))
             {
-                // A provider timeout is a failure. A user's cancellation never increments the circuit.
+                // A provider timeout is a route-bound network failure. A user's cancellation never increments the circuit.
+                networkFailure = true;
             }
 
             ct.ThrowIfCancellationRequested();

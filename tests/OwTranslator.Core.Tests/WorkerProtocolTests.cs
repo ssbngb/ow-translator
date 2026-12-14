@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.IO.Pipes;
 using OwTranslator.Core.Models;
+using OwTranslator.Core.Parsing;
 using OwTranslator.Ocr.OneOcr;
 using Xunit;
 
@@ -176,5 +177,176 @@ public sealed class WorkerProtocolTests
         BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(28), size);
         using var broken = new MemoryStream(header);
         await Assert.ThrowsAsync<InvalidDataException>(() => OneOcrPipeProtocol.ReadRequestAsync(broken, default));
+    }
+
+    [Fact]
+    public void PrefixRecoveryBuildsTightCropForLowConfidenceLatinBiasAndSkipsCleanSenders()
+    {
+        // Real Screenshot 2 word geometry: "[Tht]: lonely night" with conf=0.381 on "[Tht]:"
+        OcrWordToken[] lowConfWords =
+        [
+            new("[Tht]:", new(80, 262, 221, 301), 0.381f),
+            new("lonely", new(232, 261, 326, 301), 0.926f),
+            new("night", new(337, 261, 417, 301), 0.993f)
+        ];
+        Assert.True(OneOcrSenderPrefixRecovery.TryBuildCropSpec("[Tht]: lonely night", lowConfWords, 744, 576, out var spec));
+        Assert.Equal("Tht", spec.OldSender);
+        Assert.Equal(0.381f, spec.MinConfidence, 3);
+        // Right edge must clamp before the body word "lonely" (x=232) to prevent bleed
+        Assert.True(spec.X + spec.Width <= 232, $"Crop right {spec.X + spec.Width} bled into body word at 232.");
+        Assert.True(spec.X < 80 && spec.Y < 262 && spec.Y + spec.Height > 301);
+
+        // Clean English sender (conf=0.991) must NOT trigger re-OCR
+        OcrWordToken[] cleanWords =
+        [
+            new("[Tht]:", new(80, 262, 221, 301), 0.991f),
+            new("lonely", new(232, 261, 326, 301), 0.985f)
+        ];
+        Assert.False(OneOcrSenderPrefixRecovery.TryBuildCropSpec("[Tht]: lonely night", cleanWords, 744, 576, out _));
+
+        // Glued body token "]:67" after high-confidence Japanese words must NOT drag down sender confidence
+        OcrWordToken[] gluedBodyWords =
+        [
+            new("[", new(83, 324, 97, 358), 0.961f),
+            new("て", new(97, 324, 119, 358), 0.992f),
+            new("ん", new(128, 324, 150, 358), 0.996f),
+            new("い", new(163, 324, 185, 358), 0.994f),
+            new("]:67", new(199, 324, 273, 357), 0.629f)
+        ];
+        Assert.False(OneOcrSenderPrefixRecovery.TryBuildCropSpec("[てんい]:67", gluedBodyWords, 744, 576, out _));
+    }
+
+    [Fact]
+    public void PrefixRecoveryReplacesOnlySenderWhenIsolatedConfidenceIsSubstantiallyHigher()
+    {
+        OcrWordToken[] origWords =
+        [
+            new("[Thty]:", new(147, 360, 286, 399), 0.423f),
+            new("lonely", new(294, 361, 392, 399), 0.951f),
+            new("night", new(405, 361, 486, 399), 0.990f)
+        ];
+        Assert.True(OneOcrSenderPrefixRecovery.TryBuildCropSpec("[Thty]: lonely night", origWords, 1125, 606, out var spec));
+
+        // Isolated crop recovers "[てんい]:!" with high confidence on て/ん/い (trailing ":!" is outside brackets)
+        OcrWordToken[] cropWords =
+        [
+            new("[", new(10, 15, 24, 50), 0.97f),
+            new("て", new(25, 15, 49, 50), 0.993f),
+            new("ん", new(55, 15, 79, 50), 0.996f),
+            new("い", new(88, 15, 112, 50), 0.995f),
+            new("]:!", new(120, 15, 155, 50), 0.55f)
+        ];
+        Assert.True(OneOcrSenderPrefixRecovery.TryApplyRecoveredPrefix("[Thty]: lonely night", spec,
+            "[てんい]:!", cropWords, out string recovered));
+        Assert.Equal("[てんい]: lonely night", recovered);
+
+        // Reject low-confidence or garbage-symbol isolated reads
+        OcrWordToken[] weakCrop = [new("[あ]:", new(10, 15, 80, 50), 0.60f)];
+        Assert.False(OneOcrSenderPrefixRecovery.TryApplyRecoveredPrefix("[Thty]: lonely night", spec,
+            "[あ]:", weakCrop, out _));
+
+        OcrWordToken[] garbageCrop = [new("[Th\\]:", new(10, 15, 80, 50), 0.99f)];
+        Assert.False(OneOcrSenderPrefixRecovery.TryApplyRecoveredPrefix("[Thty]: lonely night", spec,
+            "[Th\\]:", garbageCrop, out _));
+    }
+
+    [Fact]
+    public void PrefixRecoveryHandlesCorruptedDelimitersBracketlessEastAsianCropAndTightRowClamping()
+    {
+        // Corrupted inner delimiters ("[(3]:", "[]1-]:") caused by Latin bias on Japanese/Chinese IDs
+        OcrWordToken[] corruptedParen =
+        [
+            new("[(3]:", new(17, 20, 87, 50), 0.210f),
+            new("nice", new(95, 20, 144, 49), 0.989f),
+            new("shot", new(152, 20, 208, 48), 0.989f)
+        ];
+        Assert.True(OneOcrSenderPrefixRecovery.TryBuildCropSpec("[(3]: nice shot", corruptedParen, 780, 240, out var parenSpec,
+            minTop: 15, maxBottom: 55));
+        Assert.True(parenSpec.Y >= 15 && parenSpec.Y + parenSpec.Height <= 55,
+            $"Tight row crop [{parenSpec.Y},{parenSpec.Y + parenSpec.Height}] crossed neighbor bounds [15,55].");
+        OcrWordToken[] haruCrop =
+        [
+            new("[", new(12, 14, 22, 44), 0.986f),
+            new("は", new(22, 14, 42, 44), 0.996f),
+            new("る", new(42, 14, 62, 44), 0.997f),
+            new("]:", new(62, 14, 78, 44), 0.982f)
+        ];
+        Assert.True(OneOcrSenderPrefixRecovery.TryApplyRecoveredPrefix("[(3]: nice shot", parenSpec,
+            "[はる]:", haruCrop, out string haruRecovered));
+        Assert.Equal("[はる]: nice shot", haruRecovered);
+
+        OcrWordToken[] corruptedBracket =
+        [
+            new("[]1-]:", new(19, 128, 96, 157), 0.365f),
+            new("nice", new(101, 128, 155, 157), 0.988f)
+        ];
+        Assert.True(OneOcrSenderPrefixRecovery.TryBuildCropSpec("[]1-]: nice shot", corruptedBracket, 780, 240, out var cjkSpec));
+        OcrWordToken[] xiaoyiCrop =
+        [
+            new("[", new(12, 14, 22, 44), 0.97f),
+            new("小", new(22, 14, 42, 44), 0.994f),
+            new("一", new(42, 14, 62, 44), 0.992f),
+            new("]:", new(62, 14, 78, 44), 0.96f)
+        ];
+        Assert.True(OneOcrSenderPrefixRecovery.TryApplyRecoveredPrefix("[]1-]: nice shot", cjkSpec,
+            "[小一]:", xiaoyiCrop, out string xiaoyiRecovered));
+        Assert.Equal("[小一]: nice shot", xiaoyiRecovered);
+
+        // Parenthesis / lenticular bracket variants on full-line OCR
+        OcrWordToken[] lenticularWords =
+        [
+            new("【Tht】:", new(20, 40, 120, 72), 0.35f),
+            new("lonely", new(130, 40, 210, 72), 0.98f)
+        ];
+        Assert.True(OneOcrSenderPrefixRecovery.TryBuildCropSpec("【Tht】: lonely night", lenticularWords, 780, 240, out var lentSpec));
+        Assert.True(OneOcrSenderPrefixRecovery.TryApplyRecoveredPrefix("【Tht】: lonely night", lentSpec,
+            "(てんい]:", haruCrop.Select((w, i) => i switch { 1 => w with { Text = "て" }, 2 => w with { Text = "ん" }, _ => w }).Append(new("い", new(58, 14, 72, 44), 0.995f)).ToArray(),
+            out string lentRecovered));
+        Assert.Equal("【てんい】: lonely night", lentRecovered);
+
+        // Low-contrast bright snow/sky: isolated crop drops thin '[' and ']' -> "あおい:" / "あおい!"
+        OcrWordToken[] snowWords =
+        [
+            new("[sl]:", new(19, 55, 110, 86), 0.104f),
+            new("group", new(116, 57, 189, 87), 0.991f),
+            new("up", new(197, 58, 233, 87), 0.992f)
+        ];
+        Assert.True(OneOcrSenderPrefixRecovery.TryBuildCropSpec("[sl]: group up", snowWords, 780, 240, out var snowSpec));
+        OcrWordToken[] bracketlessJa =
+        [
+            new("あ", new(20, 20, 40, 50), 0.991f),
+            new("お", new(40, 20, 60, 50), 0.995f),
+            new("い", new(60, 20, 80, 50), 0.997f),
+            new(":", new(80, 20, 90, 50), 0.372f)
+        ];
+        Assert.True(OneOcrSenderPrefixRecovery.TryApplyRecoveredPrefix("[sl]: group up", snowSpec,
+            "あおい:", bracketlessJa, out string snowRecovered));
+        Assert.Equal("[あおい]: group up", snowRecovered);
+
+        // Bracketless ASCII crop must remain rejected so random words never overwrite a sender
+        OcrWordToken[] bracketlessAscii = [new("Group:", new(20, 20, 90, 50), 0.995f)];
+        Assert.False(OneOcrSenderPrefixRecovery.TryApplyRecoveredPrefix("[sl]: group up", snowSpec,
+            "Group:", bracketlessAscii, out _));
+
+        // Leading Overwatch channel-badge glyph glued to '[' ("※[Tht]:") still triggers recovery,
+        // while a low-confidence detached badge word before a clean sender ("※" + "[てんい]:") does not.
+        OcrWordToken[] gluedIconLowConf =
+        [
+            new("※[Tht]:", new(29, 20, 140, 50), 0.35f),
+            new("lonely", new(150, 20, 240, 50), 0.99f)
+        ];
+        Assert.True(OneOcrSenderPrefixRecovery.TryBuildCropSpec("※[Tht]: lonely night", gluedIconLowConf, 780, 240, out var iconSpec));
+        Assert.True(OneOcrSenderPrefixRecovery.TryApplyRecoveredPrefix("※[Tht]: lonely night", iconSpec,
+            "[あおい]:", bracketlessJa.Prepend(new("[", new(10, 20, 20, 50), 0.98f)).Append(new("]:", new(80, 20, 96, 50), 0.96f)).ToArray(),
+            out string iconRecovered));
+        Assert.Equal("あおい", ChatLinePrefixRecognizer.Recognize(iconRecovered).SenderName);
+
+        OcrWordToken[] detachedIconCleanSender =
+        [
+            new("※", new(29, 20, 45, 50), 0.25f),
+            new("[てんい]:", new(50, 20, 140, 50), 0.99f),
+            new("caonima", new(150, 20, 240, 50), 0.99f)
+        ];
+        Assert.False(OneOcrSenderPrefixRecovery.TryBuildCropSpec("※ [てんい]: caonima", detachedIconCleanSender, 780, 240, out _));
     }
 }

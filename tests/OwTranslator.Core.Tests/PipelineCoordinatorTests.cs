@@ -968,4 +968,154 @@ public sealed class PipelineCoordinatorTests : IDisposable
             return result.Task.WaitAsync(ct);
         }
     }
+
+    [Fact]
+    public async Task BurstResolvesWarmL1CacheWithoutEnteringRemoteQueueAndLocalOnlySkipsCache()
+    {
+        var requests = Channel.CreateUnbounded<TaskCompletionSource<HttpResponseMessage>>();
+        using var policy = new PolicyGate(new()
+        {
+            TranslationMode = TranslationMode.Ai, AllowAiFallback = false, EnableAiContext = false
+        }, (_, _) => new WaveHandler(requests), timeProvider: clock);
+        var hybrid = new HybridTranslator(policy, new(), clock);
+        using var subject = new PipelineCoordinator(policy, hybrid, clock);
+
+        // Warm L1 cache with a non-glossary phrase.
+        var warmRows = new[] { new OcrLine("[Kim]: watch the left stairs", new(0, 0, 180, 20), ChatChannel.Team, 1) };
+        Assert.Empty(ObserveRows(warmRows, subject));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var warmCommit = Assert.Single(ObserveRows(warmRows, subject));
+        var warmReq = await requests.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        warmReq.SetResult(new(HttpStatusCode.OK) { Content = new StringContent("""{"choices":[{"message":{"content":"看左边楼梯"}}]}""") });
+        Assert.Equal("看左边楼梯", (await warmCommit.Completion.WaitAsync(TimeSpan.FromSeconds(2))).TranslatedText);
+
+        // Burst 20 lines where the last line hits L1 cache while the first 19 saturate the remote queue.
+        subject.InvalidateCaptureGeneration();
+        var rows = Enumerable.Range(1, 20).Select(i => new OcrLine(
+            i == 20 ? "[Ana]: watch the left stairs" : $"[Kim]: burst remote line {i}",
+            new RectD(0, 30 * i, 180, 30 * i + 20), ChatChannel.Team, 1)).ToArray();
+        Assert.Empty(ObserveRows(rows, subject));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var commits = ObserveRows(rows, subject);
+        Assert.Equal(20, commits.Count);
+
+        // Line 20 must already be synchronously completed from L1 cache before any remote wave replies.
+        Assert.True(commits[^1].Completion.IsCompletedSuccessfully);
+        var cachedMsg = await commits[^1].Completion;
+        Assert.Equal(MessageStatus.Translated, cachedMsg.Status);
+        Assert.Equal("看左边楼梯", cachedMsg.TranslatedText);
+
+        // Switching to LocalOnly must never resolve from remote L1 cache.
+        policy.UpdatePolicy(new() { TranslationMode = TranslationMode.LocalOnly });
+        var localProbe = new TranslationRequest("watch the left stairs", DetectedLanguage.English,
+            DetectedLanguage.Chinese, TranslationDirection.Incoming, policy.Snapshot.Generation);
+        Assert.False(hybrid.TryResolveLocal(localProbe, out _));
+    }
+
+    private sealed class LambdaHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => send(request, ct);
+    }
+
+    [Fact]
+    public async Task FreeChainFastCacheReportsActualCachedProviderAndRejectsStaleGeneration()
+    {
+        using var policy = new PolicyGate(new() { TranslationMode = TranslationMode.Free, EnableGoogleFallback = false },
+            (uri, _) => new LambdaHandler((request, _) =>
+            {
+                if (request.RequestUri!.IdnHost == "api.mymemory.translated.net")
+                {
+                    return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"responseData":{"translatedText":"撤退集合"}}""",
+                            System.Text.Encoding.UTF8, "application/json")
+                    });
+                }
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable));
+            }), timeProvider: clock);
+        var hybrid = new HybridTranslator(policy, new(), clock);
+        long gen = policy.Snapshot.Generation;
+        var request = new TranslationRequest("fall back and regroup", DetectedLanguage.English,
+            DetectedLanguage.Chinese, TranslationDirection.Incoming, gen);
+
+        var translated = await hybrid.TranslateAsync(request, TimeSpan.FromSeconds(3), default);
+        Assert.Equal(new TranslationResult("撤退集合", ProviderId.MyMemory), translated);
+
+        Assert.True(hybrid.TryResolveLocal(request, out string cached, out ProviderId provider));
+        Assert.Equal("撤退集合", cached);
+        Assert.Equal(ProviderId.MyMemory, provider);
+
+        // Stale policy generation must never resolve from fast cache.
+        Assert.False(hybrid.TryResolveLocal(request with { PolicyGeneration = gen + 1 }, out _, out _));
+    }
+
+    [Fact]
+    public async Task RecoveredMiddleRowDoesNotAppendOutOfOrderToAiContext()
+    {
+        var recordings = Channel.CreateUnbounded<JsonElement>();
+        using var policy = new PolicyGate(new()
+        {
+            TranslationMode = TranslationMode.Ai, AllowAiFallback = false, EnableAiContext = true
+        }, (_, _) => new AiPayloadRecorder(recordings.Writer), timeProvider: clock);
+        var hybrid = new HybridTranslator(policy, new(), clock);
+        using var subject = new PipelineCoordinator(policy, hybrid, clock);
+
+        byte bg = 1;
+        async Task CommitFrame(OcrLine[] rows)
+        {
+            byte frameBg = bg++;
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            Assert.Empty(ObserveRows(rows, subject, background: frameBg, hasBrightText: true));
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            var commits = ObserveRows(rows, subject, background: frameBg, hasBrightText: true);
+            await Task.WhenAll(commits.Select(c => c.Completion)).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        // First observe top & bottom rows (middle row temporarily occluded/missed).
+        await CommitFrame([
+            new("[Alpha]: 先守高台", new(0, 0, 180, 18), ChatChannel.Team, 1),
+            new("[Gamma]: 等我大招", new(0, 48, 180, 66), ChatChannel.Team, 1)
+        ]);
+        // Now middle row appears between Alpha and Gamma and is recovered via BeforeSeq.
+        await CommitFrame([
+            new("[Alpha]: 先守高台", new(0, 0, 180, 18), ChatChannel.Team, 1),
+            new("[Beta]: 刚才漏掉的旧话", new(0, 24, 180, 42), ChatChannel.Team, 1),
+            new("[Gamma]: 等我大招", new(0, 48, 180, 66), ChatChannel.Team, 1)
+        ]);
+        // Now a fresh foreign line arrives; its AI context must keep chronological order without Beta appended at tail.
+        await CommitFrame([
+            new("[Alpha]: 先守高台", new(0, 0, 180, 18), ChatChannel.Team, 1),
+            new("[Beta]: 刚才漏掉的旧话", new(0, 24, 180, 42), ChatChannel.Team, 1),
+            new("[Gamma]: 等我大招", new(0, 48, 180, 66), ChatChannel.Team, 1),
+            new("[Delta]: push point right now", new(0, 72, 180, 90), ChatChannel.Team, 1)
+        ]);
+
+        var messages = await recordings.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        var ctx = JsonSerializer.Deserialize<string[]>(messages[1].GetProperty("content").GetString()!)!;
+        Assert.Equal(["先守高台", "等我大招"], ctx);
+    }
+
+    [Fact]
+    public async Task EarlyExpiredCommitIncrementsHealthDropCounter()
+    {
+        using var policy = new PolicyGate(new() { TranslationMode = TranslationMode.Free }, timeProvider: clock);
+        using var subject = new PipelineCoordinator(policy, new InstantTranslator(), clock);
+        var rows = new[] { new OcrLine("[Kim]: push high ground now", new(0, 0, 180, 18), ChatChannel.Team, 1) };
+
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        Assert.Empty(ObserveRows(rows, subject, background: 1, hasBrightText: true));
+
+        // Second frame captured within deadline, but OCR returns after the 4s message age budget has elapsed.
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var permit = subject.CheckCapture(new(), engine);
+        Assert.NotNull(permit);
+        var frame = new CaptureFrame(2, 1, 8, [2, 0, 0, 0, 0, 0, 0, 0],
+            subject.NowMs, permit!.CaptureGeneration, permit.TimelineEpoch);
+        Assert.True(subject.TryBeginOcr(permit, frame, _ => true));
+        clock.Advance(TimeSpan.FromMilliseconds(4000));
+        var commit = Assert.Single(subject.CompleteOcr(permit, frame, rows));
+
+        Assert.Equal(MessageStatus.Expired, (await commit.Completion).Status);
+        Assert.Equal(1, subject.Health.Snapshot(0, 0, 0).QueueExpiredOrDropped);
+    }
 }

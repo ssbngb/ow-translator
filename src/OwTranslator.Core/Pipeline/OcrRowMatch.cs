@@ -12,8 +12,9 @@ internal sealed class MatchRow(ParsedMessage row)
     private string? body;
 
     internal ParsedMessage Value { get; } = row;
-    internal string? Sender => Value.SenderName is { } name ? sender ??= OcrRowMatch.Normalize(name) : null;
+    internal string? Sender => Value.SenderName is { } name ? sender ??= OcrRowMatch.NormalizeSender(name) : null;
     internal string Body => body ??= OcrRowMatch.NormalizeForMatch(Value.Body);
+    internal string BodyDistinctKey => BodyEdit.Text.Length > 0 ? BodyEdit.Text : Body;
     private EditText SenderEdit => senderEdit ??= new(Sender!);
     private EditText BodyEdit
     {
@@ -25,16 +26,35 @@ internal sealed class MatchRow(ParsedMessage row)
         }
     }
 
+    internal bool SameSender(MatchRow other) =>
+        string.Equals(Sender, other.Sender, StringComparison.OrdinalIgnoreCase);
+
     internal bool IsVariantOf(MatchRow other, bool stationary)
     {
         if (Value.Status != other.Value.Status || Value.SenderName == null || other.Value.SenderName == null ||
             !RowAlignment.CanIgnoreHistoryColor(this, other)) return false;
 
+        if (!SameSender(other))
+            return string.Equals(BodyEdit.Text, other.BodyEdit.Text, StringComparison.OrdinalIgnoreCase) &&
+                SenderEdit.IsOneEditFrom(other.SenderEdit, sender: true);
+        return IsBodyVariantOf(other, stationary);
+    }
+
+    internal bool IsSameBodySenderVariantOf(MatchRow other, bool stationary = true) =>
+        Value.Status == other.Value.Status &&
+        Value.SenderName != null && other.Value.SenderName != null &&
+        !SameSender(other) &&
+        RowAlignment.CanIgnoreHistoryColor(this, other) &&
+        (BodyEdit.Text.Length > 0
+            ? IsBodyVariantOf(other, stationary)
+            : string.Equals(Body, other.Body, StringComparison.OrdinalIgnoreCase));
+
+    private bool IsBodyVariantOf(MatchRow other, bool stationary)
+    {
         var a = BodyEdit;
         var b = other.BodyEdit;
-        if (Sender != other.Sender)
-            return a.Text == b.Text && SenderEdit.IsOneEditFrom(other.SenderEdit, sender: true);
-        return a.Text == b.Text || OcrRowMatch.SameWithoutSpaces(a.Text, b.Text) ||
+        return string.Equals(a.Text, b.Text, StringComparison.OrdinalIgnoreCase) ||
+            OcrRowMatch.SameWithoutSpaces(a.Text, b.Text, ignoreCase: true) ||
             Value.HasWrappedBody && StartsWithCompleteWords(a.Text, b.Text) ||
             other.Value.HasWrappedBody && StartsWithCompleteWords(b.Text, a.Text) ||
             OcrRowMatch.SameHangulJamoSkeleton(a.Text, b.Text) ||
@@ -44,7 +64,7 @@ internal sealed class MatchRow(ParsedMessage row)
 
     private static bool StartsWithCompleteWords(string full, string prefix) =>
         prefix.Length != 0 && full.Length > prefix.Length && full[prefix.Length] == ' ' &&
-        full.StartsWith(prefix, StringComparison.Ordinal);
+        full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
 }
 
 internal sealed class EditText(string text)
@@ -107,7 +127,27 @@ internal static class OcrRowMatch
 
     internal static string Normalize(string text)
     {
-        if (text.Any(c => c is >= '\uff01' and <= '\uff5e'))
+        if (text.Length == 0) return text;
+        bool hasFullwidth = false;
+        bool needsWhitespaceNormalize = false;
+        bool prevSpace = true;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c is >= '\uff01' and <= '\uff5e') hasFullwidth = true;
+            if (char.IsWhiteSpace(c))
+            {
+                if (c != ' ' || prevSpace || i == text.Length - 1) needsWhitespaceNormalize = true;
+                prevSpace = true;
+            }
+            else
+            {
+                prevSpace = false;
+            }
+        }
+        if (!hasFullwidth && !needsWhitespaceNormalize && text.IsNormalized())
+            return text;
+        if (hasFullwidth)
             text = string.Create(text.Length, text, static (folded, input) =>
             {
                 for (int i = 0; i < input.Length; i++)
@@ -122,6 +162,18 @@ internal static class OcrRowMatch
     {
         string normalized = Normalize(text);
         if (!normalized.Contains(' ')) return normalized;
+        bool hasRemovable = false;
+        for (int i = 0; i < normalized.Length; i++)
+        {
+            if (normalized[i] != ' ') continue;
+            if (i + 1 < normalized.Length && IsClosingOrSentencePunctuation(normalized[i + 1]) ||
+                i > 0 && IsOpeningPunctuation(normalized[i - 1]))
+            {
+                hasRemovable = true;
+                break;
+            }
+        }
+        if (!hasRemovable) return normalized;
         var sb = new StringBuilder(normalized.Length);
         for (int i = 0; i < normalized.Length; i++)
         {
@@ -144,7 +196,25 @@ internal static class OcrRowMatch
     private static bool IsOpeningPunctuation(char c) =>
         c is '(' or '[' or '{' or '（' or '【';
 
-    internal static bool SameWithoutSpaces(string a, string b)
+    internal static string NormalizeSender(string text) => CollapseCjkSpaces(Normalize(text));
+
+    internal static bool HasEastAsianScript(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            int cp = rune.Value;
+            if (LanguageDetector.IsKana(cp) || LanguageDetector.IsHan(cp) || LanguageDetector.IsHangul(cp))
+                return true;
+        }
+        return false;
+    }
+
+    internal static bool IsCrossScriptSenderPair(string? a, string? b) =>
+        !string.IsNullOrEmpty(a) && !string.IsNullOrEmpty(b) &&
+        HasEastAsianScript(a) != HasEastAsianScript(b);
+
+    internal static bool SameWithoutSpaces(string a, string b, bool ignoreCase = false)
     {
         int i = 0, j = 0;
         while (true)
@@ -152,7 +222,8 @@ internal static class OcrRowMatch
             while (i < a.Length && a[i] == ' ') i++;
             while (j < b.Length && b[j] == ' ') j++;
             if (i == a.Length || j == b.Length) return i == a.Length && j == b.Length;
-            if (a[i] != b[j]) return false;
+            char ca = a[i], cb = b[j];
+            if (ca != cb && (!ignoreCase || char.ToUpperInvariant(ca) != char.ToUpperInvariant(cb))) return false;
             i++;
             j++;
         }
@@ -168,14 +239,25 @@ internal static class OcrRowMatch
 
     internal static bool IsSingleEdit(Rune[] a, Rune[] b, bool letterEdit, bool glyphSwap)
     {
-        if (a.AsSpan().SequenceEqual(b)) return true;
+        if (SequenceEqualIgnoreCase(a, b)) return true;
         if ((!letterEdit && !glyphSwap) || Math.Abs(a.Length - b.Length) > 1) return false;
         if (a.Length > b.Length) (a, b) = (b, a);
         int i = 0;
-        while (i < a.Length && a[i] == b[i]) i++;
-        if (a.Length < b.Length) return letterEdit && Rune.IsLetter(b[i]) && a.AsSpan(i).SequenceEqual(b.AsSpan(i + 1));
+        while (i < a.Length && SameRuneIgnoreCase(a[i], b[i])) i++;
+        if (a.Length < b.Length) return letterEdit && Rune.IsLetter(b[i]) && SequenceEqualIgnoreCase(a.AsSpan(i), b.AsSpan(i + 1));
         return (letterEdit && Rune.IsLetter(a[i]) && Rune.IsLetter(b[i]) || glyphSwap && AreSimilarGlyphs(a[i], b[i])) &&
-            a.AsSpan(i + 1).SequenceEqual(b.AsSpan(i + 1));
+            SequenceEqualIgnoreCase(a.AsSpan(i + 1), b.AsSpan(i + 1));
+    }
+
+    private static bool SameRuneIgnoreCase(Rune x, Rune y) =>
+        x == y || Rune.IsLetter(x) && Rune.IsLetter(y) && Rune.ToLowerInvariant(x) == Rune.ToLowerInvariant(y);
+
+    private static bool SequenceEqualIgnoreCase(ReadOnlySpan<Rune> a, ReadOnlySpan<Rune> b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++)
+            if (!SameRuneIgnoreCase(a[i], b[i])) return false;
+        return true;
     }
 
     internal static bool HasEnoughLetters(string text)
@@ -266,6 +348,16 @@ internal static class OcrRowMatch
     private static string CollapseAdjacentSpaces(string text, bool cjkAndHangul)
     {
         if (!text.Contains(' ')) return text;
+        bool hasRemovable = false;
+        for (int i = 1; i + 1 < text.Length; i++)
+        {
+            if (text[i] == ' ' && MatchesScript(text[i - 1], cjkAndHangul) && MatchesScript(text[i + 1], cjkAndHangul))
+            {
+                hasRemovable = true;
+                break;
+            }
+        }
+        if (!hasRemovable) return text;
         var sb = new StringBuilder(text.Length);
         for (int i = 0; i < text.Length; i++)
         {

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Pipeline;
 using OwTranslator.Core.Translation;
+using OwTranslator.Ocr.Imaging;
 using Xunit;
 
 namespace OwTranslator.Core.Tests;
@@ -54,5 +55,29 @@ public sealed class AllocationTests
                 throw new InvalidOperationException(value);
         });
         Assert.True(bytes < 4096, $"allocated {bytes}");
+    }
+
+    [Fact]
+    public void FrameAlphaAndBilinearResizeStayZeroAllocation()
+    {
+        const int width = 501, height = 251, stride = width * 4 + 12;
+        var raw = new byte[stride * height];
+        for (int i = 0; i < raw.Length; i++) raw[i] = (byte)(i * 31 + 17);
+        var frame = new CaptureFrame(width, height, stride, raw, 0, 0, 0);
+        var scaled = OcrImagePreprocessor.Resize(frame, 1.5);
+        byte[] reusable = scaled.BgraData;
+
+        long frameBytes = Measure("frameAlpha501x251", 100, () =>
+        {
+            _ = new CaptureFrame(width, height, stride, raw, 0, 0, 0);
+        });
+        long resizeBytes = Measure("resize501x251_1.5x", 60, () =>
+        {
+            var img = OcrImagePreprocessor.ResizeInto(frame, 1.5, reusable);
+            reusable = img.BgraData;
+        });
+
+        Assert.True(frameBytes < 256, $"frame allocated {frameBytes}");
+        Assert.True(resizeBytes < 256, $"resize allocated {resizeBytes}");
     }
 }

@@ -42,6 +42,9 @@ public sealed class Win32ReplyClipboard : IReplyClipboard, IDisposable
     private int disposed;
     // Accessed only on the clipboard STA.
     private int pending;
+    private int recoveryAttempts;
+    private const int MaxRecoveryAttempts = 75;
+    private const int MaxShutdownRecoveryAttempts = 5;
     private DataObject? current;
     private DispatcherTimer? recovery;
 
@@ -173,12 +176,16 @@ public sealed class Win32ReplyClipboard : IReplyClipboard, IDisposable
 
     private void ScheduleRecovery()
     {
+        recoveryAttempts = 0;
         if (recovery == null)
         {
             recovery = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
             recovery.Tick += (_, _) =>
             {
-                if (current is { } data && TryPersist(data) == null) return;
+                recoveryAttempts++;
+                int limit = Volatile.Read(ref disposed) != 0 ? MaxShutdownRecoveryAttempts : MaxRecoveryAttempts;
+                if (current is { } data && TryPersist(data) == null && recoveryAttempts < limit) return;
+                if (recoveryAttempts >= limit) current = null;
                 recovery.Stop();
                 MaybeShutdown();
             };

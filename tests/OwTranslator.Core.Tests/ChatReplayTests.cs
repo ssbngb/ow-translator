@@ -920,4 +920,331 @@ public class ChatReplayTests
         Assert.Empty(replay.Observe(reopened));
         Assert.Equal(4, replay.Consensus.Timeline.Messages.Count);
     }
+
+    [Fact]
+    public void CrossScriptAndShortSenderJitterNeverDuplicatesStationaryOrScrolledRows()
+    {
+        var replay = new Replay();
+
+        // 1) Initial rows: "[てんい]: djdj" + "[Tht]: lonely night" (OneOCR Latin bias on short Japanese ID).
+        Assert.Empty(replay.Observe(("[てんい]: djdj", 200, ChatChannel.Team), ("[Tht]: lonely night", 240, ChatChannel.Team)));
+        var first = replay.Observe(("[てんい]: djdj", 200, ChatChannel.Team), ("[Tht]: lonely night", 240, ChatChannel.Team));
+        Assert.Equal(new[] { "djdj", "lonely night" }, first.Select(c => c.Message.Body));
+
+        // 2) Bottom row sender jitters across short/multi-edit/cross-script readings at the exact same slot.
+        foreach (string sender in new[] { "Thl", "Thti", "Thty", "てんい", "Tht" })
+        {
+            Assert.Empty(replay.Observe(("[てんい]: djdj", 200, ChatChannel.Team), ($"[{sender}]: lonely night", 240, ChatChannel.Team)));
+            Assert.Empty(replay.Observe(("[てんい]: djdj", 200, ChatChannel.Team), ($"[{sender}]: lonely night", 240, ChatChannel.Team)));
+        }
+
+        // 3) User sends "67" (SkippedLocal) and "caonima" while confirmation oscillates "[Thl]" <-> "[てんい]".
+        Assert.Empty(replay.Observe(
+            ("[てんい]: djdj", 200, ChatChannel.Team),
+            ("[Tht]: lonely night", 240, ChatChannel.Team),
+            ("[てんい]: 67", 279, ChatChannel.Team),
+            ("[Thl]: caonima", 318, ChatChannel.Team)));
+        var confirmed = replay.Observe(
+            ("[てんい]: djdj", 200, ChatChannel.Team),
+            ("[Tht]: lonely night", 240, ChatChannel.Team),
+            ("[てんい]: 67", 279, ChatChannel.Team),
+            ("[てんい]: caonima", 318, ChatChannel.Team));
+        Assert.Equal(new[] { "67", "caonima" }, confirmed.Select(c => c.Message.Body));
+        Assert.Equal("てんい", confirmed[^1].Message.SenderName);
+
+        // 4) Interior row ("lonely night") and bottom row ("caonima") jitter in place across multiple frames.
+        foreach (var (mid, bot) in new[] { ("Thl", "てんい"), ("Thti", "Thl"), ("Thty", "Thl"), ("てんい", "てんい") })
+        {
+            var frame = new[]
+            {
+                ("[てんい]: djdj", 200, ChatChannel.Team),
+                ($"[{mid}]: lonely night", 240, ChatChannel.Team),
+                ("[てんい]: 67", 279, ChatChannel.Team),
+                ($"[{bot}]: caonima", 318, ChatChannel.Team)
+            };
+            Assert.Empty(replay.Observe(frame));
+            Assert.Empty(replay.Observe(frame));
+        }
+
+        // 5) Chat scrolls up by 80px as two Korean messages arrive, while old rows still jitter sender names.
+        var scrolled = new[]
+        {
+            ("[てんい]: djdj", 120, ChatChannel.Team),
+            ("[Thty]: lonely night", 160, ChatChannel.Team),
+            ("[てんい]: 67", 199, ChatChannel.Team),
+            ("[Thl]: caonima", 238, ChatChannel.Team),
+            ("[てんい]: DJ DJ 외로운 밤", 278, ChatChannel.Team),
+            ("[てんい]: 나한테 종 줘", 318, ChatChannel.Team)
+        };
+        Assert.Empty(replay.Observe(scrolled));
+        var added = replay.Observe(scrolled);
+        Assert.Equal(new[] { "DJ DJ 외로운 밤", "나한테 종 줘" }, added.Select(c => c.Message.Body));
+        Assert.Empty(replay.Observe(scrolled));
+        Assert.Equal(6, replay.Consensus.Timeline.Messages.Count);
+    }
+
+    [Fact]
+    public void ScrolledSameBodyDifferentSendersStillCommitNewBottomPlayer()
+    {
+        // Case A: 2-row box scrolls with zero stationary exact anchors: [Kim, Ana] -> [Ana, Bob].
+        var replayA = new Replay();
+        Assert.Empty(replayA.Observe(("[Kim]: gg", 75, ChatChannel.Team), ("[Ana]: gg", 100, ChatChannel.Team)));
+        Assert.Equal(2, replayA.Observe(("[Kim]: gg", 75, ChatChannel.Team), ("[Ana]: gg", 100, ChatChannel.Team)).Count);
+        Assert.Empty(replayA.Observe(("[Ana]: gg", 75, ChatChannel.Team), ("[Bob]: gg", 100, ChatChannel.Team)));
+        var bobA = Assert.Single(replayA.Observe(("[Ana]: gg", 75, ChatChannel.Team), ("[Bob]: gg", 100, ChatChannel.Team))).Message;
+        Assert.Equal((3L, "Bob", "gg"), (bobA.Seq, bobA.SenderName, bobA.Body));
+
+        // Case B: 3-row box with duplicate top sender scrolls by 1 row: [Scout, Scout, Kim] -> [Scout, Kim, Bob].
+        var replayB = new Replay();
+        (string, int, ChatChannel)[] before =
+        [
+            ("[Scout]: gg", 50, ChatChannel.Team),
+            ("[Scout]: gg", 75, ChatChannel.Team),
+            ("[Kim]: gg", 100, ChatChannel.Team)
+        ];
+        (string, int, ChatChannel)[] after =
+        [
+            ("[Scout]: gg", 50, ChatChannel.Team),
+            ("[Kim]: gg", 75, ChatChannel.Team),
+            ("[Bob]: gg", 100, ChatChannel.Team)
+        ];
+        Assert.Empty(replayB.Observe(before));
+        Assert.Equal(3, replayB.Observe(before).Count);
+        Assert.Empty(replayB.Observe(after));
+        var bobB = Assert.Single(replayB.Observe(after)).Message;
+        Assert.Equal((4L, "Bob", "gg"), (bobB.Seq, bobB.SenderName, bobB.Body));
+    }
+
+    [Fact]
+    public void PunctuationOnlyDifferentBodiesDoNotCollapseAcrossSenders()
+    {
+        var replay = new Replay();
+        Assert.Empty(replay.Observe(("[Scout]: hold", 50, ChatChannel.Team), ("[Kim]: ?", 75, ChatChannel.Team)));
+        Assert.Equal(2, replay.Observe(("[Scout]: hold", 50, ChatChannel.Team), ("[Kim]: ?", 75, ChatChannel.Team)).Count);
+        Assert.Empty(replay.Observe(("[Scout]: hold", 50, ChatChannel.Team), ("[Bob]: !", 75, ChatChannel.Team)));
+        var added = Assert.Single(replay.Observe(("[Scout]: hold", 50, ChatChannel.Team), ("[Bob]: !", 75, ChatChannel.Team))).Message;
+        Assert.Equal((3L, "Bob", "!"), (added.Seq, added.SenderName, added.Body));
+    }
+
+    [Fact]
+    public void CjkSenderSpaceCaseJitterCombinedBodyJitterAndAllSenderJitterNeverDuplicate()
+    {
+        // 1) Lone row CJK sender space jitter + case jitter must never duplicate
+        var lone = new Replay();
+        Assert.Empty(lone.Observe(("[てんい]: lonely night", 200, ChatChannel.Team)));
+        Assert.Equal(1, Assert.Single(lone.Observe(("[てんい]: lonely night", 200, ChatChannel.Team))).Message.Seq);
+        foreach (string variant in new[]
+        {
+            "[てん い]: lonely night",
+            "[て ん い]: lonely night",
+            "[てんい]: Lonely Night",
+            "[てんい]: LONELY NIGHT"
+        })
+        {
+            Assert.Empty(lone.Observe((variant, 200, ChatChannel.Team)));
+            Assert.Empty(lone.Observe((variant, 200, ChatChannel.Team)));
+        }
+
+        // 2) Multi-row: ALL rows jitter sender simultaneously (on distinct bodies) + combined sender+body jitter
+        var replay = new Replay();
+        Assert.Empty(replay.Observe(
+            ("[Tht]: djdj", 200, ChatChannel.Team),
+            ("[Tht]: lonely night", 240, ChatChannel.Team)));
+        Assert.Equal(2, replay.Observe(
+            ("[Tht]: djdj", 200, ChatChannel.Team),
+            ("[Tht]: lonely night", 240, ChatChannel.Team)).Count);
+
+        // Both senders change simultaneously across distinct bodies -> must still align (0 duplicates)
+        Assert.Empty(replay.Observe(
+            ("[Thl]: djdj", 200, ChatChannel.Team),
+            ("[Thti]: lonely night", 240, ChatChannel.Team)));
+        Assert.Empty(replay.Observe(
+            ("[Thl]: djdj", 200, ChatChannel.Team),
+            ("[Thti]: lonely night", 240, ChatChannel.Team)));
+
+        // Combined sender jitter + 1-letter body jitter / case flip while anchored
+        Assert.Empty(replay.Observe(
+            ("[てんい]: djdj", 200, ChatChannel.Team),
+            ("[Thty]: Lonely nlght", 240, ChatChannel.Team)));
+        Assert.Empty(replay.Observe(
+            ("[てんい]: djdj", 200, ChatChannel.Team),
+            ("[Thty]: Lonely nlght", 240, ChatChannel.Team)));
+        Assert.Equal(2, replay.Consensus.Timeline.Messages.Count);
+    }
+
+    [Fact]
+    public void RedChannelBleedTrackScrolledReplayAndBlockedConsensusJitterNeverDuplicate()
+    {
+        var replay = new Replay();
+
+        // 1) All-chat orange row bleeds to red SystemAlert over explosion and back -> 0 duplicates
+        Assert.Empty(replay.Observe(
+            ("[Scout]: hold left", 160, ChatChannel.Team),
+            ("[てんい]: nice shot", 200, ChatChannel.All)));
+        Assert.Equal(2, replay.Observe(
+            ("[Scout]: hold left", 160, ChatChannel.Team),
+            ("[てんい]: nice shot", 200, ChatChannel.All)).Count);
+        Assert.Empty(replay.Observe(
+            ("[Scout]: hold left", 160, ChatChannel.Team),
+            ("[てんい]: nice shot", 200, ChatChannel.SystemAlert)));
+        Assert.Empty(replay.Observe(
+            ("[Scout]: hold left", 160, ChatChannel.Team),
+            ("[てんい]: nice shot", 200, ChatChannel.SystemAlert)));
+
+        // 2) Visible row with jittered sender stays visible >4s, then becomes lone survivor (TrackScrolledRows must NOT age it out!)
+        Assert.Empty(replay.Observe(
+            ("[Scout]: hold left", 160, ChatChannel.Team),
+            ("[Thl]: nice shot", 200, ChatChannel.All),
+            ("[てんい]: push now", 240, ChatChannel.Team)));
+        Assert.Equal(3, Assert.Single(replay.Observe(
+            ("[Scout]: hold left", 160, ChatChannel.Team),
+            ("[Thl]: nice shot", 200, ChatChannel.All),
+            ("[てんい]: push now", 240, ChatChannel.Team))).Message.Seq);
+        replay.Advance(4000);
+        // "nice shot" was STILL visible the whole time; becoming the sole surviving row must NOT re-commit it!
+        Assert.Empty(replay.Observe(("[てんい]: nice shot", 200, ChatChannel.All)));
+        Assert.Empty(replay.Observe(("[てんい]: nice shot", 200, ChatChannel.All)));
+
+        // 3) Disjoint view advances historyStart, then old backlog reappears with sender jitter on interior row + 1 new line
+        Assert.Empty(replay.Observe(("[Peer]: flank right", 240, ChatChannel.Team)));
+        Assert.Equal(4, Assert.Single(replay.Observe(("[Peer]: flank right", 240, ChatChannel.Team))).Message.Seq);
+        var reopened = new[]
+        {
+            ("[Scout]: hold left", 160, ChatChannel.Team),
+            ("[Thti]: nice shot", 200, ChatChannel.All),
+            ("[てんい]: push now", 240, ChatChannel.Team),
+            ("[Peer]: flank right", 280, ChatChannel.Team),
+            ("[あおい]: group up", 320, ChatChannel.Team)
+        };
+        Assert.Empty(replay.Observe(reopened));
+        var added = Assert.Single(replay.Observe(reopened)).Message;
+        Assert.Equal((5L, "あおい", "group up"), (added.Seq, added.SenderName, added.Body));
+
+        // 4) Blocked confirmed candidate whose sender & channel jitter before the blocker clears must commit ONCE
+        var blocked = new Replay();
+        Assert.Empty(blocked.Observe(
+            ("[Ana]: wait one", 160, ChatChannel.Team),
+            ("[てんい]: caonima", 200, ChatChannel.Team)));
+        // Frame 2: top row changes body (stays unconfirmed), bottom row confirms as "[てんい]: caonima" (blocked behind top!)
+        Assert.Empty(blocked.Observe(
+            ("[Ana]: wait two", 160, ChatChannel.Team),
+            ("[てんい]: caonima", 200, ChatChannel.Team)));
+        // Frame 3: top row confirms, while already-confirmed bottom row jitters sender to "[Thl]" and channel to Unknown!
+        var flushed = blocked.Observe(
+            ("[Ana]: wait two", 160, ChatChannel.Team),
+            ("[Thl]: caonima", 200, ChatChannel.Unknown));
+        Assert.Equal(new[] { "wait two", "caonima" }, flushed.Select(c => c.Message.Body));
+        Assert.Equal("てんい", flushed[^1].Message.SenderName);
+        Assert.Empty(blocked.Observe(
+            ("[Ana]: wait two", 160, ChatChannel.Team),
+            ("[てんい]: caonima", 200, ChatChannel.Team)));
+        Assert.Equal(2, blocked.Consensus.Timeline.Messages.Count);
+    }
+
+    [Fact]
+    public void MultiJitterChaosGameplaySessionHasZeroDuplicatesAndZeroMisses()
+    {
+        var replay = new Replay();
+        var committed = new List<ChatMessage>();
+        void Feed(params (string Text, int Y, ChatChannel Channel)[] rows) =>
+            committed.AddRange(replay.Observe(rows).Select(c => c.Message));
+
+        // 1) Initial 3-row JP/KR/EN chat with cross-script Latin bias + 【】 bracket + CJK space jitter during confirmation.
+        Feed(
+            ("[Tht]: djdj", 160, ChatChannel.Team),
+            ("【소 라】: heal plz", 200, ChatChannel.Team),
+            ("[てん い]: lonely night", 240, ChatChannel.All));
+        Feed(
+            ("[てんい]: djdj", 160, ChatChannel.Team),
+            ("[소라]: heal plz", 200, ChatChannel.Team),
+            ("[Thl]: lonely night", 240, ChatChannel.SystemAlert));
+
+        // 2) Chaos frames: simultaneous all-sender jitter, case flips, combined sender+body 1-char jitter, channel bleed, 【】 brackets.
+        (string, int, ChatChannel)[][] chaosFrames =
+        [
+            [("[Thl]: DJDJ", 160, ChatChannel.Team), ("[소 라]: Heal plz", 200, ChatChannel.Unknown), ("[Thti]: lonely nlght", 240, ChatChannel.All)],
+            [("【てんい】: djdj", 160, ChatChannel.Unknown), ("[소라]: heal plz", 200, ChatChannel.Team), ("[てん い]: Lonely Night", 240, ChatChannel.SystemAlert)],
+            [("[Thty]: djdj", 160, ChatChannel.Team), ("[50ra]: heal plz", 200, ChatChannel.Team), ("[Tht]: lonely night", 240, ChatChannel.All)],
+            [("[てんい]: djdj", 160, ChatChannel.Team), ("[소라]: heal plz", 200, ChatChannel.Team), ("[てんい]: lonely night", 240, ChatChannel.All)]
+        ];
+        foreach (var frame in chaosFrames)
+        {
+            Feed(frame);
+            Feed(frame);
+        }
+
+        // 3) Chat fades out partially for 4.5s while jittered row stays visible, then new ZH & JP messages scroll in.
+        replay.Advance(4500);
+        Feed(("[Thl]: lonely night", 240, ChatChannel.All));
+        Feed(("[Thl]: lonely night", 240, ChatChannel.All));
+
+        var scrolled1 = new[]
+        {
+            ("[てんい]: djdj", 120, ChatChannel.Team),
+            ("[소 라]: heal plz", 160, ChatChannel.Team),
+            ("[Thti]: lonely night", 200, ChatChannel.All),
+            ("[小明]: 上车", 240, ChatChannel.Team),
+            ("[あおい]: nice ult", 280, ChatChannel.Team)
+        };
+        Feed(scrolled1);
+        Feed(scrolled1);
+
+        // 4) More jitter on scrolled rows (including garbage symbol in sender during confirmation of a new row).
+        Feed(
+            ("[Thl]: djdj", 120, ChatChannel.Team),
+            ("[소라]: heal plz", 160, ChatChannel.Team),
+            ("[てんい]: lonely night", 200, ChatChannel.SystemAlert),
+            ("[小 明]: 上车", 240, ChatChannel.Team),
+            ("[あおい]: nice ult", 280, ChatChannel.Unknown),
+            ("[はる\\]: group up", 320, ChatChannel.Team));
+        Feed(
+            ("[てんい]: djdj", 120, ChatChannel.Team),
+            ("[소라]: heal plz", 160, ChatChannel.Team),
+            ("[Tht]: lonely night", 200, ChatChannel.All),
+            ("[小明]: 上车", 240, ChatChannel.Team),
+            ("[あおい]: nice ult", 280, ChatChannel.Team),
+            ("[はる]: group up", 320, ChatChannel.Team));
+
+        // 5) Genuine repeat by another player after scroll ("[あおい]: gg" then "[Kim]: gg").
+        var gg1 = new[]
+        {
+            ("[あおい]: nice ult", 240, ChatChannel.Team),
+            ("[はる]: group up", 280, ChatChannel.Team),
+            ("[あおい]: gg", 320, ChatChannel.All)
+        };
+        Feed(gg1);
+        Feed(gg1);
+        var gg2 = new[]
+        {
+            ("[はる]: group up", 240, ChatChannel.Team),
+            ("[あおい]: gg", 280, ChatChannel.All),
+            ("[Kim]: gg", 320, ChatChannel.All)
+        };
+        Feed(gg2);
+        Feed(gg2);
+
+        // Exact 8 unique messages, zero duplicates, zero misses, clean canonical senders!
+        Assert.Equal(
+            new (string?, string, ChatChannel)[]
+            {
+                ("てんい", "djdj", ChatChannel.Team),
+                ("소라", "heal plz", ChatChannel.Team),
+                ("てん い", "lonely night", ChatChannel.All),
+                ("小明", "上车", ChatChannel.Team),
+                ("あおい", "nice ult", ChatChannel.Team),
+                ("はる", "group up", ChatChannel.Team),
+                ("あおい", "gg", ChatChannel.All),
+                ("Kim", "gg", ChatChannel.All)
+            },
+            committed.Select(m => (m.SenderName, m.Body, m.Channel)));
+        Assert.Equal(Enumerable.Range(1, 8).Select(i => (long)i), committed.Select(m => m.Seq));
+
+        // Guardrail: a short common lone reply ("gg") from a different cross-script player MUST still commit.
+        var shortReply = new Replay();
+        Assert.Empty(shortReply.Observe(("[てんい]: gg", 240, ChatChannel.All)));
+        Assert.Equal(1, Assert.Single(shortReply.Observe(("[てんい]: gg", 240, ChatChannel.All))).Message.Seq);
+        Assert.Empty(shortReply.Observe(("[Bob]: gg", 240, ChatChannel.All)));
+        var bobGg = Assert.Single(shortReply.Observe(("[Bob]: gg", 240, ChatChannel.All))).Message;
+        Assert.Equal((2L, "Bob", "gg"), (bobGg.Seq, bobGg.SenderName, bobGg.Body));
+    }
 }

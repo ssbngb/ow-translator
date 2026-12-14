@@ -12,6 +12,20 @@ namespace OwTranslator.App.UI;
 
 public partial class CalibrationOverlayWindow : Window
 {
+    private static readonly SolidColorBrush AmberBorderBrush = Freeze(Color.FromRgb(245, 158, 11));
+    private static readonly SolidColorBrush AmberTextBrush = Freeze(Color.FromRgb(251, 191, 36));
+    private static readonly SolidColorBrush ValidAccentBrush = Freeze(Color.FromRgb(56, 189, 248));
+    private static readonly SolidColorBrush InvalidAccentBrush = Freeze(Color.FromRgb(239, 68, 68));
+    private static readonly SolidColorBrush ValidTextBrush = Freeze(Color.FromRgb(74, 222, 128));
+    private static readonly SolidColorBrush ErrorTextBrush = Freeze(Color.FromRgb(248, 113, 113));
+
+    private static SolidColorBrush Freeze(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
     private readonly AppRuntimeHost host;
     private readonly GameWindowLocator games = new();
     private readonly bool demoMode;
@@ -120,10 +134,10 @@ public partial class CalibrationOverlayWindow : Window
             Canvas.SetTop(SelectionBorder, localRect.Y);
             SelectionBorder.Width = Math.Max(2, localRect.Width);
             SelectionBorder.Height = Math.Max(2, localRect.Height);
-            SelectionBorder.BorderBrush = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            SelectionBorder.BorderBrush = AmberBorderBrush;
             SizeBadge.Visibility = Visibility.Collapsed;
             UpdateDimMasks(localRect);
-            ValidationBanner.Foreground = new SolidColorBrush(Color.FromRgb(251, 191, 36));
+            ValidationBanner.Foreground = AmberTextBrush;
             ValidationBanner.Text = $"选区过小（{width} × {height} px），请拖拽覆盖完整聊天区域";
             return;
         }
@@ -146,16 +160,16 @@ public partial class CalibrationOverlayWindow : Window
         currentValid = errorMsg == null;
         ConfirmButton.IsEnabled = currentValid;
 
-        var accent = currentValid ? Color.FromRgb(56, 189, 248) : Color.FromRgb(239, 68, 68);
+        var accentBrush = currentValid ? ValidAccentBrush : InvalidAccentBrush;
         SelectionBorder.Visibility = Visibility.Visible;
-        SelectionBorder.BorderBrush = new SolidColorBrush(accent);
+        SelectionBorder.BorderBrush = accentBrush;
         Canvas.SetLeft(SelectionBorder, localRect.X);
         Canvas.SetTop(SelectionBorder, localRect.Y);
         SelectionBorder.Width = localRect.Width;
         SelectionBorder.Height = localRect.Height;
 
         SizeBadge.Visibility = Visibility.Visible;
-        SizeBadge.BorderBrush = new SolidColorBrush(accent);
+        SizeBadge.BorderBrush = accentBrush;
         SizeBadgeText.Text = currentValid
             ? $"✓ {width} × {height} px · 坐标 ({x}, {y})"
             : $"✗ {width} × {height} px · 不合规";
@@ -166,12 +180,12 @@ public partial class CalibrationOverlayWindow : Window
 
         if (currentValid)
         {
-            ValidationBanner.Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128));
+            ValidationBanner.Foreground = ValidTextBrush;
             ValidationBanner.Text = $"✓ 选区合规（{width} × {height} px），按 Enter 或点击「确认选区」保存";
         }
         else
         {
-            ValidationBanner.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
+            ValidationBanner.Foreground = ErrorTextBrush;
             ValidationBanner.Text = errorMsg;
         }
     }
@@ -209,9 +223,10 @@ public partial class CalibrationOverlayWindow : Window
             DialogResult = true;
             Close();
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            ValidationBanner.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
+            System.Diagnostics.Trace.TraceInformation("Calibration save rejected ({0}).", ex.GetType().Name);
+            ValidationBanner.Foreground = ErrorTextBrush;
             ValidationBanner.Text = "保存选区失败，请检查显示器布局和配置目录权限。";
         }
     }

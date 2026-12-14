@@ -1,3 +1,6 @@
+using System.Numerics;
+using System.Runtime.InteropServices;
+
 namespace OwTranslator.Core.Models;
 
 /// <summary>Owns a top-down BGRA8888 buffer. The producer transfers ownership at construction.</summary>
@@ -30,6 +33,33 @@ public sealed class CaptureFrame
         CapturedAtMs = capturedAtMs;
         CaptureGeneration = captureGeneration;
         TimelineEpoch = timelineEpoch;
+
+        ForceOpaqueAlpha(bgraData, width, height, stride);
+    }
+
+    internal static void ForceOpaqueAlpha(byte[] bgraData, int width, int height, int stride)
+    {
+        if (BitConverter.IsLittleEndian)
+        {
+            const uint alphaMask = 0xFF000000u;
+            var alphaVec = Vector.Create(alphaMask);
+            int vecCount = Vector<uint>.Count;
+            int rowBytes = width * 4;
+            for (int y = 0; y < height; y++)
+            {
+                var pixels = MemoryMarshal.Cast<byte, uint>(bgraData.AsSpan(y * stride, rowBytes));
+                int x = 0;
+                if (Vector.IsHardwareAccelerated)
+                {
+                    int limit = pixels.Length - vecCount;
+                    for (; x <= limit; x += vecCount)
+                        (Vector.LoadUnsafe(ref pixels[x]) | alphaVec).StoreUnsafe(ref pixels[x]);
+                }
+                for (; x < pixels.Length; x++)
+                    pixels[x] |= alphaMask;
+            }
+            return;
+        }
 
         for (int y = 0; y < height; y++)
         {

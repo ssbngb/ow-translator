@@ -4,6 +4,7 @@ using Xunit;
 
 namespace OwTranslator.Core.Tests;
 
+[Collection("ProcessGdi")]
 public class ScreenCaptureTests
 {
     private static readonly CaptureSelection Game = new(new(2, 3, 4, 2, 100, 90), 10, 25, 2048, 0,
@@ -177,6 +178,58 @@ public class ScreenCaptureTests
     {
         Assert.Equal(valid, CaptureSelection.IsSizeAllowed(width, height, stride, int.MaxValue));
     }
+
+    [Fact]
+    public void Win32CaptureDesktopReusesSurfaceAcrossCapturesAndReleasesGdiHandlesOnDispose()
+    {
+        nint process = GetCurrentProcess();
+        uint before = GetGuiResources(process, 0 /* GR_GDIOBJECTS */);
+        using (var native = new Win32CaptureDesktop())
+        {
+            byte[]? buf = null;
+            for (int i = 0; i < 60; i++)
+            {
+                var rect = i < 30 ? new PhysicalRect(0, 0, 16, 16) : new PhysicalRect(0, 0, 24, 12);
+                buf = native.CopyPixels(rect, buf, displayGeneration: i < 45 ? 0 : 1);
+                Assert.Equal(rect.Width * rect.Height * 4, buf.Length);
+            }
+            native.InvalidateSurface();
+        }
+        uint after = GetGuiResources(process, 0 /* GR_GDIOBJECTS */);
+        // Allow small unrelated OS noise (+4), but 60 captures must never leak 60+ DC/DIB handles.
+        Assert.True(after <= before + 4, $"GDI handle count grew from {before} to {after}.");
+    }
+
+    [Fact]
+    public void Win32WindowMonitorIgnoresStaleLastErrorForTopmostOrZeroExStyleWindows()
+    {
+        // Create a real visible zero-exstyle window (GWL_EXSTYLE == 0) so GetWindowLongW returns 0 legitimately.
+        nint zeroExStyleWindow = CreateWindowExW(0, "STATIC", null, 0x90000000 /* WS_POPUP | WS_VISIBLE */, 0, 0, 4, 4, 0, 0, 0, 0);
+        Assert.NotEqual(0, zeroExStyleWindow);
+        try
+        {
+            nint top = GetTopWindow(0);
+            if (top != 0)
+            {
+                SetLastError(5 /* ERROR_ACCESS_DENIED */);
+                Assert.Equal(0, Win32WindowMonitor.GetPreviousWindow(top));
+            }
+
+            // Exercise AddVisibleWindow -> GetWindowLong(GWL_EXSTYLE) with a poisoned thread LastError.
+            SetLastError(5 /* ERROR_ACCESS_DENIED */);
+            var monitor = new Win32WindowMonitor();
+            var state = monitor.ReadState(new CaptureSelection(
+                new(0, 0, 16, 16, 0, 0), 0, 0, 1024, 0, DemoMode: true,
+                ReplyBarWindow: zeroExStyleWindow, TranslationOverlayWindow: 0));
+            Assert.True(state.Desktop.Width > 0 && state.Desktop.Height > 0);
+            Assert.Contains(state.Windows, w => w.Handle == zeroExStyleWindow);
+        }
+        finally { DestroyWindow(zeroExStyleWindow); }
+    }
+
+    [DllImport("kernel32.dll")] private static extern nint GetCurrentProcess();
+    [DllImport("user32.dll")] private static extern uint GetGuiResources(nint hProcess, uint uiFlags);
+    [DllImport("user32.dll")] private static extern nint GetTopWindow(nint hWnd);
 
     private sealed class Desktop(params DesktopCaptureState[] states) : ICaptureDesktop, IWindowMonitor
     {

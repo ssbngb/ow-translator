@@ -150,6 +150,87 @@ public class OcrImagingTests
         Assert.Equal(ChatChannel.All, ChannelColorSampler.Apply(frame, line, false, false).Channel);
     }
 
+    [Theory]
+    [InlineData(2, 2, 12, 1.5)]
+    [InlineData(17, 13, 80, 1.0)]
+    [InlineData(501, 251, 2016, 1.5)]
+    [InlineData(600, 180, 2412, 2.0)]
+    [InlineData(123, 77, 492, 0.75)]
+    public void ResizeMatchesReferenceDoubleBilinearBitForBitAndPreservesPadding(int w, int h, int stride, double scale)
+    {
+        var raw = new byte[stride * h];
+        var rng = new Random(w * 997 + h * 31 + (int)(scale * 100));
+        rng.NextBytes(raw);
+        var originalPadding = new byte[h * (stride - w * 4)];
+        int padLen = stride - w * 4;
+        for (int y = 0; y < h; y++)
+            Array.Copy(raw, y * stride + w * 4, originalPadding, y * padLen, padLen);
+
+        var frame = new CaptureFrame(w, h, stride, raw, 0, 0, 0);
+        // Verify alpha = 255 on all pixels and padding untouched.
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++) Assert.Equal(255, frame.BgraData[y * stride + x * 4 + 3]);
+            Assert.True(frame.BgraData.AsSpan(y * stride + w * 4, padLen)
+                .SequenceEqual(originalPadding.AsSpan(y * padLen, padLen)));
+        }
+
+        var actual = OcrImagePreprocessor.Resize(frame, scale);
+        var expected = ReferenceResize(frame, scale);
+        Assert.Equal(expected.Length, actual.BgraData.Length);
+        Assert.True(expected.AsSpan().SequenceEqual(actual.BgraData),
+            $"Pixel mismatch for {w}x{h} (stride={stride}) @ {scale}x");
+
+        if (actual.Width != frame.Width || actual.Height != frame.Height)
+        {
+            var scalar = new byte[actual.BgraData.Length];
+            OcrImagePreprocessor.ResizeScalar(frame.BgraData, frame.Width, frame.Height, frame.Stride,
+                scalar, actual.Width, actual.Height, actual.Stride);
+            Assert.True(expected.AsSpan().SequenceEqual(scalar),
+                $"Scalar fallback pixel mismatch for {w}x{h} (stride={stride}) @ {scale}x");
+        }
+    }
+
+    private static byte[] ReferenceResize(CaptureFrame frame, double scale)
+    {
+        var (width, height) = OcrImagePreprocessor.GetScaledDimensions(frame.Width, frame.Height, scale);
+        int stride = width * 4;
+        var dst = new byte[stride * height];
+        byte[] src = frame.BgraData;
+        if (width == frame.Width && height == frame.Height)
+        {
+            for (int y = 0; y < height; y++)
+            {
+                src.AsSpan(y * frame.Stride, stride).CopyTo(dst.AsSpan(y * stride));
+                for (int i = y * stride + 3; i < (y + 1) * stride; i += 4) dst[i] = 255;
+            }
+            return dst;
+        }
+        for (int y = 0; y < height; y++)
+        {
+            double py = Math.Clamp((y + 0.5) * frame.Height / height - 0.5, 0, frame.Height - 1);
+            int y0 = (int)py, y1 = Math.Min(y0 + 1, frame.Height - 1);
+            double rw = py - y0;
+            for (int x = 0; x < width; x++)
+            {
+                double px = Math.Clamp((x + 0.5) * frame.Width / width - 0.5, 0, frame.Width - 1);
+                int x0 = (int)px, x1 = Math.Min(x0 + 1, frame.Width - 1);
+                double cw = px - x0;
+                int tl = y0 * frame.Stride + x0 * 4, tr = y0 * frame.Stride + x1 * 4;
+                int bl = y1 * frame.Stride + x0 * 4, br = y1 * frame.Stride + x1 * 4;
+                int o = y * stride + x * 4;
+                for (int c = 0; c < 3; c++)
+                {
+                    double top = src[tl + c] + (src[tr + c] - src[tl + c]) * cw;
+                    double bot = src[bl + c] + (src[br + c] - src[bl + c]) * cw;
+                    dst[o + c] = (byte)Math.Round(top + (bot - top) * rw, MidpointRounding.AwayFromZero);
+                }
+                dst[o + 3] = 255;
+            }
+        }
+        return dst;
+    }
+
     [Fact]
     public void ReusableScaleBufferPreservesEveryPixel()
     {

@@ -774,4 +774,24 @@ public sealed class AppRuntimeHostTests : IDisposable
         Assert.True(host.ValidateSelectionRect(candidate, [left, new(0, -100, 300, 300)]));
         Assert.False(host.ValidateSelectionRect(candidate, [left, new(2, -100, 300, 300)]));
     }
+
+    [Fact]
+    public async Task SystemResumeRefreshesCaptureSurfaceWithoutForcingDemoRecalibration()
+    {
+        host.UpdateConfig(host.Config with { DemoMode = true, DemoCaptureRect = new(10, 12, 20, 10) });
+        capture.Status = CaptureStatus.DesktopUnavailable;
+        host.StartMonitoring();
+        await Until(() => host.Status.PauseReason == CaptureStatus.DesktopUnavailable);
+        long displayBefore = capture.DisplayGeneration;
+        long captureBefore = host.Status.CaptureGeneration;
+
+        capture.Status = CaptureStatus.Captured;
+        host.NotifySystemResumed();
+
+        Assert.Equal(displayBefore + 1, capture.DisplayGeneration);
+        Assert.True(host.Status.CaptureGeneration > captureBefore);
+        Assert.Null(host.Status.PauseReason);
+        Assert.Equal(MonitoringState.Monitoring, host.Status.MonitoringState);
+        await Until(() => capture.Calls > 1 && host.Status.MonitoringState == MonitoringState.Monitoring);
+    }
 }

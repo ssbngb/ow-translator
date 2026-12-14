@@ -61,6 +61,6 @@ internal sealed class WinRtOcrBackend : IWinRtOcrBackend
         {
             var rect = word.BoundingRect;
             return new RectD(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height);
-        }).ToArray())).ToArray();
+        }).ToArray(), line.Words.Select(word => word.Text).ToArray())).ToArray();
     }
 }

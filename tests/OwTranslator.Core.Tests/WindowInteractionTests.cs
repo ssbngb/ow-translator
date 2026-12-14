@@ -19,6 +19,7 @@ using Xunit;
 
 namespace OwTranslator.Core.Tests;
 
+[Collection("ProcessGdi")]
 public sealed class WindowInteractionTests
 {
     [Fact]
@@ -343,10 +344,11 @@ public sealed class WindowInteractionTests
             writer.Busy = true;
             send = host.ReplyBar.SubmitAsync("try copying");
             translation.Complete("busy result");
-            PumpUntil(reply.Dispatcher, () => send.IsCompleted);
+            PumpUntil(reply.Dispatcher, () => send.IsCompleted && reply.RetryCopyButton.Visibility == Visibility.Visible);
             Assert.Equal(ReplyBarState.ClipboardFailed, host.ReplyBar.Snapshot.State);
             Assert.Equal("try copying", host.ReplyBar.Snapshot.Draft);
             Assert.Equal("previous fixture", writer.Text);
+            Assert.True(reply.InputBox.IsKeyboardFocusWithin);
 
             writer.Busy = false;
             host.ReplyBar.CancelByEsc();
@@ -355,8 +357,18 @@ public sealed class WindowInteractionTests
             reply.OpenBar();
             Assert.Equal(6, reply.CalloutButtons.Children.Count);
             Assert.Equal(ReplyBarWindow.HeightFor(host.Config), reply.Height);
-            reply.InputBox.Text = "要治疗";
+            reply.InputBox.Text = "";
             var composition = new TextComposition(InputManager.Current, reply.InputBox, "");
+            reply.InputBox.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice, composition)
+                { RoutedEvent = TextCompositionManager.PreviewTextInputStartEvent });
+            Assert.False(RaiseReplyKey(reply, Key.Enter).Handled);
+            // Empty TSF/IME composition update (e.g. Backspace-to-empty or Esc cancel) must clear composing state.
+            reply.InputBox.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice, composition)
+                { RoutedEvent = TextCompositionManager.PreviewTextInputUpdateEvent });
+            Assert.True(RaiseReplyKey(reply, Key.Enter).Handled);
+            RaiseReplyKey(reply, Key.Enter, keyUp: true);
+
+            reply.InputBox.Text = "要治疗";
             reply.InputBox.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice, composition)
                 { RoutedEvent = TextCompositionManager.PreviewTextInputStartEvent });
             Assert.False(RaiseReplyKey(reply, Key.Enter).Handled);
@@ -995,6 +1007,17 @@ public sealed class WindowInteractionTests
         for (int i = 0; i < 20; i++) main.OnDisplayMessage(0x001a);
         PumpUntil(main.Dispatcher, () => main.DisplayRevision > revision);
         Assert.Equal(revision + 1, main.DisplayRevision);
+        // WM_POWERBROADCAST: suspend (0x0004) must be ignored; resume automatic (0x0012) refreshes layout.
+        main.OnDisplayMessage(0x0218, 0x0004);
+        main.OnDisplayMessage(0x0218, 0x0012);
+        PumpUntil(main.Dispatcher, () => main.DisplayRevision > revision + 1);
+        Assert.Equal(revision + 2, main.DisplayRevision);
+        // Restoring default quick callouts must preserve unsaved sibling checkboxes on the same page.
+        bool originalConfirm = main.ReplyConfirmCheck.IsChecked == true;
+        main.ReplyConfirmCheck.IsChecked = !originalConfirm;
+        main.RestoreCalloutsBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(!originalConfirm, main.ReplyConfirmCheck.IsChecked == true);
+        main.ReplyConfirmCheck.IsChecked = originalConfirm;
         int calls = 0;
         var first = new TaskCompletionSource<SandboxTranslation>();
         CancellationToken token = default;

@@ -22,15 +22,25 @@ internal static class HistoryGapDetector
             if (match < 0) continue;
             if (previous >= 0)
             {
+                int gapCursor = previous + 1;
                 for (int j = previousIndex + 1; j < i; j++)
                 {
                     if (visible[j].Status != MessageStatus.Pending || visible[j].SenderName == null) continue;
                     var gap = new MatchRow(visible[j]);
                     // Only the unmatched interval between the two anchors can
                     // explain this row. Earlier copies have already been consumed.
-                    if (history.FindIndex(previous + 1, match - previous - 1, entry =>
-                        MatchesHistoryEntry(entry, gap) || entry.Row.IsVariantOf(gap,
-                            OcrRowMatch.SameHistorySlot(entry.Row.Value, gap.Value))) >= 0) continue;
+                    int explained = history.FindIndex(gapCursor, match - gapCursor, entry =>
+                    {
+                        bool stationary = OcrRowMatch.SameHistorySlot(entry.Row.Value, gap.Value);
+                        return MatchesHistoryEntry(entry, gap) ||
+                            entry.Row.IsVariantOf(gap, stationary) ||
+                            entry.Row.IsSameBodySenderVariantOf(gap, stationary);
+                    });
+                    if (explained >= 0)
+                    {
+                        gapCursor = explained + 1;
+                        continue;
+                    }
                     (missing ??= []).Add(j, history[match].Message.Seq);
                 }
             }
@@ -42,7 +52,7 @@ internal static class HistoryGapDetector
 
     internal static bool MatchesHistoryEntry(Entry entry, MatchRow row) =>
         ExactHistoryText(entry.Row, row) ||
-        entry.Row.Value.Status == row.Value.Status && entry.Row.Sender == row.Sender &&
-        entry.FirstSpelling == row.Value.Body &&
+        entry.Row.Value.Status == row.Value.Status && entry.Row.SameSender(row) &&
+        string.Equals(entry.FirstSpelling, row.Value.Body, StringComparison.OrdinalIgnoreCase) &&
         (entry.Row.Value.Channel == row.Value.Channel || CanIgnoreHistoryColor(entry.Row, row));
 }

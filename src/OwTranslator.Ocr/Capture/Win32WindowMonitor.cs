@@ -79,6 +79,8 @@ public sealed class Win32WindowMonitor : IWindowMonitor
         if (hwnd == 0 || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
         if (IsCloaked(hwnd)) return;
         if (!GetWindowRect(hwnd, out var bounds)) throw WindowError(hwnd);
+        // GetWindowLongW does not clear LastError when returning 0 for a valid window with no extended styles.
+        Marshal.SetLastPInvokeError(0);
         int style = GetWindowLong(hwnd, -20 /* GWL_EXSTYLE */);
         if (style == 0 && Marshal.GetLastPInvokeError() != 0) throw WindowError(hwnd);
         byte alpha = 255;
@@ -93,6 +95,8 @@ public sealed class Win32WindowMonitor : IWindowMonitor
 
     internal static nint GetPreviousWindow(nint hwnd)
     {
+        // GetWindow does not clear LastError when legitimately returning NULL for the topmost window.
+        Marshal.SetLastPInvokeError(0);
         nint previous = GetWindow(hwnd, 3 /* GW_HWNDPREV */);
         if (previous == 0)
         {

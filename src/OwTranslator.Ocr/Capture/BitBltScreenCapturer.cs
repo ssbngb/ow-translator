@@ -3,7 +3,7 @@ using OwTranslator.Core.Models;
 
 namespace OwTranslator.Ocr.Capture;
 
-public sealed class BitBltScreenCapturer : IScreenCapturer
+public sealed class BitBltScreenCapturer : IScreenCapturer, IDisposable
 {
     private readonly IWindowOcclusionChecker checker;
     private readonly ICaptureDesktop desktop;
@@ -14,6 +14,12 @@ public sealed class BitBltScreenCapturer : IScreenCapturer
     {
         if (desktop is Win32CaptureDesktop && frame.CaptureGeneration >= 0)
             Interlocked.CompareExchange(ref unused, frame.BgraData, null);
+    }
+
+    private void ReturnRaw(byte[] pixels)
+    {
+        if (desktop is Win32CaptureDesktop)
+            Interlocked.CompareExchange(ref unused, pixels, null);
     }
 
     public BitBltScreenCapturer() : this(new WindowOcclusionChecker(new Win32WindowMonitor()), new Win32CaptureDesktop()) { }
@@ -27,7 +33,12 @@ public sealed class BitBltScreenCapturer : IScreenCapturer
     }
 
     public long DisplayGeneration => Interlocked.Read(ref displayGeneration);
-    public void NotifyDisplayChanged() => Interlocked.Increment(ref displayGeneration);
+    public void NotifyDisplayChanged()
+    {
+        Interlocked.Increment(ref displayGeneration);
+        Interlocked.Exchange(ref unused, null);
+        if (desktop is Win32CaptureDesktop native) native.InvalidateSurface();
+    }
 
     public ScreenCaptureResult Capture(CaptureSelection selection, long captureGeneration, long timelineEpoch)
     {
@@ -41,20 +52,38 @@ public sealed class BitBltScreenCapturer : IScreenCapturer
             var before = checker.Inspect(selection);
             if (before.Status != CaptureStatus.Captured) return new(before.Status);
             var rect = before.Region;
-            if (selection.DisplayGeneration != DisplayGeneration) return new(CaptureStatus.DisplayChanged);
+            long generation = DisplayGeneration;
+            if (selection.DisplayGeneration != generation) return new(CaptureStatus.DisplayChanged);
             long capturedAt = clock.GetElapsedTime(0, clock.GetTimestamp()).Ticks / TimeSpan.TicksPerMillisecond;
             var pixels = desktop is Win32CaptureDesktop native
-                ? native.CopyPixels(rect, Interlocked.Exchange(ref unused, null))
+                ? native.CopyPixels(rect, Interlocked.Exchange(ref unused, null), generation)
                 : desktop.CopyPixels(rect);
             var after = checker.Inspect(selection);
-            if (selection.DisplayGeneration != DisplayGeneration) return new(CaptureStatus.DisplayChanged);
-            if (after.Status != CaptureStatus.Captured) return new(after.Status);
+            if (selection.DisplayGeneration != DisplayGeneration)
+            {
+                ReturnRaw(pixels);
+                return new(CaptureStatus.DisplayChanged);
+            }
+            if (after.Status != CaptureStatus.Captured)
+            {
+                ReturnRaw(pixels);
+                return new(after.Status);
+            }
             if (rect != after.Region || before.Desktop != after.Desktop ||
                 (!selection.DemoMode && before.ForegroundWindow != after.ForegroundWindow))
+            {
+                ReturnRaw(pixels);
                 return new(CaptureStatus.ChangedDuringCapture);
+            }
             return new(CaptureStatus.Captured, new CaptureFrame(rect.Width, rect.Height, rect.Width * 4,
                 pixels, capturedAt, captureGeneration, timelineEpoch));
         }
         catch (Win32Exception) { return new(CaptureStatus.DesktopUnavailable); }
+    }
+
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref unused, null);
+        if (desktop is IDisposable disposable) disposable.Dispose();
     }
 }

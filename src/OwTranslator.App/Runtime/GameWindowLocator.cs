@@ -109,9 +109,11 @@ public sealed class GameWindowLocator(TimeProvider? clock = null) : IGameWindowL
             !IsWindowVisible(hwnd)) return null;
         if (IsIconic(hwnd)) return new(hwnd, pid, default, true) { ProcessStartedAtUtcTicks = startTime };
         if (!GetClientRect(hwnd, out var rect)) return null;
+        int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+        if (width <= 0 || height <= 0) return null;
         Point origin = default;
         if (!ClientToScreen(hwnd, ref origin)) return null;
-        return new(hwnd, pid, new(origin.X, origin.Y, rect.Right - rect.Left, rect.Bottom - rect.Top), false)
+        return new(hwnd, pid, new(origin.X, origin.Y, width, height), false)
             { ProcessStartedAtUtcTicks = startTime };
     }
 
