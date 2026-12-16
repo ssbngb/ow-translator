@@ -31,6 +31,10 @@
 
             <!-- Row 1: Vector Emblem + Apple Segmented Target Pills + Live Status -->
             <Grid Grid.Row="0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
@@ -54,6 +58,7 @@
                 </Border>
 
                 <TextBlock x:Name="StatusText" Grid.Column="2" Margin="10,0,6,0" VerticalAlignment="Center" FontSize="11.5"
+                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
                            Foreground="{DynamicResource TextSecondaryBrush}" Text="Enter 译并复制 · Esc 关闭" TextTrimming="CharacterEllipsis" />
 
                 <Button x:Name="RetryCopyButton" Grid.Column="3" Style="{StaticResource SecondaryButton}"

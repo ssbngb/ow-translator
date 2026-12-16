@@ -54,9 +54,9 @@ public sealed class AppRuntimeHost : IDisposable
     private (uint Pid, long StartTime)? lastGame;
     private (uint Pid, long StartTime)? monitoredGame;
     private readonly HashSet<(uint Pid, long StartTime)> manuallyStoppedGames = [];
-    private CaptureAnchor? activeAnchor;
-
-    private bool gameAnchorSeen;
+    private readonly record struct CaptureGeometry(bool Demo, CaptureAnchor Anchor, PhysicalRect Region,
+        long DisplayGeneration, int MaxDimension);
+    private CaptureGeometry? checkedGeometry;
     private CaptureStatus? recalibrationReason, transientBlock, captureBlock;
     private MonitoringState observationState = MonitoringState.Monitoring;
     private ForegroundState foreground = ForegroundState.ExternalForeground;
@@ -316,8 +316,8 @@ public sealed class AppRuntimeHost : IDisposable
             {
                 ResetHistory();
                 lastGame = null;
-                activeAnchor = null;
-                gameAnchorSeen = false;
+                checkedGeometry = null;
+                recalibrationReason = null;
             }
             if (!config.DemoMode && game != null && (!lastGame.HasValue || game.ProcessStartedAtUtcTicks != 0))
                 lastGame = game.ProcessIdentity;
@@ -326,28 +326,30 @@ public sealed class AppRuntimeHost : IDisposable
                 ? new CaptureAnchor(demo.X, demo.Y, demo.Width, demo.Height, 0, 0)
                 : !config.DemoMode && game is { IsMinimized: false }
                     ? config.FindCaptureAnchor(game.ClientRect.Width, game.ClientRect.Height) :
-                    !config.DemoMode && game?.IsMinimized == true ? activeAnchor ?? config.CaptureAnchor : null;
-            if (!config.DemoMode && game is { IsMinimized: false })
-            {
-                if (IsUsableGameAnchor(anchor, game))
-                {
-                    bool switchedAnchor = activeAnchor != anchor;
-                    if (switchedAnchor && (gameAnchorSeen || recalibrationReason.HasValue))
-                        pipeline.InvalidateCaptureGeneration();
-                    if (recalibrationReason is CaptureStatus.ClientSizeChanged or CaptureStatus.DisplayChanged ||
-                        switchedAnchor && recalibrationReason == CaptureStatus.InvalidSelection)
-                        recalibrationReason = null;
-                    activeAnchor = anchor;
-                }
-                else if (config.CaptureAnchor != null || config.CaptureAnchors.Count != 0)
-                {
-                    if (anchor != null) activeAnchor = null;
-                    PauseFor(anchor == null ? CaptureStatus.ClientSizeChanged : CaptureStatus.InvalidSelection);
-                    anchor = null;
-                }
-                gameAnchorSeen = true;
-            }
+                    !config.DemoMode && game?.IsMinimized == true ? checkedGeometry?.Anchor ?? config.CaptureAnchor : null;
             observedRect = GetObservedRect(anchor, game);
+            if (anchor != null && observedRect is { } region)
+            {
+                var geometry = new CaptureGeometry(config.DemoMode, anchor, region, capturer.DisplayGeneration, CaptureDimension);
+                if (geometry != checkedGeometry)
+                {
+                    bool valid = (config.DemoMode || game!.ClientRect.Contains(region)) && ValidateSelectionRect(region);
+                    if (valid)
+                    {
+                        if (checkedGeometry.HasValue || recalibrationReason.HasValue) pipeline.InvalidateCaptureGeneration();
+                        recalibrationReason = null;
+                    }
+                    else PauseFor(CaptureStatus.InvalidSelection);
+                    checkedGeometry = geometry;
+                }
+                if (recalibrationReason.HasValue) observedRect = null;
+            }
+            else if (!config.DemoMode && game is { IsMinimized: false } &&
+                (config.CaptureAnchor != null || config.CaptureAnchors.Count != 0))
+            {
+                checkedGeometry = null;
+                PauseFor(CaptureStatus.ClientSizeChanged);
+            }
             var (state, block) = MonitoringSession.Decide(config.DemoMode, game, anchor,
                 replyVisible && replyOverlap, foreground);
             observationState = state;
@@ -365,13 +367,14 @@ public sealed class AppRuntimeHost : IDisposable
                 shutdown.Track(WarmUpAsync(worker, lifetime.Token));
             else if (engine != null && engine.State == OcrEngineState.Ready && !monitoring.IsBusy(engine))
             {
-                var selection = new CaptureSelection(anchor!, game?.Handle ?? 0, pid, CaptureDimension,
-                    capturer.DisplayGeneration, config.DemoMode, replyVisible ? replyHwnd : 0, overlayHwnd);
+                var geometry = checkedGeometry!.Value;
+                var selection = new CaptureSelection(geometry.Anchor, game?.Handle ?? 0, pid, geometry.MaxDimension,
+                    geometry.DisplayGeneration, geometry.Demo, replyVisible ? replyHwnd : 0, overlayHwnd);
                 var permit = pipeline.CheckCapture(new(DemoMode: selection.DemoMode, ForegroundState: foreground),
                     engine, engine.State);
                 long epoch = pipeline.TimelineEpoch;
                 monitoring.TryAcquire(engine);
-                try { shutdown.Track(Task.Run(() => ObserveAsync(engine, selection, permit, epoch))); }
+                try { shutdown.Track(Task.Run(() => ObserveAsync(engine, selection, permit, epoch, geometry))); }
                 catch { monitoring.Release(engine); throw; }
             }
             else if (engine == null || engine.State != OcrEngineState.Ready)
@@ -397,7 +400,7 @@ public sealed class AppRuntimeHost : IDisposable
 
     private bool IsUsableGameAnchor(CaptureAnchor? anchor, GameWindowInfo game) =>
         anchor != null && GetObservedRect(anchor, game) is { } rect && game.ClientRect.Contains(rect) &&
-        ValidateSelectionRect(rect, null);
+        ValidateSelectionRect(rect);
 
     private async Task WarmUpAsync(OneOcrWorkerClient candidate, CancellationToken token)
     {
@@ -407,7 +410,8 @@ public sealed class AppRuntimeHost : IDisposable
         finally { lock (sync) { monitoring.Release(candidate); if (!disposed) PublishStatus(); } }
     }
 
-    private async Task ObserveAsync(IOcrEngine engine, CaptureSelection selection, CapturePermit? permit, long epoch)
+    private async Task ObserveAsync(IOcrEngine engine, CaptureSelection selection, CapturePermit? permit, long epoch,
+        CaptureGeometry geometry)
     {
         try
         {
@@ -416,6 +420,13 @@ public sealed class AppRuntimeHost : IDisposable
             lock (sync)
             {
                 if (disposed || epoch != pipeline.TimelineEpoch) return;
+                foreach (var commit in result.Commits) AcceptCommit(commit);
+                if (geometry != checkedGeometry || geometry.Region != observedRect) return;
+                if (result.Failure != null)
+                {
+                    if (permit?.CaptureGeneration == pipeline.CaptureGeneration) DeferDesktopCapture();
+                    return;
+                }
                 var status = result.CaptureStatus;
                 if (permit != null && status.HasValue && pipeline.CaptureGeneration !=
                     permit.CaptureGeneration + (status == CaptureStatus.Captured ? 0 : 1)) status = null;
@@ -430,7 +441,6 @@ public sealed class AppRuntimeHost : IDisposable
                     captureBlock = null;
                     desktopFailureAt = null;
                 }
-                foreach (var commit in result.Commits) AcceptCommit(commit);
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { }
@@ -567,13 +577,9 @@ public sealed class AppRuntimeHost : IDisposable
         {
             EnsureOpen();
             capturer.NotifyDisplayChanged();
-            if (config.DemoMode) PauseFor(CaptureStatus.DisplayChanged);
-            else
-            {
-                observedRect = null;
-                if (recalibrationReason == CaptureStatus.InvalidSelection) recalibrationReason = null;
-                pipeline.InvalidateCaptureGeneration();
-            }
+            observedRect = null;
+            checkedGeometry = null;
+            pipeline.InvalidateCaptureGeneration();
             PublishStatus();
         }
     }
@@ -661,7 +667,11 @@ public sealed class AppRuntimeHost : IDisposable
                     if (generation != policy.Snapshot.Generation) health = new();
                     if (newEpoch) ResetHistory();
                     else if (languagesChanged || config.OcrEngineMode != next.OcrEngineMode) pipeline.InvalidateCaptureGeneration();
-                    if (newEpoch) { activeAnchor = null; gameAnchorSeen = false; }
+                    if (newEpoch || calibratedDemoMode == next.DemoMode)
+                    {
+                        checkedGeometry = null;
+                        recalibrationReason = null;
+                    }
                     if (config.DemoMode != next.DemoMode) lastGame = monitoredGame = null;
                     if (languagesChanged) windows.SetLanguagePriority(next.OcrLanguagePriority);
                     engines.Mode = next.OcrEngineMode;
@@ -669,7 +679,6 @@ public sealed class AppRuntimeHost : IDisposable
                     config = next;
                     if (autoMonitoringConfigured) ConfigureAutoMonitoring();
                     if (!string.IsNullOrWhiteSpace(next.Filters.DisplayName) && suggestedName != null) ClearSuggestion();
-                    if (calibratedDemoMode == next.DemoMode) recalibrationReason = null;
                     PublishVisible();
                     PublishStatus();
                     return true;

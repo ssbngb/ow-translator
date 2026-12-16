@@ -6,6 +6,48 @@ namespace OwTranslator.Core.Tests;
 
 public sealed class LanguageDetectorTests
 {
+    [Fact]
+    public void DamagedOcrBesideKanjiDoesNotTurnIntoAWholeCallout()
+    {
+        Assert.Equal(DetectedLanguage.Chinese, LanguageDetector.Analyze("集団戦\uD800").Language);
+    }
+
+    [Theory]
+    [InlineData("please wait for me ㅋㅋ", DetectedLanguage.English)]
+    [InlineData("ＰＬＥＡＳＥ　ｗａｉｔ　ｆｏｒ　ｍｅ ㅎㅎ！", DetectedLanguage.English)]
+    [InlineData("go to baseᄏᄒ", DetectedLanguage.English)]
+    [InlineData("Lúcio wait for me ㅋㅋ", DetectedLanguage.English)]
+    [InlineData("go to it ㅋㅋ", DetectedLanguage.Unknown)]
+    [InlineData("please wait Junker Queen 42 gg ㅋㅋ", DetectedLanguage.Unknown)]
+    [InlineData("please wait for me 지금 ㅋㅋ", DetectedLanguage.Unknown)]
+    [InlineData("지금 follow me", DetectedLanguage.Unknown)]
+    [InlineData("Ana 뒤에 있어", DetectedLanguage.Korean)]
+    [InlineData("对面ＴＡＮＫ ＤＩＦＦ", DetectedLanguage.Chinese)]
+    public void MixedEnglishRequiresEnoughOrdinaryWordsAndOnlyLaughterAsOtherScript(
+        string body, DetectedLanguage primary)
+    {
+        var analysis = LanguageDetector.Analyze(body);
+        Assert.Equal(DetectedLanguage.Mixed, analysis.Language);
+        Assert.Equal(primary, analysis.PrimaryLanguage);
+    }
+
+    [Theory]
+    [InlineData("集団戦", DetectedLanguage.Japanese)]
+    [InlineData("　延長戦　", DetectedLanguage.Japanese)]
+    [InlineData("回復阻害", DetectedLanguage.Japanese)]
+    [InlineData("回復阻害", DetectedLanguage.Japanese)]
+    [InlineData("「集団戦」", DetectedLanguage.Chinese)]
+    [InlineData("集合", DetectedLanguage.Chinese)]
+    [InlineData("我方的回復阻害时间到了", DetectedLanguage.Chinese)]
+    [InlineData("对面说 集団戦 别急", DetectedLanguage.Chinese)]
+    public void DistinctiveKanjiCalloutsMustMatchTheEntireBody(string body, DetectedLanguage expected)
+    {
+        var analysis = LanguageDetector.Analyze(body);
+        Assert.Equal(expected, analysis.Language);
+        Assert.Equal(expected, analysis.PrimaryLanguage);
+        Assert.Equal(expected == DetectedLanguage.Japanese, analysis.HasSubstantiveForeignText);
+    }
+
     [Theory]
     [InlineData("", DetectedLanguage.Unknown, false)]
     [InlineData("123４５！～🎮", DetectedLanguage.Unknown, false)]

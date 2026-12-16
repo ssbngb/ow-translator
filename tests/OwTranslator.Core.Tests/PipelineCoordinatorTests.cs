@@ -75,6 +75,125 @@ public sealed class PipelineCoordinatorTests : IDisposable
     }
 
     [Theory]
+    [InlineData(3, 750)]
+    [InlineData(4, 1000)]
+    [InlineData(0, 750)]
+    public async Task StaticPartialOcrRetriesUntilRecoveryOrTwoExtraScans(int recoveredAt, int lastScanMs)
+    {
+        var a = new OcrLine("[Kim]: group up", new(0, 0, 180, 20), ChatChannel.Team, 1);
+        var b = new OcrLine("[Zoe]: hold the corner", new(0, 25, 180, 45), ChatChannel.Team, 1);
+        var scans = new List<int>();
+        for (int ms = 0; ms <= 5000; ms += 50)
+        {
+            var permit = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));
+            var frame = new CaptureFrame(2, 1, 8, new byte[8], pipeline.NowMs, 0, 0);
+            if (pipeline.TryBeginOcr(permit, frame, _ => false))
+            {
+                scans.Add(ms);
+                bool showBoth = scans.Count == 1 || recoveredAt > 0 && scans.Count >= recoveredAt;
+                var commits = pipeline.CompleteOcr(permit, frame, showBoth ? [a, b] : [a]);
+                foreach (var item in commits)
+                {
+                    var call = await Next();
+                    Assert.Equal(ms == 250 ? "group up" : "hold the corner", call.Request.Text);
+                    call.Reply.SetResult(new("译文", ProviderId.EdgeFree));
+                    Assert.Equal(MessageStatus.Translated, (await item.Completion).Status);
+                }
+            }
+            else Assert.Empty(pipeline.CheckConsensusDeadline());
+            clock.Advance(TimeSpan.FromMilliseconds(50));
+        }
+        Assert.Equal(Enumerable.Range(0, lastScanMs / 250 + 1).Select(i => i * 250), scans);
+        string[] expected = recoveredAt == 0 ? ["Kim"] : ["Kim", "Zoe"];
+        Assert.Equal(expected, pipeline.History.Select(e => e.Message.SenderName));
+        Assert.Equal(expected, pipeline.Visible.Select(m => m.SenderName));
+        Assert.False(translator.Calls.Reader.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task StaticPartialOcrFindsLostMiddleCandidateEvenWhenRowCountStayedTheSame()
+    {
+        var a = new OcrLine("[Kim]: 集合", new(0, 0, 180, 20), ChatChannel.Team, 1);
+        var b = new OcrLine("[Zoe]: hold the corner", new(0, 25, 180, 45), ChatChannel.Team, 1);
+        var c = new OcrLine("[Lee]: 等我", new(0, 50, 180, 70), ChatChannel.Team, 1);
+        Assert.Empty(ObserveRows([a, b]));
+        Assert.Equal("Kim", Assert.Single(After(250, 0, a, c)).Commit.Message.SenderName);
+        Assert.Equal("Lee", Assert.Single(After(250, 0, a, c)).Commit.Message.SenderName);
+        Assert.Empty(After(250, 0, a, b, c));
+        var recovered = Assert.Single(After(250, 0, a, b, c));
+        var call = await Next();
+        Assert.Equal("hold the corner", call.Request.Text);
+        call.Reply.SetResult(new("守住拐角", ProviderId.EdgeFree));
+        Assert.Equal(MessageStatus.Translated, (await recovered.Completion).Status);
+        Assert.Equal(["Kim", "Zoe", "Lee"], pipeline.Messages.Select(m => m.SenderName));
+    }
+
+    [Fact]
+    public void StaticPartialOcrDoesNotChargeConfirmationsOrReplenishOnRepeatedLoss()
+    {
+        var a = new OcrLine("[Kim]: 集合", new(0, 0, 180, 20), ChatChannel.Team, 1);
+        var b = new OcrLine("[Zoe]: hold the corner", new(0, 25, 180, 45), ChatChannel.Team, 1);
+        Assert.Empty(ObserveRows([a, b]));
+        Assert.Single(After(250, 0, a));
+        for (int retry = 0; retry < 2; retry++)
+        {
+            Assert.Empty(After(250, 0, a, b));
+            Assert.Empty(After(250, 0, a));
+        }
+        clock.Advance(TimeSpan.FromMilliseconds(1500));
+        var permit = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));
+        Assert.False(pipeline.TryBeginOcr(permit, new(2, 1, 8, new byte[8], pipeline.NowMs, 0, 0), _ => false));
+        Assert.Single(pipeline.Messages);
+        Assert.Empty(After(50, 1, a, b));
+        Assert.Empty(After(250, 1, a));
+        Assert.Empty(After(250, 1, a));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4)]
+    public void StaticPartialOcrRejectsScrolledPixelsEvenWhenTheSignatureMatches(int byteIndex)
+    {
+        var a = new OcrLine("[Kim]: 集合", new(0, 0, 180, 20), ChatChannel.Team, 1);
+        var b = new OcrLine("[Zoe]: hold the corner", new(0, 25, 180, 45), ChatChannel.Team, 1);
+        var permit = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));
+        var first = new CaptureFrame(64, 1, 256, new byte[256], 0, 0, 0);
+        Assert.True(pipeline.TryBeginOcr(permit, first, _ => false));
+        Assert.Empty(pipeline.CompleteOcr(permit, first, [a, b]));
+        var changed = new byte[256];
+        changed[byteIndex] = 42;
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var second = new CaptureFrame(64, 1, 256, changed, pipeline.NowMs, 0, 0);
+        Assert.Equal(byteIndex == 4, PixelDiffDetector.Signature(first) == PixelDiffDetector.Signature(second));
+        Assert.True(pipeline.TryBeginOcr(permit, second, _ => false));
+        Assert.Single(pipeline.CompleteOcr(permit, second, [a]));
+        clock.Advance(TimeSpan.FromMilliseconds(750));
+        Assert.False(pipeline.TryBeginOcr(permit, new(64, 1, 256, changed.ToArray(), pipeline.NowMs, 0, 0), _ => false));
+    }
+
+    [Fact]
+    public void StaticPartialOcrDiscardsLateConfirmationOnGenerationChange()
+    {
+        var a = new OcrLine("[Kim]: 集合", new(0, 0, 180, 20), ChatChannel.Team, 1);
+        var b = new OcrLine("[Zoe]: hold the corner", new(0, 25, 180, 45), ChatChannel.Team, 1);
+        Assert.Empty(ObserveRows([a, b]));
+        Assert.Single(After(250, 0, a));
+        Assert.Empty(After(250, 0, a, b));
+        var old = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var frame = new CaptureFrame(2, 1, 8, new byte[8], pipeline.NowMs, 0, 0);
+        Assert.True(pipeline.TryBeginOcr(old, frame));
+        pipeline.InvalidateCaptureGeneration();
+        Assert.Empty(pipeline.CompleteOcr(old, frame, [a, b]));
+        Assert.Empty(After(50, 0, a));
+        var current = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));
+        clock.Advance(TimeSpan.FromMilliseconds(750));
+        Assert.False(pipeline.TryBeginOcr(current, new(2, 1, 8, new byte[8], pipeline.NowMs, 1, 0)));
+        Assert.Single(pipeline.Messages);
+        Assert.False(translator.Calls.Reader.TryRead(out _));
+    }
+
+    [Theory]
     [InlineData(1, 0)]
     [InlineData(3, 0)]
     [InlineData(0, 510)]
@@ -96,6 +215,40 @@ public sealed class PipelineCoordinatorTests : IDisposable
         }
         Assert.Equal("group up", Assert.Single(pipeline.Messages).Body);
         Assert.InRange(scans, 2, emptyFrames + 4);
+    }
+
+    [Fact]
+    public async Task DynamicBackgroundConfirmsNewChatAndDoesNotRenewBurstOnHistory()
+    {
+        var line = new OcrLine("[Kim]: hold the corner", new(0, 0, 180, 20), ChatChannel.Team, 1);
+        var scans = new List<int>();
+        var deliveries = new List<ChatMessage>();
+        for (int ms = 0; ms <= 30_000; ms += 50)
+        {
+            var permit = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));
+            var frame = new CaptureFrame(2, 1, 8, [(byte)(ms / 50), 0, 0, 0, 0, 0, 0, 0], pipeline.NowMs, 0, 0);
+            bool hasText = ms is >= 10000 and < 22000;
+            if (pipeline.TryBeginOcr(permit, frame, _ => ms == 900 || hasText))
+            {
+                scans.Add(ms);
+                foreach (var item in pipeline.CompleteOcr(permit, frame, hasText ? [line] : []))
+                {
+                    var call = await Next();
+                    Assert.Equal("hold the corner", call.Request.Text);
+                    call.Reply.SetResult(new("守住拐角", ProviderId.EdgeFree));
+                    deliveries.Add(await item.Completion);
+                }
+            }
+            else Assert.Empty(pipeline.CheckConsensusDeadline());
+            clock.Advance(TimeSpan.FromMilliseconds(50));
+        }
+        var delivered = Assert.Single(deliveries);
+        Assert.Equal(delivered, Assert.Single(pipeline.Visible));
+        Assert.Equal(delivered, Assert.Single(pipeline.History).Message);
+        Assert.InRange(delivered.FirstObservedAtMs, 10000, 10750);
+        Assert.Contains((int)delivered.FirstObservedAtMs + 250, scans);
+        Assert.All(scans.Zip(scans.Skip(1)).Where(p => p.First is >= 5000 and < 9000 or >= 16000),
+            p => Assert.Equal(750, p.Second - p.First));
     }
 
     [Fact]
@@ -906,15 +1059,131 @@ public sealed class PipelineCoordinatorTests : IDisposable
         Assert.Equal(MessageStatus.Translated, (await item.Completion.WaitAsync(TimeSpan.FromSeconds(5))).Status);
     }
 
-    [Fact]
-    public async Task ResidualOnlyAlignsAndNeverEntersTransport()
+    private static readonly OcrLine Residual = new("]: hold near the bridge", new(0, 25, 180, 45), ChatChannel.Team, 1);
+    private static readonly OcrLine Restored = Residual with { Text = "[Scout]: hold near the bridge" };
+
+    private IReadOnlyList<PipelineCommit> After(int delayMs, byte background, params OcrLine[] rows)
     {
-        OcrLine[] rows = [new("]: lost sender text", new(0, 0, 160, 20), ChatChannel.Team, 1)];
-        Assert.Empty(ObserveRows(rows));
-        clock.Advance(TimeSpan.FromMilliseconds(250));
-        var item = Assert.Single(ObserveRows(rows));
-        Assert.Equal(MessageStatus.SkippedLocal, (await item.Completion.WaitAsync(TimeSpan.FromSeconds(1))).Status);
+        clock.Advance(TimeSpan.FromMilliseconds(delayMs));
+        return ObserveRows(rows, background: background);
+    }
+
+    [Fact]
+    public async Task ResidualOnlyEntersTransportOnceAfterItsSenderIsConfirmed()
+    {
+        Assert.Empty(ObserveRows([Residual]));
+        var original = await Assert.Single(After(250, 0, Residual)).Completion;
+        Assert.Equal(MessageStatus.SkippedLocal, original.Status);
+        Assert.Empty(After(750, 1, Restored));
         Assert.False(translator.Calls.Reader.TryRead(out _));
+        var item = Assert.Single(After(250, 1, Restored));
+        Assert.False(item.Commit.SuppressAutoTargetLangUpdate);
+        var call = await Next();
+        Assert.Equal("hold near the bridge", call.Request.Text);
+        call.Reply.SetResult(new("守住桥头", ProviderId.EdgeFree));
+        var translated = await item.Completion;
+        Assert.Equal((original.DisplayOrder, original.FirstObservedAtMs, "Scout", MessageStatus.Translated),
+            (translated.DisplayOrder, translated.FirstObservedAtMs, translated.SenderName, translated.Status));
+        Assert.Empty(After(750, 2, Residual));
+        Assert.Empty(After(750, 3, Restored));
+        Assert.Equal(translated, Assert.Single(pipeline.Messages));
+        Assert.Equal(translated, Assert.Single(pipeline.Visible));
+        Assert.Equal(translated, Assert.Single(pipeline.History).Message);
+        Assert.False(translator.Calls.Reader.TryRead(out _));
+    }
+
+    [Theory]
+    [InlineData(true, MessageStatus.SuppressedSelfEcho)]
+    [InlineData(false, MessageStatus.Expired)]
+    public async Task RestoredRowChecksSelfEchoAndAgeAtOriginalObservation(bool self, MessageStatus expected)
+    {
+        gate.UpdatePolicy(new AppConfig { TranslationMode = TranslationMode.Ai, EnableAiContext = true,
+            AiTimeoutMs = 2000, AllowAiFallback = false, Filters = new() { DisplayName = "Scout" } });
+        if (self) pipeline.RecordCopiedReply("hold near the bridge", pipeline.NowMs);
+        Assert.Empty(ObserveRows([Residual]));
+        Assert.Single(After(250, 0, Residual));
+        Assert.Empty(After(self ? 750 : 4000, 1, Restored));
+        var item = Assert.Single(After(250, 1, Restored));
+        Assert.Equal(expected, (await item.Completion).Status);
+        Assert.Equal(expected, Assert.Single(pipeline.Messages).Status);
+        Assert.Empty(pipeline.History);
+        Assert.Empty(pipeline.Visible);
+        Assert.False(translator.Calls.Reader.TryRead(out _));
+        var next = new OcrLine("[Ana]: take the stairs", new(0, 50, 180, 70), ChatChannel.Team, 1);
+        Assert.Empty(After(750, 2, Restored, next));
+        var fresh = Assert.Single(After(250, 2, Restored, next));
+        var call = await Next();
+        Assert.Empty(call.Request.AiContext);
+        call.Reply.SetResult(new("走楼梯", ProviderId.EdgeFree));
+        await fresh.Completion;
+        if (!self) Assert.True(item.Commit.SuppressAutoTargetLangUpdate);
+    }
+
+    [Fact]
+    public async Task StaticPartialOcrRetriesWhenTheRecoveredSenderDisappearsOnConfirmation()
+    {
+        var top = new OcrLine("[Kim]: 守高台", new(0, 0, 180, 20), ChatChannel.Team, 1);
+        Assert.Empty(ObserveRows([top, Residual]));
+        Assert.Equal(2, After(250, 0, top, Residual).Count);
+        Assert.Empty(After(750, 1, top, Restored));
+        Assert.Empty(After(250, 1, top));
+        Assert.Empty(After(250, 1, top, Restored));
+        var restored = Assert.Single(After(250, 1, top, Restored));
+        Assert.Equal(2, restored.Commit.Message.Seq);
+        (await Next()).Reply.SetResult(new("守住桥头", ProviderId.EdgeFree));
+        Assert.Equal(MessageStatus.Translated, (await restored.Completion).Status);
+        Assert.Equal("Scout", Assert.Single(pipeline.Visible).SenderName);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RestorationCannotUseAnInFlightConfirmationFromAPreviousGeneration(bool resetEpoch)
+    {
+        Assert.Empty(ObserveRows([Residual]));
+        Assert.Single(After(250, 0, Residual));
+        Assert.Empty(After(750, 1, Restored));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var permit = Assert.IsType<CapturePermit>(pipeline.CheckCapture(new(), engine));
+        var frame = new CaptureFrame(2, 1, 8, [1, 0, 0, 0, 0, 0, 0, 0], pipeline.NowMs, 0, 0);
+        Assert.True(pipeline.TryBeginOcr(permit, frame, _ => false));
+        if (resetEpoch) pipeline.ResetEpoch();
+        else pipeline.InvalidateCaptureGeneration();
+        Assert.Empty(pipeline.CompleteOcr(permit, frame, [Restored]));
+        Assert.Empty(After(250, 1, Restored));
+        if (resetEpoch) Assert.Empty(pipeline.Messages);
+        else Assert.Null(Assert.Single(pipeline.Messages).SenderName);
+        Assert.False(translator.Calls.Reader.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task RestoringBetweenKnownRowsKeepsHistoryOrderAndDoesNotAppendOldContext()
+    {
+        gate.UpdatePolicy(new AppConfig { TranslationMode = TranslationMode.Ai, EnableAiContext = true });
+        var top = new OcrLine("[Kim]: 守高台", new(0, 0, 180, 20), ChatChannel.Team, 1);
+        var newer = new OcrLine("[Zoe]: take the stairs", new(0, 50, 180, 70), ChatChannel.Team, 1);
+        var last = new OcrLine("[Ana]: follow the tank", new(0, 75, 180, 95), ChatChannel.Team, 1);
+        Assert.Empty(ObserveRows([top, Residual, newer]));
+        var first = After(250, 0, top, Residual, newer);
+        Assert.Equal(3, first.Count);
+        (await Next()).Reply.SetResult(new("走楼梯", ProviderId.EdgeFree));
+        await Task.WhenAll(first.Select(c => c.Completion));
+        Assert.Empty(After(750, 1, top, Restored, newer));
+        var restored = Assert.Single(After(250, 1, top, Restored, newer));
+        Assert.Equal(2, restored.Commit.Message.Seq);
+        Assert.True(restored.Commit.SuppressAutoTargetLangUpdate);
+        var restoredCall = await Next();
+        Assert.Equal(["守高台"], restoredCall.Request.AiContext.Select(c => c.Body));
+        restoredCall.Reply.SetResult(new("守住桥头", ProviderId.EdgeFree));
+        await restored.Completion;
+        Assert.Equal([2L, 3L], pipeline.Visible.Select(m => m.Seq));
+        Assert.Equal([2L, 3L], pipeline.History.Select(m => m.Message.Seq));
+        Assert.Empty(After(750, 2, top, Restored, newer, last));
+        var fresh = Assert.Single(After(250, 2, top, Restored, newer, last));
+        var call = await Next();
+        Assert.Equal(["守高台", "take the stairs"], call.Request.AiContext.Select(c => c.Body));
+        call.Reply.SetResult(new("跟紧坦克", ProviderId.EdgeFree));
+        await fresh.Completion;
     }
 
     [Fact]

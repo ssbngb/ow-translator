@@ -165,19 +165,18 @@ internal static class RowAlignment
         return true;
     }
 
-    internal static int[] FindClosingBracketMatches(MatchRow[] prior, MatchRow[] visible, MatchRow[]? lastView)
+    internal static int[] FindClosingBracketMatches(MatchRow[] prior, MatchRow[] visible)
     {
         int[] matches = new int[visible.Length];
         Array.Fill(matches, -1);
         for (int j = 0; j < visible.Length; j++)
         {
             var current = visible[j];
-            // A nameless history row supplies no identity when the last
-            // recognized sender at that slot was a different player.
-            if (!current.Value.PlayerRowAnchor.IsEmpty && lastView != null && lastView.Any(old =>
+            // Only a committed player can disambiguate this slot. A tentative
+            // name in the previous frame may itself have been misread.
+            if (!current.Value.PlayerRowAnchor.IsEmpty && prior.Any(old =>
                 OcrRowMatch.SameHistorySlot(old.Value, current.Value) &&
-                string.Equals(old.Body, current.Body, StringComparison.OrdinalIgnoreCase) &&
-                (!old.SameSender(current) || !CompatibleColor(old, current)))) continue;
+                string.Equals(old.Body, current.Body, StringComparison.OrdinalIgnoreCase))) continue;
             for (int i = 0; i < prior.Length; i++)
             {
                 if (!SameClosingBracketSlot(prior[i], current)) continue;
@@ -199,10 +198,10 @@ internal static class RowAlignment
                 return SameResidualAndPlayer(old, current);
             return !b.ClosingBracketResidualAnchor.IsEmpty && SameResidualAndPlayer(current, old);
         }
-
-        static bool SameResidualAndPlayer(MatchRow residual, MatchRow player) =>
-            residual.Value.Status == player.Value.Status && CompatibleColor(residual, player) &&
-            OcrRowMatch.SameHistorySlot(residual.Value.ClosingBracketResidualAnchor, player.Value.PlayerRowAnchor) &&
-            residual.Body == player.Body;
     }
+
+    internal static bool SameResidualAndPlayer(MatchRow residual, MatchRow player) =>
+        residual.Value.Status == player.Value.Status && CompatibleColor(residual, player) &&
+        OcrRowMatch.SameHistorySlot(residual.Value.ClosingBracketResidualAnchor, player.Value.PlayerRowAnchor) &&
+        residual.Body == player.Body;
 }

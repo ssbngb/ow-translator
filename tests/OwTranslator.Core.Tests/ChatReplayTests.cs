@@ -109,19 +109,47 @@ public class ChatReplayTests
     }
 
     [Fact]
-    public void ResidualHistoryDoesNotHideASecondKnownSenderInTheSameSlot()
+    public void ResidualUpgradesOnceAndDoesNotHideASecondKnownSenderInTheSameSlot()
     {
         var replay = new Replay();
         var residual = ("]: hold near the bridge", 75, ChatChannel.Team);
         var first = ("[Scout]: hold near the bridge", 75, ChatChannel.Team);
         var second = ("[Sc0ut]: hold near the bridge", 75, ChatChannel.Team);
         Assert.Empty(replay.Observe(residual));
-        Assert.Null(Assert.Single(replay.Observe(residual)).Message.SenderName);
+        var original = Assert.Single(replay.Observe(residual)).Message;
+        Assert.Null(original.SenderName);
         Assert.Empty(replay.Observe(first));
+        Assert.True(replay.Consensus.HasPendingCandidates);
+        var restored = Assert.Single(replay.Observe(first)).Message;
+        Assert.Equal((original.Seq, original.FirstObservedAtMs, "Scout"),
+            (restored.Seq, restored.FirstObservedAtMs, restored.SenderName));
+        Assert.True(restored.MayTranslateRemotely);
+        Assert.False(replay.Consensus.HasPendingCandidates);
         Assert.Empty(replay.Observe(first));
         Assert.Empty(replay.Observe(second));
         Assert.Equal("Sc0ut", Assert.Single(replay.Observe(second)).Message.SenderName);
-        Assert.Null(replay.Consensus.Timeline.Messages[0].SenderName);
+        Assert.Equal(["Scout", "Sc0ut"], replay.Consensus.Timeline.Messages.Select(m => m.SenderName));
+    }
+
+    [Fact]
+    public void ResidualNeedsTwoConsecutiveMatchingNamesWithinTheConfirmationWindow()
+    {
+        var replay = new Replay();
+        var partial = ("]: hold near the bridge", 75, ChatChannel.Team);
+        var player = ("[Scout]: hold near the bridge", 75, ChatChannel.Team);
+        Assert.Empty(replay.Observe(partial));
+        Assert.Single(replay.Observe(partial));
+        Assert.Empty(replay.Observe(player));
+        replay.Advance(450);
+        Assert.False(replay.Consensus.HasPendingCandidates);
+        Assert.Empty(replay.Observe(player));
+        Assert.Empty(replay.Observe(partial));
+        Assert.False(replay.Consensus.HasPendingCandidates);
+        Assert.Empty(replay.Observe(("[Bob]: hold near the bridge", 75, ChatChannel.Team)));
+        Assert.Empty(replay.Observe(player));
+        Assert.Null(Assert.Single(replay.Consensus.Timeline.Messages).SenderName);
+        Assert.Equal("Scout", Assert.Single(replay.Observe(player)).Message.SenderName);
+        Assert.Equal(1, Assert.Single(replay.Consensus.Timeline.Messages).Seq);
     }
 
     [Fact]
@@ -760,7 +788,7 @@ public class ChatReplayTests
         var anonymous = Assert.Single(Observe(scrolled)).Message;
         Assert.Null(anonymous.SenderName);
         Assert.Equal("heal plz", anonymous.Body);
-        Assert.Equal(MessageStatus.Pending, anonymous.Status);
+        Assert.Equal(MessageStatus.SkippedLocal, anonymous.Status);
         Assert.Equal(1200, anonymous.FirstObservedAtMs);
         Assert.Equal(new long[] { 1, 2, 3 }, consensus.Timeline.Messages.Select(m => m.Seq));
         Assert.Empty(Observe(scrolled));

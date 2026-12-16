@@ -56,6 +56,8 @@ internal sealed class TranslationHttpException(HttpStatusCode status, TimeSpan? 
 
 internal sealed class TranslationBudget : IDisposable
 {
+    private enum DispatchPhase { Waiting, SessionPage, Translation, Settled }
+    private DispatchPhase phase;
     private readonly TimeProvider clock;
     private readonly long started;
     private readonly TimeSpan duration;
@@ -88,6 +90,22 @@ internal sealed class TranslationBudget : IDisposable
 
     internal bool IsOpen => !Token.IsCancellationRequested && Remaining > TimeSpan.Zero;
     internal TranslationBudget ForProvider(TimeSpan limit) => new(clock, clock.GetTimestamp(), limit, Token, this);
+
+    // A provider lane has one sender, but its outer WaitAsync can time out before
+    // the sender resumes. Never let a late continuation reopen a settled lane.
+    internal void WaitForSession() => SetPhase(DispatchPhase.Waiting);
+    internal void BeginSend(HttpMethod method) =>
+        SetPhase(method == HttpMethod.Get ? DispatchPhase.SessionPage : DispatchPhase.Translation);
+
+    private void SetPhase(DispatchPhase next)
+    {
+        var previous = phase;
+        if (previous == DispatchPhase.Settled || Interlocked.CompareExchange(ref phase, next, previous) != previous)
+            throw new TimeoutException("Translation deadline reached.");
+    }
+
+    internal bool SettleTimeout() => Interlocked.Exchange(ref phase, DispatchPhase.Settled)
+        is DispatchPhase.SessionPage or DispatchPhase.Translation;
 
     public void Dispose()
     {

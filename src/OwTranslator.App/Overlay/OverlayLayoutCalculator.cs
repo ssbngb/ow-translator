@@ -18,7 +18,7 @@ public static class OverlayLayoutCalculator
         PhysicalRect captureRect, PhysicalRect workArea, double dpiScaleX, double dpiScaleY,
         OverlayPosition preferredPosition, double desiredContentHeightDip, double replyBarWidthDip,
         double replyBarHeightDip, double gapDip = 8, double minOverlayHeightDip = 48,
-        double? preferredWidthDip = null)
+        double? preferredWidthDip = null, bool overlayVisible = true)
     {
         if (captureRect.Width <= 0 || captureRect.Height <= 0) throw new ArgumentOutOfRangeException(nameof(captureRect));
         if (workArea.Width <= 0 || workArea.Height <= 0) throw new ArgumentOutOfRangeException(nameof(workArea));
@@ -59,7 +59,7 @@ public static class OverlayLayoutCalculator
         int replyHeight = Math.Min(workArea.Height, Pixels(replyBarHeightDip, dpiScaleY));
         // Anchor at the outer edge farthest from capture. For equal clearance, keep the
         // reply bar on the opposite side from the overlay.
-        var first = overlay.ActualPosition switch
+        var first = (overlayVisible ? overlay.ActualPosition : null) switch
         {
             LayoutSide.Above => LayoutSide.Below,
             LayoutSide.Below => LayoutSide.Above,
@@ -70,7 +70,7 @@ public static class OverlayLayoutCalculator
         PhysicalRect replyBounds = TryPlaceReply(slots, first, replyWidth, replyHeight)
             ?? TryPlaceReply(new FreeSpace(captureRect, workArea, 0, 0), first, replyWidth, replyHeight)
             ?? PlaceOverlappingReply(slots, first, replyWidth, replyHeight);
-        if (!overlay.SuspendedNoSpace && overlay.PhysicalBounds.Intersects(replyBounds))
+        if (overlayVisible && !overlay.SuspendedNoSpace && overlay.PhysicalBounds.Intersects(replyBounds))
             replyBounds = AvoidOverlay(replyBounds, captureRect, overlay.PhysicalBounds, workArea);
         return (overlay, new(replyBounds, ToDip(replyBounds, workArea, dpiScaleX, dpiScaleY),
             captureRect.Intersects(replyBounds)));

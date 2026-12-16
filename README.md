@@ -79,7 +79,7 @@
 ### 3. 三步开始使用
 
 1. **启动与确认**：解压后运行 `OwTranslator.App.exe`，阅读并确认首次隐私说明。
-2. **框选聊天区（`F6`）**：进入游戏（或在首页开启 **演示模式** 框选桌面任意文字），按 `F6` 拖选聊天区域并确认。确认后会自动启动监控，并为当前游戏分辨率自动记忆选区。
+2. **框选聊天区（`F6`）**：进入游戏，按 `F6` 拖选聊天区域并确认。确认后会自动启动监控，并为当前游戏分辨率自动记忆选区。也可以在首页开启 **演示模式**，框选桌面上的普通外语文字（例如黑底白字或白底黑字的 `hold the point`），无需玩家昵称。
 3. **看译文与快捷回话**：译文实时悬浮在聊天区外侧（可在侧栏「本局记录」回看或复制最近 100 条）。需要回话时按 **`F5`** → 输入中文或点击战术短语 → 译文自动复制 → 回游戏按 `Ctrl+V` 粘贴并手动发送。
 
 ### 快捷键一览
@@ -158,11 +158,11 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## 当前 Beta 验证状态与待签收项
 
-当前版本：**v0.3.1 (Beta)**
+当前版本：**v0.3.2 (Beta)**
 
-- **自动化测试与安全审计**：Release 零警告零错误；**1,262 / 1,262** 项自动化测试全部通过（零失败、零跳过），原生 Worker 冒烟 **10/10**，**15/15** 发布安全负向夹具全部拒绝。详见 [2026-12-13 修复验收报告](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md) 与两轮源码审计报告（[维度 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [维度 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)）。
+- **自动化测试与安全审计**：Release 零警告零错误；**1,345 / 1,345** 项自动化测试通过（零失败、零跳过），原生 Worker 冒烟 **10/10**，**15/15** 发布安全负向夹具全部拒绝。详见 [2026-12-16 修复验收报告](docs/superpowers/verification/2026-12-16-ow-translator-fix-verification.md) 与两轮源码审计报告（[维度 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [维度 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)）。
 - **《守望先锋》实机复测**：已完成多轮源码审计加固、实机标点空格/淡出灰条去重，以及日服实机短东亚 ID 拉丁误读（如 `[てんい]` → `[Tht]`/`[Thl]`/`[Thti]`）二次隔离恢复、频道图标前缀兼容与全链路多重 OCR 抖动防重加固。
-- **双 OCR 标注回放实测（56 条合成四语标注）**：
+- **双 OCR 标注回放实测（56 条合成四语标注）**：默认 1.5× 下两款引擎的原生框误差、Windows OCR 的精确解析率仍未达标。
   - **OneOCR 1.5×**：频道与精确解析均达 **56/56**（0 漏行 / 拆行 / 多余行），影子 InkBox P95 为 **`1.000 px`**（原始原生框 P95 为 `3.333 px`，待后续结合更多真实游戏画面标注统一几何口径）；
   - **Windows OCR 1.5×（默认运行缩放）**：跨语种包络子片段剪枝与括号单字母粘合后，拆行归零（行错 **`0/56`**）、频道 **`56/56`**，总精确解析提升至 **`41/56`**（默认三语 EN `13/14`、KO `11/14`、JA **`14/14`** 满贯）；
   - **Windows OCR 2×（本机四语能力包就绪）**：经词框几何间距 CJK 空格清洗与防跨语种误判多语融合计分优化后，BBox P95 降至 **`0.500 px`**（≤ 2 px 达标）、行错 **`0/56`**、频道 **`56/56`**，总精确解析由 `18/56` 跃升至 **`40/56`**（其中默认三语 EN `12/14 → 13/14`、KO `6/14 → 10/14`、JA **`0/14 → 14/14`** 满贯）。
@@ -175,7 +175,7 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 在 Windows x64 安装 **.NET 10 SDK** 后，于仓库根目录执行：
 
 ```powershell
-# 1. Release 构建与全量测试（1,262 项）
+# 1. Release 构建与全量测试
 dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 
@@ -186,6 +186,13 @@ dotnet test OwTranslator.sln -c Release
 # 3. 独立复核发布包与 15 项负向安全夹具
 .\scripts\audit-release.ps1 -ReleaseDir .\dist\OWTranslator-win-x64 -ZipPath .\dist\OWTranslator-win-x64.zip -ExpectedManifestPath .\dist\OWTranslator-win-x64\release-manifest.json
 .\scripts\test-release-audit.ps1 -ReleaseDir .\dist\OWTranslator-win-x64 -SelfContainedReleaseDir .\dist\OWTranslator-win-x64-self-contained
+
+# 4. 在 Windows 桌面运行模拟调度、Worker 冒烟和标注回放；标注未达标时返回 1
+$smoke = '.\tests\OwTranslator.Ocr.Smoke\bin\Release\net10.0-windows10.0.19041.0\OwTranslator.Ocr.Smoke.exe'
+$app = '.\dist\OWTranslator-win-x64\OwTranslator.App.exe'
+& $smoke --patrol-replay $app
+& $smoke $app
+& $smoke --labeled-replay $app
 ```
 
 - **设计规格**：[docs/superpowers/specs/2026-12-10-ow-translator-design.md](docs/superpowers/specs/2026-12-10-ow-translator-design.md)

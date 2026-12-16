@@ -16,6 +16,8 @@ public sealed record PatrolConditions(bool Paused = false, bool Calibrating = fa
 
 public sealed class AdaptivePatrolScheduler
 {
+    private const int MaxPartialScans = 2;
+
     private sealed class EngineSlot
     {
         internal CaptureFrame? InFlight, LastSuccess;
@@ -23,11 +25,14 @@ public sealed class AdaptivePatrolScheduler
         internal bool ReadingResult;
         internal long Generation;
         internal long Epoch;
-        internal ulong? Signature;
         internal ulong LastScannedSignature;
-        internal long LastOcr, LastProbe;
+        internal long LastOcr, NextProbe;
         internal long? BurstActivity;
+        internal bool BandPresent;
+        internal int EmptyBurstScans;
         internal bool RetriedStaticFrame;
+        internal bool PartialRetry;
+        internal int PartialScans;
         internal int EmptyRetryMs;
     }
 
@@ -47,54 +52,70 @@ public sealed class AdaptivePatrolScheduler
             var slot = slots.GetOrCreateValue(engine);
             if (slot.InFlight != null) return false;
             long now = frame.CapturedAtMs;
-            bool first = slot.Signature == null || slot.Generation != frame.CaptureGeneration || slot.Epoch != frame.TimelineEpoch;
+            bool newGeneration = slot.Generation != frame.CaptureGeneration || slot.Epoch != frame.TimelineEpoch;
+            bool first = slot.LastSuccess == null || newGeneration;
             if (!first && now <= slot.LastOcr) return false;
             ulong signature = PixelDiffDetector.Signature(frame);
-            bool changed = slot.Signature != signature;
-            slot.Signature = signature;
             slot.Generation = frame.CaptureGeneration;
             slot.Epoch = frame.TimelineEpoch;
 
             if (first)
             {
                 slot.BurstActivity = null;
+                slot.BandPresent = false;
+                slot.EmptyBurstScans = 0;
                 slot.RetriedStaticFrame = false;
+                slot.PartialRetry = false;
+                if (newGeneration || signature != slot.LastScannedSignature) slot.PartialScans = 0;
                 slot.EmptyRetryMs = 0;
-                slot.LastProbe = slot.LastComparison = now;
+                slot.NextProbe = now + 150;
+                slot.LastComparison = now;
                 slot.LastSuccess = null;
             }
             else
             {
-                if (slot.BurstActivity is long lastActivity)
-                {
-                    if (now - lastActivity >= 4000) slot.BurstActivity = null;
-                    else if (changed) slot.BurstActivity = now;
-                }
+                if (slot.BurstActivity is long lastActivity && now - lastActivity >= 4000)
+                    slot.BurstActivity = null;
 
+                long sinceOcr = now - slot.LastOcr;
                 bool needsScan = signature != slot.LastScannedSignature;
-                if (!needsScan && now - slot.LastComparison >= 750 && slot.LastSuccess is { } baseline)
+                bool compareDue = now - slot.LastComparison >= 750;
+                if (!needsScan && (compareDue || slot.PartialRetry && sinceOcr >= 250) && slot.LastSuccess is { } baseline)
                 {
-                    slot.LastComparison = now;
+                    if (compareDue) slot.LastComparison = now;
                     needsScan = !PixelDiffDetector.SameBgr(baseline, frame);
                 }
-                if (slot.BurstActivity == null && needsScan && now - slot.LastProbe >= 150)
+                if (needsScan) slot.PartialRetry = false;
+                if (slot.BurstActivity == null && needsScan && now >= slot.NextProbe)
                 {
-                    slot.LastProbe = now;
-                    if ((hasBrightTextBand ?? HasBrightBand)(frame)) slot.BurstActivity = now;
+                    slot.NextProbe = now + 150;
+                    bool bright = (hasBrightTextBand ?? HasBrightBand)(frame);
+                    // An unchanged bright band over moving scenery is one hit. Re-arm
+                    // after the band disappears or polling has been idle.
+                    if (bright && (!slot.BandPresent || sinceOcr >= 1500))
+                    {
+                        slot.BurstActivity = now;
+                        slot.EmptyBurstScans = 0;
+                    }
+                    slot.BandPresent = bright;
                 }
-                long sinceOcr = now - slot.LastOcr;
                 bool retry = confirmationExpired && !slot.RetriedStaticFrame && !needsScan;
-                bool due = sinceOcr >= 250 && (hasPendingCandidate || slot.BurstActivity != null || retry)
+                bool due = sinceOcr >= 250 && (hasPendingCandidate || slot.BurstActivity != null || retry || slot.PartialRetry)
                     || sinceOcr >= 750 && needsScan
-                    || slot.EmptyRetryMs > 0 && sinceOcr >= slot.EmptyRetryMs
+                    || !needsScan && slot.EmptyRetryMs > 0 && sinceOcr >= slot.EmptyRetryMs
                     || confirmationExpired && sinceOcr >= 1500;
                 if (!due) return false;
                 if (needsScan)
                 {
                     slot.RetriedStaticFrame = false;
+                    slot.PartialScans = 0;
                     slot.EmptyRetryMs = 0;
                 }
                 else if (retry) slot.RetriedStaticFrame = true;
+                else if (slot.PartialRetry && !hasPendingCandidate && slot.BurstActivity == null)
+                {
+                    if (++slot.PartialScans >= MaxPartialScans) slot.PartialRetry = false;
+                }
             }
 
             slot.LastOcr = now;
@@ -115,19 +136,56 @@ public sealed class AdaptivePatrolScheduler
         }
     }
 
-    public bool Finish(object engine, CaptureFrame frame, bool cancelled = false, bool empty = false)
+    public bool Finish(object engine, CaptureFrame frame, bool cancelled = false, bool empty = false) =>
+        Finish(engine, frame, out _, cancelled, empty);
+
+    internal bool Finish(object engine, CaptureFrame frame, out CaptureFrame? previous, bool cancelled = false, bool empty = false)
     {
         lock (slots)
         {
+            previous = null;
             if (!slots.TryGetValue(engine, out var slot) || !ReferenceEquals(slot.InFlight, frame)) return false;
+            previous = slot.LastSuccess;
             slot.InFlight = null;
             slot.ReadingResult = false;
             // Keep probing an empty static crop, backing off to one scan every four seconds.
             slot.EmptyRetryMs = empty ? Math.Clamp(slot.EmptyRetryMs * 2, 500, 4000) : 0;
             slot.LastSuccess = cancelled ? null : frame;
             slot.LastComparison = frame.CapturedAtMs;
-            if (cancelled) slot.Signature = null;
+            if (cancelled || empty) slot.PartialRetry = false;
+            if (!empty) slot.EmptyBurstScans = 0;
+            else if (slot.BurstActivity != null && ++slot.EmptyBurstScans >= 3)
+            {
+                slot.BurstActivity = null;
+                slot.NextProbe = frame.CapturedAtMs + 1500;
+            }
             return true;
+        }
+    }
+
+    internal void ReportConsensus(object engine, CaptureFrame frame, CaptureFrame? previous,
+        MultiFrameConsensus.FrameActivity activity)
+    {
+        lock (slots)
+        {
+            if (!slots.TryGetValue(engine, out var slot) || !ReferenceEquals(slot.LastSuccess, frame)) return;
+            if (slot.BandPresent && (activity.HasCandidates || activity.NewPlayer))
+                slot.BurstActivity = frame.CapturedAtMs;
+
+            // A candidate found by a rescan now has its own confirmation. Publishing
+            // a different row already awaiting confirmation doesn't resolve a loss.
+            if (activity.HasCandidates) slot.PartialRetry = false;
+            if (!activity.LostUnconfirmed || previous == null || previous.CaptureGeneration != frame.CaptureGeneration ||
+                previous.TimelineEpoch != frame.TimelineEpoch || previous.Width != frame.Width || previous.Height != frame.Height ||
+                PixelDiffDetector.Signature(previous) != slot.LastScannedSignature) return;
+
+            if (PixelDiffDetector.SameBgr(previous, frame))
+                slot.PartialRetry = slot.PartialScans < MaxPartialScans;
+            else
+            {
+                slot.PartialRetry = false;
+                slot.PartialScans = 0;
+            }
         }
     }
 

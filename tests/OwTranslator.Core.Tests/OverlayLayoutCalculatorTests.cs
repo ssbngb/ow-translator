@@ -119,6 +119,32 @@ public sealed class OverlayLayoutCalculatorTests
     }
 
     [Fact]
+    public void ReplyMovesHorizontallyOnlyWhileTheTallerHudBlocksTheOuterEdgeAcrossDpis()
+    {
+        foreach (var (sx, sy) in new[] { (1d, 1d), (1.25, 1.5), (1.5, 1.5), (2d, 2d) })
+        {
+            var work = new PhysicalRect(-(int)(1024 * sx), -240, (int)(1024 * sx), (int)(600 * sy));
+            var capture = new PhysicalRect(work.X, work.Y + (int)(256 * sy), work.Width, (int)(320 * sy));
+            (OverlayLayoutResult Overlay, ReplyBarLayoutResult ReplyBar) Place(int height) =>
+                OverlayLayoutCalculator.Calculate(capture, work, sx, sy, OverlayPosition.Above, height,
+                    504, 168, preferredWidthDip: 240);
+
+            var (small, initial) = Place(48);
+            var (tall, moved) = Place(200);
+            Assert.Equal(LayoutSide.Above, small.ActualPosition);
+            Assert.Equal(LayoutSide.Above, tall.ActualPosition);
+            Assert.False(small.PhysicalBounds.Intersects(initial.PhysicalBounds));
+            Assert.True(tall.PhysicalBounds.Intersects(initial.PhysicalBounds));
+            Assert.False(tall.PhysicalBounds.Intersects(moved.PhysicalBounds));
+            Assert.False(capture.Intersects(moved.PhysicalBounds));
+            Assert.True(work.Contains(moved.PhysicalBounds));
+            Assert.Equal(0, moved.WorkAreaBoundsDip.Y);
+            Assert.Equal(520, moved.WorkAreaBoundsDip.X);
+            Assert.Equal(initial, Place(48).ReplyBar);
+        }
+    }
+
+    [Fact]
     public void ReplyPrefersOuterWorkAreaEdgeInsteadOfCoveringThePreferredOverlay()
     {
         var capture = new PhysicalRect(200, 240, 300, 100);

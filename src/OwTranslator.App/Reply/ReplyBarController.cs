@@ -13,6 +13,16 @@ public sealed record ReplyBarSnapshot(long SessionId, ReplyBarState State, Foreg
     public DetectedLanguage? PendingTarget { get; init; }
     public string? LastTranslation { get; init; }
     internal string? SubmittedText { get; init; }
+    internal DisplayTextValidation? Validation { get; init; }
+    public bool CanConfirm => Validation is { IsValid: true };
+    public int? MaxLength => Validation?.MaxLength;
+    public string? ValidationMessage => Validation?.Error switch
+    {
+        DisplayTextError.Blank => "译文不能是空白，请输入内容",
+        DisplayTextError.TooLong => $"当前 {RetryText!.Length} / 上限 {MaxLength}，请缩短 {RetryText.Length - MaxLength} 个字符",
+        DisplayTextError.ControlCharacter => "请删除换行或控制字符",
+        _ => null
+    };
 }
 
 public sealed class ReplyBarController(ITranslator translator, IReplyClipboard clipboard, IForegroundWindowService foreground,
@@ -44,9 +54,21 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
     public event Action<ReplyBarSnapshot>? StateChanged;
     public ReplyBarSnapshot Snapshot
     {
-        get { lock (sync) return new(session, state, foregroundState, draft, retryText, submittedAutoTarget ?? autoTarget)
-            { PendingTarget = retryText == null ? null : pendingTarget, LastTranslation = lastTranslation, SubmittedText = submittedText }; }
+        get
+        {
+            lock (sync) return new(session, state, foregroundState, draft, retryText, submittedAutoTarget ?? autoTarget)
+            {
+                PendingTarget = retryText == null ? null : pendingTarget,
+                LastTranslation = lastTranslation,
+                SubmittedText = submittedText,
+                Validation = state is ReplyBarState.Preview or ReplyBarState.ClipboardFailed ? ValidatePending() : null
+            };
+        }
     }
+
+    private DisplayTextValidation? ValidatePending() =>
+        submittedText != null && pendingTarget is { } target && retryText != null
+            ? DisplayText.Validate(submittedText, retryText, target) : null;
 
     public void SetWindowHandle(nint hwnd) { lock (sync) window = hwnd; }
 
@@ -161,18 +183,19 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
                 TranslationDirection.Outgoing, policyGeneration());
             var result = await translator.TranslateAsync(request, translationBudget?.Invoke() ?? TimeSpan.FromSeconds(3), token)
                 .ConfigureAwait(false);
+            bool autoCopy;
             lock (sync)
             {
                 if (!IsCurrent(id)) return;
-                retryText = string.IsNullOrWhiteSpace(result?.Text) ? null : result.Text;
+                retryText = result?.Text;
                 if (retryText == null) submittedAutoTarget = null;
-                if (retryText != null) lastTranslation = retryText;
+                else lastTranslation = retryText;
+                autoCopy = !confirmBeforeCopy && ValidatePending() is { IsValid: true };
                 state = retryText == null ? ReplyBarState.TranslationFailed :
-                    confirmBeforeCopy ? ReplyBarState.Preview : ReplyBarState.Copying;
+                    autoCopy ? ReplyBarState.Copying : ReplyBarState.Preview;
             }
             Publish();
-            if (!confirmBeforeCopy && result != null && !string.IsNullOrWhiteSpace(result.Text))
-                await CopyAsync(id, result.Text, token).ConfigureAwait(false);
+            if (autoCopy) await CopyAsync(id, result!.Text, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -187,31 +210,31 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
         }
     }
 
-    public void SetPreviewText(string text)
+    public void SetPreviewText(string text, long? expectedSession = null)
     {
         lock (sync)
         {
-            if (state != ReplyBarState.Preview || retryText == text) return;
+            if (state != ReplyBarState.Preview || expectedSession.HasValue && session != expectedSession || retryText == text) return;
             retryText = text;
         }
         Publish();
     }
 
-    public Task ConfirmPreviewAsync() => CopyPendingText(ReplyBarState.Preview);
+    public Task ConfirmPreviewAsync(long? expectedSession = null) => CopyPendingText(ReplyBarState.Preview, expectedSession);
 
-    public Task RetryCopy() => CopyPendingText(ReplyBarState.ClipboardFailed);
+    public Task RetryCopy(long? expectedSession = null) => CopyPendingText(ReplyBarState.ClipboardFailed, expectedSession);
 
-    private Task CopyPendingText(ReplyBarState expectedState)
+    private Task CopyPendingText(ReplyBarState expectedState, long? expectedSession)
     {
         string text;
         long id;
         CancellationToken token;
         lock (sync)
         {
-            if (state != expectedState || string.IsNullOrWhiteSpace(retryText) ||
-                !DisplayText.IsValid(submittedText ?? draft, retryText, pendingTarget ?? autoTarget)) return Task.CompletedTask;
+            if (state != expectedState || expectedSession.HasValue && session != expectedSession ||
+                ValidatePending() is not { IsValid: true }) return Task.CompletedTask;
             state = ReplyBarState.Copying;
-            text = retryText;
+            text = retryText!;
             id = session;
             token = sessionCts!.Token;
         }
@@ -238,7 +261,7 @@ public sealed class ReplyBarController(ITranslator translator, IReplyClipboard c
                         lock (sync)
                         {
                             if (!IsCurrent(id) || state != ReplyBarState.Copying || ct.IsCancellationRequested ||
-                                reservedSession == id) return false;
+                                reservedSession == id || ValidatePending() is not { IsValid: true }) return false;
                             // Reservation wins against a later close. No COM call holds this lock.
                             reservedSession = id;
                             return true;

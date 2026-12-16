@@ -148,6 +148,8 @@ public partial class TranslationOverlayWindow : Window
     private bool suspendedNoSpace;
     private bool previewMode;
     private bool closed;
+    private bool repositionQueued;
+    private (PhysicalRect? Bounds, bool Suspended) lastPlacement;
     private OverlayLayoutResult? currentLayout;
     private (double Opacity, Brush Background, Brush Border)? cardBrushes;
     private AppConfig currentConfig = new();
@@ -169,10 +171,7 @@ public partial class TranslationOverlayWindow : Window
         };
 
         SourceInitialized += OnSourceInitialized;
-        DpiChanged += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
-        {
-            if (!closed) Reposition();
-        });
+        DpiChanged += (_, _) => QueueReposition();
         Closed += (_, _) =>
         {
             closed = true;
@@ -183,6 +182,7 @@ public partial class TranslationOverlayWindow : Window
     }
 
     public bool IsUserVisible => userVisible;
+    internal event Action? PlacementChanged;
     public bool IsSuspendedNoSpace => suspendedNoSpace;
     public bool IsPreviewMode => previewMode;
     public bool HasCaptureRect => currentCaptureRect is { Width: > 0, Height: > 0 };
@@ -240,16 +240,18 @@ public partial class TranslationOverlayWindow : Window
 
         bool hadContent = items.Count > 0;
         if (!SyncItems(messages, animateNew: true)) return;
-        Reposition();
 
         if (items.Count > 0)
         {
+            // ItemsControl can still report the previous height until WPF lays out the new rows.
+            QueueReposition();
             AnimateOpacity(1.0, 120);
             RestartIdleTimerIfNeeded();
         }
         else if (hadContent)
         {
             idleFadeTimer.Stop();
+            RefreshVisibility();
         }
     }
 
@@ -282,7 +284,7 @@ public partial class TranslationOverlayWindow : Window
                 replyHeight?.Invoke(Math.Min(replyWidthDip, display.WorkArea.Width / display.DpiScaleX)) ??
                     ReplyBarWindow.PreferredHeightDip,
                 currentConfig.OverlayGapDip,
-                preferredWidthDip: preferredWidthDip);
+                preferredWidthDip: preferredWidthDip, overlayVisible: IsVisible);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or OverflowException)
         {
@@ -317,6 +319,17 @@ public partial class TranslationOverlayWindow : Window
         }
     }
 
+    private void QueueReposition()
+    {
+        if (closed || repositionQueued || Dispatcher.HasShutdownStarted) return;
+        repositionQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            repositionQueued = false;
+            Reposition();
+        });
+    }
+
     private void Reposition()
     {
         if (closed) return;
@@ -327,6 +340,19 @@ public partial class TranslationOverlayWindow : Window
 
     private long placementVersion;
 
+    private void ReportPlacement(PhysicalRect? bounds)
+    {
+        if (lastPlacement == (bounds, suspendedNoSpace)) return;
+        lastPlacement = (bounds, suspendedNoSpace);
+        PlacementChanged?.Invoke();
+    }
+
+    private void HideOverlay()
+    {
+        if (IsVisible) Hide();
+        ReportPlacement(null);
+    }
+
     private void RefreshVisibility()
     {
         if (closed) return;
@@ -334,34 +360,37 @@ public partial class TranslationOverlayWindow : Window
         if (!(userVisible || previewMode) || currentLayout is not { SuspendedNoSpace: false } layout ||
             items.Count == 0 || GetEffectiveCaptureRect() is not { } capture)
         {
-            if (IsVisible) Hide();
+            HideOverlay();
             return;
         }
         if (IsVisible && (hwnd == 0 || Win32WindowStyles.GetPhysicalBounds(hwnd) is not { } old ||
             capture.Intersects(old)))
         {
             Hide();
-            if (hwnd == 0) return;
+            if (hwnd == 0) { ReportPlacement(null); return; }
         }
         if (!IsVisible) hwnd = new WindowInteropHelper(this).EnsureHandle();
         bool Verify() => TryPlaceAndVerify(layout.PhysicalBounds, capture,
             () => Win32WindowStyles.GetPhysicalBounds(hwnd),
             () => Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true));
-        if (!Verify()) { Hide(); return; }
+        if (!Verify()) { HideOverlay(); return; }
         RootGrid.VerticalAlignment = layout.ActualPosition == LayoutSide.Below ? VerticalAlignment.Top : VerticalAlignment.Bottom;
         MaxHeight = layout.MaxHeightDip;
         Width = layout.WorkAreaBoundsDip.Width;
         Height = layout.WorkAreaBoundsDip.Height;
-        if (!Verify()) { Hide(); return; }
+        if (!Verify()) { HideOverlay(); return; }
         void Recheck()
         {
-            if (!closed && placementVersion == version && IsVisible && !Verify()) Hide();
+            if (closed || placementVersion != version || !IsVisible) return;
+            if (Verify()) ReportPlacement(layout.PhysicalBounds);
+            else HideOverlay();
         }
         if (!IsVisible)
         {
             Show();
             Recheck();
         }
+        else ReportPlacement(layout.PhysicalBounds);
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, Recheck);
     }
 

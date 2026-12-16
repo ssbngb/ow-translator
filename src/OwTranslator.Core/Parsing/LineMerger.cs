@@ -200,6 +200,22 @@ public static class LineMerger
         var bounds = new RectD(Math.Min(first.Left, next.Left), Math.Min(first.Top, next.Top),
             Math.Max(first.Right, next.Right), Math.Max(first.Bottom, next.Bottom));
         string rawText = block.Line.Text.TrimEnd() + " " + tail.Line.Text.TrimStart();
+        // MergeHorizontal already checked color and geometry. A standalone colon on
+        // the next physical row is never evidence for a player's name.
+        if (horizontal && block.Prefix.Kind == ChatLinePrefixKind.Ambiguous &&
+            tail.Prefix.Kind == ChatLinePrefixKind.BareColon && !block.HasWithheldContinuation &&
+            !tail.HasWithheldContinuation && IsPairedName(block.Line.Text.AsSpan().Trim()) &&
+            ChatLinePrefixRecognizer.Recognize(rawText) is { Kind: ChatLinePrefixKind.Player, Body.Length: > 0 } player &&
+            block.Line.Text.AsSpan().Trim()[1..^1].Trim().SequenceEqual(player.SenderName))
+        {
+            return block with
+            {
+                Line = block.Line with { Text = rawText, BBox = bounds },
+                FirstRowBounds = bounds,
+                HasUncertainContinuation = block.HasUncertainContinuation || tail.HasUncertainContinuation,
+                Prefix = player
+            };
+        }
         bool withholdTail = block.HasWithheldContinuation || tail.Prefix.Kind == ChatLinePrefixKind.BareColon;
         string body = withholdTail ? block.Prefix.Body : (block.Prefix.Body + " " + tail.Prefix.Body).Trim();
         var prefix = block.Prefix.Kind == ChatLinePrefixKind.None
@@ -207,7 +223,9 @@ public static class LineMerger
             : block.Prefix with { Body = body };
         return block with
         {
-            Line = block.Line with { Text = rawText, BBox = bounds },
+            Line = block.Line with { Text = rawText, BBox = bounds,
+                InconclusiveColorSample = block.Line.InconclusiveColorSample || tail.Line.InconclusiveColorSample },
+            FirstRowBounds = horizontal && !withholdTail ? bounds : block.FirstRowBounds,
             HasWrappedBody = block.HasWrappedBody || !horizontal && !withholdTail && tail.Prefix.Body.Length > 0,
             HasUncertainContinuation = block.HasUncertainContinuation || tail.HasUncertainContinuation ||
                 tail.Prefix.Kind != ChatLinePrefixKind.None,
@@ -215,4 +233,7 @@ public static class LineMerger
             Prefix = prefix
         };
     }
+
+    private static bool IsPairedName(ReadOnlySpan<char> text) => text.Length > 2 &&
+        (text[0], text[^1]) is ('[', ']') or ('［', '］') or ('【', '】') or ('(', ')') or ('（', '）');
 }

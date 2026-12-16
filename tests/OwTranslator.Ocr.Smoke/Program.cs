@@ -28,11 +28,12 @@ internal static class Program
                 return ExitOnSignal(pipe, observed[5..]).GetAwaiter().GetResult();
             return HangAfterOneRequest(pipe, observed).GetAwaiter().GetResult();
         }
-        if (args is ["--labeled-replay", var published] && File.Exists(published))
+        if (args is ["--labeled-replay" or "--patrol-replay", var published] && File.Exists(published))
         {
-            try { return RunPublishedReplay(Path.GetFullPath(published)); }
+            try { return RunPublishedReplay(Path.GetFullPath(published), args[0]); }
             catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
         }
+        if (args is ["--patrol-replay-peer", _]) return PatrolReplay.Run();
         if (args is ["--labeled-replay-peer", var exe])
         {
             try { return LabeledReplay.Run(exe); }
@@ -67,7 +68,7 @@ internal static class Program
 
     // A regular project build and a RID-specific publish can contain different assemblies.
     // Stage only the independent smoke entrypoint and its dependencies, preferring the release under test.
-    private static int RunPublishedReplay(string exe)
+    private static int RunPublishedReplay(string exe, string mode)
     {
         string stage = Directory.CreateTempSubdirectory("ow-labeled-harness-").FullName;
         try
@@ -88,7 +89,7 @@ internal static class Program
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
             };
             start.ArgumentList.Add(Path.Combine(stage, Path.GetFileName(harness)));
-            start.ArgumentList.Add("--labeled-replay-peer");
+            start.ArgumentList.Add(mode + "-peer");
             start.ArgumentList.Add(exe);
             using var child = Process.Start(start)!;
             Task stdout = child.StandardOutput.BaseStream.CopyToAsync(Console.OpenStandardOutput());

@@ -79,7 +79,7 @@ Download the latest archive from **[GitHub Releases](https://github.com/ssbngb/o
 ### 3. Three Steps to Start
 
 1. **Launch & Review**: Run `OwTranslator.App.exe` and accept the first-launch privacy notice.
-2. **Calibrate Chat Box (`F6`)**: In game (or enable **Demo Mode** on the home page to test any desktop text), press `F6`, drag over the chat box, and confirm. Monitoring starts automatically and saves the region for the current game resolution.
+2. **Calibrate Chat Box (`F6`)**: In game, press `F6`, drag over the chat box, and confirm. Monitoring starts automatically and saves the region for the current game resolution. To try **Demo Mode** on the desktop, select foreign text such as `hold the point` in black on white or white on black. No player name is required.
 3. **Read & Reply**: Translations float outside the chat region (and remain searchable in the in-memory **Match History** panel). Press **`F5`** → type Chinese or click a tactical callout → paste the copied translation in game with `Ctrl+V` and send manually.
 
 ### Hotkeys Reference
@@ -158,11 +158,11 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## Current Beta Verification Status
 
-Current release: **v0.3.1 (Beta)**
+Current release: **v0.3.2 (Beta)**
 
-- **Automated Tests & Release Audit**: Release builds with **0 warnings / 0 errors**; **1,262 / 1,262** automated tests passing (0 failed, 0 skipped), native Worker smoke **10/10**, and **15/15** negative release audit fixtures rejected. See the [2026-12-13 Fix Verification Report](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md) and both audit reports ([Dimensions 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [Dimensions 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)).
+- **Automated Tests & Release Audit**: Release builds with **0 warnings / 0 errors**; **1,345 / 1,345** automated tests passing (0 failed, 0 skipped), native Worker smoke **10/10**, and **15/15** negative release audit fixtures rejected. See the [2026-12-16 Fix Verification Report](docs/superpowers/verification/2026-12-16-ow-translator-fix-verification.md) and both audit reports ([Dimensions 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [Dimensions 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)).
 - **Live *Overwatch* Verification**: Hardened across multi-round audits, live punctuation-spacing & faded-gray replay deduplication, and JP-server cross-script East Asian sender recovery (e.g. `[てんい]` misread as `[Tht]`/`[Thl]`/`[Thti]`), channel-badge prefix parsing, and full-pipeline multi-jitter deduplication.
-- **Dual-OCR Labeled Replay (56 synthetic 4-language labels)**:
+- **Dual-OCR Labeled Replay (56 synthetic 4-language labels)**: At the default 1.5× scale, both engines exceed the raw bounding box error limits and Windows OCR falls below the exact parsing target.
   - **OneOCR 1.5×**: **56/56** channel and exact parsing (0 missed, split, or extra lines), shadow InkBox P95 = **`1.000 px`** (raw native box P95 = `3.333 px`; boundary conventions to be harmonized against annotated real game frames);
   - **Windows OCR 1.5× (default runtime scale)**: With enclosed cross-language sub-fragment pruning and bracketed single-ASCII join, split lines dropped to **`0/56`** (`0/56` row errors), channel reached **`56/56`**, and exact parsing rose to **`41/56`** (EN `13/14`, KO `11/14`, JA **`14/14`**);
   - **Windows OCR 2× (all 4 OCR packs installed)**: With word-gap CJK space normalization and anti-hijack multilingual fusion scoring, BBox P95 improved to **`0.500 px`** (≤ 2 px pass), row errors **`0/56`**, channel **`56/56`**, and exact parsing jumped from `18/56` to **`40/56`** (EN `12/14 → 13/14`, KO `6/14 → 10/14`, JA **`0/14 → 14/14`**).
@@ -175,7 +175,7 @@ Current release: **v0.3.1 (Beta)**
 Install the **.NET 10 SDK** on Windows x64 and run from the repository root:
 
 ```powershell
-# 1. Release build and full test suite (1,262 tests)
+# 1. Release build and full test suite
 dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 

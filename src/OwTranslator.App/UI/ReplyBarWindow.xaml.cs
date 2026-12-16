@@ -14,6 +14,7 @@ public partial class ReplyBarWindow : Window
 {
     public const double PreferredWidthDip = 504;
     public const double PreferredHeightDip = 104;
+    private const double StackedStatusThresholdDip = 480;
     private readonly AppRuntimeHost host;
     private readonly Func<ReplyBarLayoutResult?> layoutProvider;
     private nint hwnd;
@@ -22,7 +23,7 @@ public partial class ReplyBarWindow : Window
     private volatile bool closed;
     private int layoutQueued;
     private bool enterHeld, composingText;
-    private long displayedPreviewSession = -1;
+    private long displayedPendingSession = -1;
     private RadioButton? selectedLanguage;
     private const double CalloutColumnWidth = 108;
     private const int MaxCalloutRowsVisible = 4;
@@ -33,10 +34,11 @@ public partial class ReplyBarWindow : Window
 
     internal static double HeightFor(AppConfig config, double widthDip = PreferredWidthDip)
     {
-        if (!config.ShowQuickCallouts || config.QuickCallouts.Length == 0) return PreferredHeightDip;
+        double baseHeight = PreferredHeightDip + (widthDip < StackedStatusThresholdDip ? 26 : 0);
+        if (!config.ShowQuickCallouts || config.QuickCallouts.Length == 0) return baseHeight;
         int columns = CalloutColumnsFor(widthDip);
         int rows = (config.QuickCallouts.Length + columns - 1) / columns;
-        return PreferredHeightDip + 6 + CalloutRowHeight * Math.Min(MaxCalloutRowsVisible, rows);
+        return baseHeight + 6 + CalloutRowHeight * Math.Min(MaxCalloutRowsVisible, rows);
     }
 
     public ReplyBarWindow(AppRuntimeHost host, Func<ReplyBarLayoutResult?> layoutProvider)
@@ -167,6 +169,13 @@ public partial class ReplyBarWindow : Window
             Top = Math.Max(work.Top, work.Bottom - Height - 84);
         }
 
+        // Keep validation feedback readable beside the language selector on small work areas.
+        bool stacked = Width < StackedStatusThresholdDip;
+        Grid.SetRow(StatusText, stacked ? 1 : 0);
+        Grid.SetRow(RetryCopyButton, stacked ? 1 : 0);
+        Grid.SetColumn(StatusText, stacked ? 0 : 2);
+        Grid.SetColumnSpan(StatusText, stacked ? 3 : 1);
+        StatusText.Margin = stacked ? new Thickness(0, 3, 0, 0) : new Thickness(10, 0, 6, 0);
         CalloutButtons.Columns = CalloutColumnsFor(Width);
         bool intersects = host.CurrentCaptureRect is { } capture &&
             (Win32WindowStyles.GetPhysicalBounds(hwnd)?.Intersects(capture) ?? true);
@@ -186,7 +195,7 @@ public partial class ReplyBarWindow : Window
 
     private void ApplySnapshot(ReplyBarSnapshot snapshot)
     {
-        displayedPreviewSession = snapshot.State == ReplyBarState.Preview ? snapshot.SessionId : -1;
+        displayedPendingSession = snapshot.State is ReplyBarState.Preview or ReplyBarState.ClipboardFailed ? snapshot.SessionId : -1;
         LangAutoRadio.Content = $"自动 ({ShortLang(snapshot.AutoTarget)})";
 
         if (!snapshot.IsVisible)
@@ -210,10 +219,11 @@ public partial class ReplyBarWindow : Window
         }
 
         RetryCopyButton.Visibility = snapshot.State == ReplyBarState.ClipboardFailed ? Visibility.Visible : Visibility.Collapsed;
+        RetryCopyButton.IsEnabled = snapshot.CanConfirm;
         bool busy = snapshot.State is ReplyBarState.Translating or ReplyBarState.Copying;
         if (busy && IsKeyboardFocusWithin) CardRoot.Focus();
         LanguageChoices.IsEnabled = !busy && !copied;
-        SendButton.IsEnabled = !busy && !copied;
+        SendButton.IsEnabled = !busy && !copied && (!preview || snapshot.CanConfirm);
         SendButton.Content = preview ? "确认复制" : host.Config.ReplyConfirmBeforeCopy ? "翻译" : "译并复制";
         InputBox.IsEnabled = !busy;
         InputBox.IsReadOnly = copied;
@@ -240,8 +250,8 @@ public partial class ReplyBarWindow : Window
                 StatusText.Text = "✓ 已复制！请在游戏中 Ctrl+V 粘贴";
                 break;
             case ReplyBarState.Preview:
-                StatusText.Foreground = (Brush)FindResource("AccentCyanTextBrush");
-                StatusText.Text = "Enter 确认 · 切语种会重新翻译";
+                StatusText.Foreground = (Brush)FindResource(snapshot.CanConfirm ? "AccentCyanTextBrush" : "DangerBtnTextBrush");
+                StatusText.Text = snapshot.ValidationMessage ?? "Enter 确认 · 切语种会重新翻译";
                 if (!InputBox.IsKeyboardFocusWithin) InputBox.Focus();
                 break;
             case ReplyBarState.TranslationFailed:
@@ -260,8 +270,15 @@ public partial class ReplyBarWindow : Window
     private void InputBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (suppressingTextEvent) return;
-        if (host.ReplyBar.Snapshot.State == ReplyBarState.Preview) host.ReplyBar.SetPreviewText(InputBox.Text);
-        else host.ReplyBar.SetDraft(InputBox.Text);
+        if (host.ReplyBar.Snapshot.State != ReplyBarState.Preview)
+        {
+            host.ReplyBar.SetDraft(InputBox.Text);
+            return;
+        }
+        host.ReplyBar.SetPreviewText(InputBox.Text, displayedPendingSession);
+        var updated = host.ReplyBar.Snapshot;
+        if (updated.State == ReplyBarState.Preview && updated.SessionId == displayedPendingSession)
+            ApplySnapshot(updated);
     }
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -308,7 +325,7 @@ public partial class ReplyBarWindow : Window
 
     private void SendButton_Click(object sender, RoutedEventArgs e) => SubmitCurrentText();
 
-    private void RetryCopyButton_Click(object sender, RoutedEventArgs e) => _ = host.ReplyBar.RetryCopy();
+    private void RetryCopyButton_Click(object sender, RoutedEventArgs e) => _ = host.ReplyBar.RetryCopy(displayedPendingSession);
 
     private void LangPill_Checked(object sender, RoutedEventArgs e)
     {
@@ -331,7 +348,9 @@ public partial class ReplyBarWindow : Window
         var snapshot = host.ReplyBar.Snapshot;
         if (snapshot.State == ReplyBarState.Preview)
         {
-            if (displayedPreviewSession == snapshot.SessionId) _ = host.ReplyBar.ConfirmPreviewAsync();
+            if (displayedPendingSession != snapshot.SessionId) return;
+            if (snapshot.CanConfirm) _ = host.ReplyBar.ConfirmPreviewAsync(snapshot.SessionId);
+            else ApplySnapshot(snapshot);
         }
         else Submit(InputBox.Text.Trim());
     }

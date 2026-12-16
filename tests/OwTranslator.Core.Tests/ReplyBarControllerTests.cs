@@ -70,6 +70,97 @@ public sealed class ReplyBarControllerTests : IDisposable
     }
 
     [Fact]
+    public async Task OversizeLocalGlossaryResultRequiresEditingEvenWhenAutoCopyIsEnabled()
+    {
+        var glossary = new GlossaryStore();
+        string oversized = new('a', 100);
+        glossary.Upsert(new("集合", oversized, DetectedLanguage.Chinese, DetectedLanguage.English));
+        using var policy = new PolicyGate(new AppConfig { TranslationMode = TranslationMode.LocalOnly });
+        using var bar = new ReplyBarController(new HybridTranslator(policy, glossary, time), clipboard, foreground,
+            () => policy.Snapshot.Generation, (text, at) => echoes.Add((text, at)), () => 1000, time);
+        bar.Open(12);
+        bar.SetDraft("保留一段很长的手打草稿，这不应该放宽短语长度上限");
+        await bar.SubmitCalloutAsync("集合", null, confirmBeforeCopy: false);
+        Assert.Equal(ReplyBarState.Preview, bar.Snapshot.State);
+        Assert.Equal(oversized, bar.Snapshot.RetryText);
+        await bar.ConfirmPreviewAsync();
+        await bar.RetryCopy();
+        Assert.Empty(clipboard.Attempts);
+        Assert.Empty(echoes);
+
+        var corrected = new string('b', 48);
+        bar.SetPreviewText(corrected);
+        clipboard.Results.Enqueue(ClipboardWriteResult.Failed);
+        await bar.ConfirmPreviewAsync();
+        Assert.Equal(ReplyBarState.ClipboardFailed, bar.Snapshot.State);
+        Assert.Empty(echoes);
+        bar.SetLastSpeakerLanguage(DetectedLanguage.Japanese);
+        await bar.RetryCopy();
+        await bar.RetryCopy();
+        Assert.Equal([corrected, corrected], clipboard.Attempts);
+        Assert.Equal(corrected, Assert.Single(echoes).Text);
+    }
+
+    [Theory]
+    [InlineData(" ")]
+    [InlineData("a\tb")]
+    [InlineData("a\u2028b")]
+    [InlineData("a\u2029b")]
+    public async Task InvalidAutomaticResultCanBeCorrectedBeforeCopying(string invalid)
+    {
+        var send = controller.SubmitAsync("集合");
+        translator.Calls[0].Result.SetResult(new(invalid, ProviderId.LocalGlossary));
+        await send;
+        Assert.Equal(ReplyBarState.Preview, controller.Snapshot.State);
+        Assert.Equal(invalid, controller.Snapshot.RetryText);
+        await controller.ConfirmPreviewAsync();
+        Assert.Empty(clipboard.Attempts);
+        Assert.Empty(echoes);
+        controller.SetPreviewText("group up");
+        await controller.ConfirmPreviewAsync();
+        Assert.Equal("group up", Assert.Single(clipboard.Attempts));
+        Assert.Equal("group up", Assert.Single(echoes).Text);
+    }
+
+    [Fact]
+    public async Task RetranslationRevalidatesTheSubmittedPhraseAndRejectsPreviousSessionCallbacks()
+    {
+        controller.SetDraft("保留的长草稿不决定短语的长度上限");
+        var send = controller.SubmitCalloutAsync("集合", DetectedLanguage.English, true);
+        var text = new string('x', 48);
+        translator.Calls[0].Result.SetResult(new(text, ProviderId.LocalGlossary));
+        await send;
+        var previous = controller.Snapshot;
+        Assert.True(previous.CanConfirm);
+        Assert.Equal(48, previous.MaxLength);
+
+        var change = controller.RetranslatePreviewAsync(DetectedLanguage.Chinese);
+        translator.Calls[1].Result.SetResult(new(text, ProviderId.LocalGlossary));
+        await change;
+        controller.SetLastSpeakerLanguage(DetectedLanguage.Korean);
+        var current = controller.Snapshot;
+        Assert.Equal(32, current.MaxLength);
+        Assert.False(current.CanConfirm);
+        Assert.Contains("缩短 16", current.ValidationMessage);
+        await controller.ConfirmPreviewAsync();
+        controller.SetPreviewText(text[..32], current.SessionId);
+        controller.SetPreviewText("obsolete", previous.SessionId);
+        await controller.ConfirmPreviewAsync(previous.SessionId);
+        Assert.Empty(clipboard.Attempts);
+        Assert.True(controller.Snapshot.CanConfirm);
+        Assert.Null(controller.Snapshot.ValidationMessage);
+        clipboard.Results.Enqueue(ClipboardWriteResult.Failed);
+        await controller.ConfirmPreviewAsync(current.SessionId);
+        controller.OnExternalDeactivate();
+        controller.Open(12);
+        await controller.RetryCopy(current.SessionId);
+        Assert.Single(clipboard.Attempts);
+        Assert.Empty(echoes);
+        await controller.RetryCopy(controller.Snapshot.SessionId);
+        Assert.Equal(text[..32], Assert.Single(echoes).Text);
+    }
+
+    [Fact]
     public async Task PreviewEditsRequireExplicitConfirmationAndOnlyAcceptedTextIsRecorded()
     {
         var submit = controller.SubmitAsync("原始回话", DetectedLanguage.Korean, confirmBeforeCopy: true);

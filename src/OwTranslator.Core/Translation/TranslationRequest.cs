@@ -2,16 +2,30 @@ using OwTranslator.Core.Models;
 
 namespace OwTranslator.Core.Translation;
 
+public enum DisplayTextError { None, Blank, TooLong, ControlCharacter }
+
+public readonly record struct DisplayTextValidation(int MaxLength, DisplayTextError Error)
+{
+    public bool IsValid => Error == DisplayTextError.None;
+}
+
 public static class DisplayText
 {
-    public static bool IsValid(string original, string value, DetectedLanguage target)
+    public static int MaxLength(string original, DetectedLanguage target) => target == DetectedLanguage.Chinese
+        ? (int)Math.Clamp((long)original.Length * 3 + 24, 32, 2048)
+        : (int)Math.Clamp((long)original.Length * 6 + 32, 48, 2048);
+
+    public static DisplayTextValidation Validate(string original, string value, DetectedLanguage target)
     {
-        long max = target == DetectedLanguage.Chinese
-            ? Math.Clamp((long)original.Length * 3 + 24, 32, 2048)
-            : Math.Clamp((long)original.Length * 6 + 32, 48, 2048);
-        return !string.IsNullOrWhiteSpace(value) && value.Length <= max &&
-            !value.Any(c => char.IsControl(c) || c is '\u2028' or '\u2029');
+        int max = MaxLength(original, target);
+        if (string.IsNullOrWhiteSpace(value)) return new(max, DisplayTextError.Blank);
+        if (value.Length > max) return new(max, DisplayTextError.TooLong);
+        if (value.Any(c => char.IsControl(c) || c is '\u2028' or '\u2029')) return new(max, DisplayTextError.ControlCharacter);
+        return new(max, DisplayTextError.None);
     }
+
+    public static bool IsValid(string original, string value, DetectedLanguage target) =>
+        Validate(original, value, target).IsValid;
 }
 
 public enum ProviderId { LocalGlossary, EdgeFree, MyMemory, GoogleFree, OpenAiCompatible }

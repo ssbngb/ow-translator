@@ -31,8 +31,9 @@ public static class OwChatParser
                 && (!prefix.IsParenthesisResidual || !settings.EnableSystemFilter),
             ChatLinePrefixKind.BareColon => false,
             ChatLinePrefixKind.None => enabled && language.HasSubstantiveForeignText &&
-                (mode == ChatParseMode.Sandbox || mode == ChatParseMode.Demo && playerChannel &&
-                    !line.HadSameColorAdjacentPrev && row.ChannelConfidence >= settings.HighChannelConfidence),
+                (mode == ChatParseMode.Sandbox || mode == ChatParseMode.Demo && !line.HadSameColorAdjacentPrev &&
+                    (playerChannel && row.ChannelConfidence >= settings.HighChannelConfidence ||
+                     row.Channel == ChatChannel.Unknown && row.ChannelConfidence == 0 && !row.InconclusiveColorSample)),
             _ => false
         };
 

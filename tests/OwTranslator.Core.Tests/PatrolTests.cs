@@ -1,13 +1,14 @@
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Pipeline;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace OwTranslator.Core.Tests;
 
-public sealed class PatrolTests
+public sealed class PatrolTests(ITestOutputHelper output)
 {
-    private static CaptureFrame Frame(long now, byte blue = 0) => new(2, 1, 12,
-        [blue, 0, 0, 0, 10, 20, 30, 0, 0, 0, 0, 0], now, 0, 0);
+    private static CaptureFrame Frame(long now, byte blue = 0, long generation = 0) => new(2, 1, 12,
+        [blue, 0, 0, 0, 10, 20, 30, 0, 0, 0, 0, 0], now, generation, 0);
 
     [Fact]
     public void PixelSignatureIgnoresAlphaAndPaddingButIncludesLayoutAndColors()
@@ -100,6 +101,57 @@ public sealed class PatrolTests
         Assert.True(Poll(4899, 5));
         hit = false;
         Assert.False(Poll(4900, 5));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DynamicBackgroundStopsBurstAfterEmptyOcrDespiteFalsePositives(bool persistentBand)
+    {
+        var scheduler = new AdaptivePatrolScheduler();
+        var engine = new object();
+        var scans = new List<long>();
+        bool Probe(CaptureFrame frame) => frame.CapturedAtMs == 900 || persistentBand && frame.CapturedAtMs > 900;
+        int gc0 = GC.CollectionCount(0), gc1 = GC.CollectionCount(1), gc2 = GC.CollectionCount(2);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int ms = 0; ms <= 30_000; ms += 50)
+        {
+            var frame = Frame(ms, (byte)(ms / 50));
+            if (!scheduler.TryBegin(engine, frame, false, Probe)) continue;
+            scans.Add(ms);
+            Assert.True(scheduler.Finish(engine, frame, empty: true));
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        output.WriteLine($"30s, persistent band={persistentBand}, OCR={scans.Count}, test thread={allocated / 30} B/s, " +
+            $"process GC={GC.CollectionCount(0) - gc0}/{GC.CollectionCount(1) - gc1}/{GC.CollectionCount(2) - gc2}");
+        Assert.Contains(scans, ms => ms is >= 900 and <= 1000);
+        Assert.InRange(scans.Count, 40, 48);
+        Assert.All(scans.Zip(scans.Skip(1)).Where(p => p.First >= 5000),
+            p => Assert.Equal(750, p.Second - p.First));
+    }
+
+    [Fact]
+    public void LateOcrCannotReleaseANewDisplayFrameOrTransferTheBrightBandCooldown()
+    {
+        var scheduler = new AdaptivePatrolScheduler();
+        object engine = new();
+        for (int i = 0; i < 3; i++)
+        {
+            var frame = Frame(250 * i, (byte)i);
+            Assert.True(scheduler.TryBegin(engine, frame, false, _ => true));
+            Assert.True(scheduler.Finish(engine, frame, empty: true));
+        }
+        var late = Frame(750, 3);
+        Assert.True(scheduler.TryBegin(engine, late, false, _ => true));
+        var current = Frame(1000, 4, generation: 1);
+        Assert.False(scheduler.TryBegin(engine, current, false));
+        Assert.True(scheduler.Finish(engine, late, empty: true));
+        Assert.False(scheduler.TryBegin(engine, Frame(1000, 4), false, _ => true));
+        Assert.True(scheduler.TryBegin(engine, current, false));
+        Assert.False(scheduler.Finish(engine, late, empty: true));
+        Assert.False(scheduler.CanCapture(engine, OcrEngineState.Ready));
+        Assert.True(scheduler.Finish(engine, current));
+        Assert.True(scheduler.TryBegin(engine, Frame(1250, 5, generation: 1), false, _ => true));
     }
 
     [Fact]

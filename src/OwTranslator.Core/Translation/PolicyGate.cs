@@ -143,6 +143,7 @@ public sealed class PolicyGate : IDisposable
             {
                 linked.Token.ThrowIfCancellationRequested();
                 if (budget != null && !budget.IsOpen) throw new TimeoutException("Translation deadline reached.");
+                if (provider == ProviderId.EdgeFree) budget?.BeginSend(request.Method);
                 transport = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token);
             }
             catch

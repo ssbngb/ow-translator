@@ -146,6 +146,7 @@ public sealed class WindowInteractionTests
                 CheckCalibration(main, host, application);
                 host.StopMonitoring();
                 CheckReplyWindow(host, stagedTranslation, clipboard, main);
+                CheckReplyFollowsHud(main, host, application);
                 Assert.False(main.HandlePrivacyDecision(dismissed));
             }
             finally { main.ExitApplication(); }
@@ -293,6 +294,89 @@ public sealed class WindowInteractionTests
         host.UpdateConfig(original);
     }
 
+    private static void CheckReplyFollowsHud(MainWindow main, AppRuntimeHost host, Application application)
+    {
+        var original = host.Config;
+        var display = DisplayWorkAreaProvider.GetFor(new PhysicalRect(0, 0, 1, 1));
+        var work = display.WorkArea;
+        int topSpace = (int)Math.Ceiling((ReplyBarWindow.HeightFor(original) + 88) * display.DpiScaleY);
+        var capture = new PhysicalRect(work.X, work.Y + topSpace, work.Width, work.Height - topSpace - 8);
+        var overlay = main.overlayWindow;
+        var reply = Assert.Single(application.Windows.OfType<ReplyBarWindow>());
+        var lines = Enumerable.Range(1, 5).Select(i => new ChatMessage(i, null, "group up", ChatChannel.Team,
+            DetectedLanguage.English, 0, 0, MessageStatus.Translated, "集合")).ToArray();
+
+        void Drain() => main.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        PhysicalRect Bounds(Window window) => Win32WindowStyles.GetPhysicalBounds(new WindowInteropHelper(window).Handle)!.Value;
+        void ObserveSelection(PhysicalRect selection)
+        {
+            host.UpdateConfig(host.Config with { DemoCaptureRect = new(selection.X, selection.Y, selection.Width, selection.Height) });
+            // Let the host observe the demo selection without starting screen capture or OCR.
+            host.SetCalibrating(true);
+            host.StartMonitoring();
+            try { PumpUntil(main.Dispatcher, () => host.CurrentCaptureRect == selection); }
+            finally { host.StopMonitoring(); host.SetCalibrating(false); }
+            overlay.UpdateCaptureRect(selection);
+            Drain();
+        }
+
+        try
+        {
+            ObserveSelection(capture);
+            overlay.UpdateConfig(original with { OverlayMaxWidthDip = 180, OverlayPosition = OverlayPosition.Above });
+            overlay.UpdateMessages(lines[..1]);
+            main.DockReplyBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            PumpUntil(main.Dispatcher, () => overlay.IsVisible && reply.InputBox.IsKeyboardFocusWithin);
+            Drain();
+            reply.InputBox.Text = "保留草稿";
+            var status = host.Status;
+            var initial = Bounds(reply);
+            Assert.Equal(work.X, initial.X);
+            Assert.False(initial.Intersects(Bounds(overlay)));
+            Assert.False(initial.Intersects(capture));
+
+            for (int i = 2; i <= lines.Length; i++) overlay.UpdateMessages(lines[..i]);
+            Drain();
+            var tall = Bounds(overlay);
+            var moved = Bounds(reply);
+            Assert.Equal(status, host.Status);
+            Assert.True(tall.Intersects(initial));
+            Assert.Equal(Math.Min(topSpace - (int)Math.Ceiling(8 * display.DpiScaleY),
+                (int)Math.Ceiling(overlay.MeasureDesiredHeight(180) * display.DpiScaleY)), tall.Height);
+            Assert.False(tall.Intersects(moved));
+            Assert.True(moved.X > initial.X);
+            Assert.True(work.Contains(moved));
+            Assert.False(capture.Intersects(moved));
+            Assert.False(capture.Intersects(tall));
+            Assert.True(reply.InputBox.IsKeyboardFocusWithin);
+            Assert.Equal("保留草稿", reply.InputBox.Text);
+
+            overlay.SetUserVisible(false);
+            Drain();
+            Assert.Equal(initial, Bounds(reply));
+            overlay.SetUserVisible(true);
+            Drain();
+            Assert.Equal(moved, Bounds(reply));
+            overlay.UpdateMessages(lines[..1]);
+            Drain();
+            Assert.Equal(initial, Bounds(reply));
+            Assert.True(reply.InputBox.IsKeyboardFocusWithin);
+
+            ObserveSelection(work);
+            PumpUntil(main.Dispatcher, () => overlay.IsSuspendedNoSpace && !overlay.IsVisible &&
+                host.Status.PauseReason == CaptureStatus.ReplyBarIntersects);
+            Assert.Contains("暂缓抓屏", reply.StatusText.Text);
+        }
+        finally
+        {
+            host.ReplyBar.CancelByEsc();
+            overlay.UpdateMessages([]);
+            overlay.UpdateConfig(original);
+            host.UpdateConfig(original);
+            PumpUntil(main.Dispatcher, () => !reply.IsVisible);
+        }
+    }
+
     private static void CheckReplyWindow(AppRuntimeHost host, StagedTranslation translation, WindowClipboard writer, Window main)
     {
         ReplyBarLayoutResult? layout = null;
@@ -368,7 +452,7 @@ public sealed class WindowInteractionTests
             Assert.True(RaiseReplyKey(reply, Key.Enter).Handled);
             RaiseReplyKey(reply, Key.Enter, keyUp: true);
 
-            reply.InputBox.Text = "要治疗";
+            reply.InputBox.Text = "集合";
             reply.InputBox.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice, composition)
                 { RoutedEvent = TextCompositionManager.PreviewTextInputStartEvent });
             Assert.False(RaiseReplyKey(reply, Key.Enter).Handled);
@@ -389,6 +473,27 @@ public sealed class WindowInteractionTests
             RaiseReplyKey(reply, Key.Enter, keyUp: true);
             reply.InputBox.SelectAll();
             Assert.False(ApplicationCommands.Copy.CanExecute(null, reply.InputBox));
+            foreach (var (invalid, reason) in new[]
+            {
+                (new string('x', 49), "当前 49 / 上限 48，请缩短 1 个字符"),
+                (new string('x', 100), "当前 100 / 上限 48，请缩短 52 个字符"),
+                (" ", "空白"), ("a\tb", "控制字符")
+            })
+            {
+                reply.InputBox.Text = invalid;
+                Assert.False(reply.SendButton.IsEnabled);
+                Assert.Contains(reason, reply.StatusText.Text);
+                Assert.True(RaiseReplyKey(reply, Key.Enter).Handled);
+                RaiseReplyKey(reply, Key.Enter, keyUp: true);
+                reply.SendButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Assert.True(reply.InputBox.IsKeyboardFocusWithin);
+                Assert.Equal(invalid, reply.InputBox.Text);
+                Assert.Equal(ReplyBarState.Preview, host.ReplyBar.Snapshot.State);
+                Assert.Equal(0, writer.AcceptedCount);
+            }
+            reply.InputBox.Text = new string('x', 48);
+            Assert.True(reply.SendButton.IsEnabled);
+            Assert.Contains("Enter 确认", reply.StatusText.Text);
             reply.InputBox.Text = "now edited before language change";
             Assert.False(reply.CalloutButtons.IsEnabled);
             Assert.IsType<Button>(reply.CalloutButtons.Children[0]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -417,6 +522,11 @@ public sealed class WindowInteractionTests
             Assert.Equal(DetectedLanguage.Korean, translation.LastTarget);
             Assert.Equal(host.Config.QuickCallouts[0], translation.LastText);
             translation.Complete("translated in the new language");
+            // The controller has advanced, but the dispatcher still displays the previous preview.
+            Assert.True(SpinWait.SpinUntil(() => host.ReplyBar.Snapshot.State == ReplyBarState.Preview, TimeSpan.FromSeconds(2)));
+            reply.InputBox.Text = "late edit";
+            reply.SendButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal("translated in the new language", host.ReplyBar.Snapshot.RetryText);
             PumpUntil(reply.Dispatcher, () => reply.InputBox.Text == "translated in the new language");
             reply.OpenBar(); // F6 uses this same entry point.
             PumpUntil(reply.Dispatcher, () => reply.InputBox.Text == "需要保留的手打草稿");
@@ -474,7 +584,27 @@ public sealed class WindowInteractionTests
             reply.RefreshLayout();
             Assert.Equal(Visibility.Collapsed, reply.CalloutScroll.Visibility);
             Assert.Empty(reply.CalloutButtons.Children);
-            Assert.InRange(reply.Height, ReplyBarWindow.PreferredHeightDip, ReplyBarWindow.PreferredHeightDip + 1);
+            Assert.InRange(reply.Height, ReplyBarWindow.HeightFor(host.Config, narrowDip),
+                ReplyBarWindow.HeightFor(host.Config, narrowDip) + 1);
+            reply.InputBox.Text = "集合";
+            reply.SendButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            translation.Complete("group up");
+            PumpUntil(reply.Dispatcher, () => reply.InputBox.Text == "group up");
+            reply.InputBox.Text = new string('x', 49);
+            reply.UpdateLayout();
+            var fullWarning = new TextBlock { Text = reply.StatusText.Text, FontSize = reply.StatusText.FontSize,
+                FontFamily = reply.StatusText.FontFamily };
+            fullWarning.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            Assert.True(reply.StatusText.ActualWidth >= fullWarning.DesiredSize.Width,
+                $"Warning width {reply.StatusText.ActualWidth}, text width {fullWarning.DesiredSize.Width}");
+            reply.InputBox.Text = new string('x', 48);
+            reply.SendButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(RaiseReplyKey(reply, Key.Enter).Handled);
+            PumpUntil(reply.Dispatcher, () => reply.InputBox.IsReadOnly);
+            Assert.Equal(new string('x', 48), writer.Text);
+            Assert.Equal(2, writer.AcceptedCount);
+            host.ReplyBar.CancelByEsc();
+            PumpUntil(reply.Dispatcher, () => !reply.IsVisible);
         }
         finally { reply.CloseForExit(); }
     }

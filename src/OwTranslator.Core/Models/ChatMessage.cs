@@ -16,6 +16,8 @@ public sealed record OcrLine(string Text, RectD BBox,
     public RectD RawBox => BBox;
     [System.Text.Json.Serialization.JsonIgnore]
     public RectD? InkBox { get; init; }
+    // A tied vote and an empty sampling area also report Unknown/0, but neither is neutral text.
+    internal bool InconclusiveColorSample { get; init; }
 }
 
 public sealed record OcrNativeGeometry(float X1, float Y1, float X2, float Y2,

@@ -27,7 +27,7 @@ public sealed class PipelineCoordinator : IDisposable
     private readonly SessionHealthTracker health = new();
     private readonly OverlayLineBuffer overlay;
     private readonly SortedList<(decimal Position, long Seq), TranslationHistoryEntry> history = new(HistoryCapacity);
-    private readonly Queue<AiContextLine> aiContext = new(ContextCapacity);
+    private readonly Queue<(long Seq, AiContextLine Line)> aiContext = new(ContextCapacity);
     private long contextPolicyGeneration = -1;
     private readonly LinkedList<Job> waiting = new();
     private readonly HashSet<Job> unfinished = [];
@@ -152,6 +152,15 @@ public sealed class PipelineCoordinator : IDisposable
     public IReadOnlyList<PipelineCommit> CompleteOcr(CapturePermit permit, CaptureFrame frame, IEnumerable<OcrLine> lines,
         DetectedLanguage target = DetectedLanguage.Chinese)
     {
+        var commits = CompleteOcr(permit, frame, lines, target, out var failure);
+        if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        return commits;
+    }
+
+    internal IReadOnlyList<PipelineCommit> CompleteOcr(CapturePermit permit, CaptureFrame frame, IEnumerable<OcrLine> lines,
+        DetectedLanguage target, out Exception? failure)
+    {
+        failure = null;
         FilterSettings filters;
         lock (sync)
         {
@@ -169,12 +178,12 @@ public sealed class PipelineCoordinator : IDisposable
             var mode = permit.DemoMode ? ChatParseMode.Demo : ChatParseMode.Game;
             visible = LineMerger.Merge(lines).Select(line => OwChatParser.Parse(line, filters, mode)).OfType<ParsedMessage>().ToArray();
         }
-        catch
+        catch (Exception error)
         {
             // A broken result ends this confirmation. Previously confirmed rows
             // behind it must still reach the timeline and translation queue.
-            CancelOcr(permit, frame, target);
-            throw;
+            failure = error;
+            return CancelOcr(permit, frame, target);
         }
         lock (sync)
         {
@@ -188,8 +197,11 @@ public sealed class PipelineCoordinator : IDisposable
                 if (!patrol.Finish(permit.Engine, frame, cancelled: true)) return [];
                 return Schedule(consensus.CancelFrame(frame, gate.Snapshot.Config.Filters), target);
             }
-            if (!patrol.Finish(permit.Engine, frame, empty: visible.Length == 0)) return [];
-            return Schedule(consensus.CompleteFrame(frame, visible, filters), target);
+            bool empty = visible.Length == 0;
+            if (!patrol.Finish(permit.Engine, frame, out var previous, empty: empty)) return [];
+            var commits = consensus.CompleteFrame(frame, visible, filters, out var activity);
+            if (!empty) patrol.ReportConsensus(permit.Engine, frame, previous, activity);
+            return Schedule(commits, target);
         }
     }
 
@@ -278,39 +290,39 @@ public sealed class PipelineCoordinator : IDisposable
         foreach (var commit in commits)
         {
             var message = commit.Message;
+            long remaining = RemainingMs(message, maxAgeMs);
+            if (message.Status == MessageStatus.Pending && message.MayTranslateRemotely && remaining <= 0)
+            {
+                var expired = message with { Status = MessageStatus.Expired };
+                consensus.Timeline.SetTerminalMessage(expired);
+                health.RecordQueueDropOrExpire();
+                scheduled.Add(new(commit with { Message = expired, SuppressAutoTargetLangUpdate = true }, Task.FromResult(expired)));
+                continue;
+            }
             AiContextLine[] context = [];
             if (useContext)
             {
-                while (aiContext.TryPeek(out var old) && NowMs - old.ObservedAtMs >= ContextAgeMs)
+                while (aiContext.TryPeek(out var old) && NowMs - old.Line.ObservedAtMs >= ContextAgeMs)
                     aiContext.Dequeue();
-                context = aiContext.ToArray();
+                // A restored message can predate other rows captured at exactly the same time.
+                context = [.. aiContext.Where(c => c.Seq < message.DisplayOrder.Position).Select(c => c.Line)];
                 if (message.MayUseAsContext && !message.RecoveredPosition.HasValue &&
                     policy.Config.Filters.IsChannelEnabled(message.Channel) &&
                     (message.Status is MessageStatus.Pending or MessageStatus.SkippedLocal) &&
                     message.Body.Length <= ContextBodyLimit && NowMs - message.FirstObservedAtMs < ContextAgeMs)
                 {
                     if (aiContext.Count == ContextCapacity) aiContext.Dequeue();
-                    aiContext.Enqueue(new(message.Body, message.FirstObservedAtMs));
+                    aiContext.Enqueue((message.Seq, new(message.Body, message.FirstObservedAtMs)));
                 }
             }
             if (message.Status == MessageStatus.Pending && !message.MayTranslateRemotely)
             {
                 message = message with { Status = MessageStatus.SkippedLocal };
                 consensus.Timeline.SetTerminalMessage(message);
-
             }
             if (message.Status != MessageStatus.Pending)
             {
                 scheduled.Add(new(commit with { Message = message }, Task.FromResult(message)));
-                continue;
-            }
-            long remaining = RemainingMs(message, maxAgeMs);
-            if (remaining <= 0)
-            {
-                var expired = message with { Status = MessageStatus.Expired };
-                consensus.Timeline.SetTerminalMessage(expired);
-                health.RecordQueueDropOrExpire();
-                scheduled.Add(new(commit, Task.FromResult(expired)));
                 continue;
             }
             var request = new TranslationRequest(message.Body, message.SourceLang, target, TranslationDirection.Incoming,

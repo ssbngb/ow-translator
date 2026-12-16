@@ -71,8 +71,10 @@ public sealed class TimelineAligner
         }
     }
 
-    internal int FindNewRows(IReadOnlyList<ParsedMessage> visible, long capturedAtMs)
+    internal int FindNewRows(IReadOnlyList<ParsedMessage> visible, long capturedAtMs,
+        out Dictionary<int, long>? restorations)
     {
+        restorations = null;
         if (visible.Count == 0)
         {
             // OW2 can hide the chat box and later show the same backlog.
@@ -88,7 +90,7 @@ public sealed class TimelineAligner
         int[]? residualMatches = null;
         if (activeHistory.Any(row => !row.Value.ClosingBracketResidualAnchor.IsEmpty) ||
             currentRows.Any(row => !row.Value.ClosingBracketResidualAnchor.IsEmpty))
-            residualMatches = FindClosingBracketMatches(activeHistory, currentRows, lastView?.Rows);
+            residualMatches = FindClosingBracketMatches(activeHistory, currentRows);
 
         int exactPrefix = 0;
         var best = FindOverlap(activeHistory, MatchesHistory);
@@ -168,6 +170,16 @@ public sealed class TimelineAligner
         }
         else weak = null;
         ambiguous = committedCount != 0 && best.End == 0;
+        if (residualMatches != null)
+        {
+            for (int j = 0; j < best.End; j++)
+            {
+                int i = residualMatches[j];
+                if (i < 0 || Array.IndexOf(residualMatches, i) != Array.LastIndexOf(residualMatches, i)) continue;
+                var entry = history[historyStart + i];
+                if (CanRestore(entry, currentRows[j])) (restorations ??= []).Add(j, entry.Message.Seq);
+            }
+        }
         return best.End;
 
         bool IsIsolatedRepeat()
@@ -422,12 +434,46 @@ public sealed class TimelineAligner
         recentViews.Enqueue(new(visible.Skip(start).Take(length - start).Select(row => new MatchRow(row)).ToArray(), length));
     }
 
+    private ChatMessage CreateMessage(long seq, ParsedMessage confirmed, long observedAt)
+    {
+        // The match row retains its parsed status so it can align in either direction.
+        var status = !confirmed.ClosingBracketResidualAnchor.IsEmpty && !confirmed.MayTranslateRemotely
+            ? MessageStatus.SkippedLocal : confirmed.Status;
+        return new ChatMessage(seq, confirmed.SenderName, confirmed.Body, confirmed.Channel,
+            confirmed.SourceLang, observedAt, epoch, status, null)
+            { PrimaryLanguage = confirmed.PrimaryLanguage, IsAiContextEligible = confirmed.MayUseAsContext, MayTranslateRemotely = confirmed.MayTranslateRemotely };
+    }
+
+    private static bool CanRestore(Entry entry, MatchRow player) =>
+        entry.Message is { Status: MessageStatus.SkippedLocal, SenderName: null, MayTranslateRemotely: false } &&
+        player.Value is { Status: MessageStatus.Pending, SenderName.Length: > 0, MayTranslateRemotely: true } &&
+        entry.Message.Channel == player.Value.Channel && SameResidualAndPlayer(entry.Row, player);
+
+    internal bool ContainsSequence(long seq) => history.Exists(entry => entry.Message.Seq == seq);
+
+    // Called under the same timeline lock as FindNewRows and Append.
+    internal CommitResult? TryRestore(long seq, ParsedMessage confirmed, string firstSpelling,
+        SelfEchoFilter echo, FilterSettings settings)
+    {
+        int index = history.FindIndex(entry => entry.Message.Seq == seq);
+        var row = new MatchRow(confirmed);
+        if (index < 0 || !CanRestore(history[index], row)) return null;
+        var original = history[index].Message;
+        bool hasLaterRows = index < history.Count - 1;
+        var message = CreateMessage(seq, confirmed, original.FirstObservedAtMs) with
+        {
+            RecoveredPosition = original.RecoveredPosition,
+            IsAiContextEligible = !hasLaterRows && confirmed.MayUseAsContext
+        };
+        var result = echo.ApplyCommitted(message, settings, firstSpelling);
+        history[index] = new(result.Message, row, firstSpelling);
+        return hasLaterRows ? result with { SuppressAutoTargetLangUpdate = true } : result;
+    }
+
     internal CommitResult Append(ParsedMessage confirmed, string firstSpelling, long observedAt,
         SelfEchoFilter echo, FilterSettings settings, long? beforeSeq = null)
     {
-        var message = new ChatMessage(++lastSeq, confirmed.SenderName, confirmed.Body, confirmed.Channel,
-            confirmed.SourceLang, observedAt, epoch, confirmed.Status, null)
-            { PrimaryLanguage = confirmed.PrimaryLanguage, IsAiContextEligible = confirmed.MayUseAsContext, MayTranslateRemotely = confirmed.MayTranslateRemotely };
+        var message = CreateMessage(++lastSeq, confirmed, observedAt);
         if (history.Count == Capacity)
             history.RemoveAt(0);
         // Keep OCR matching in visual order. Seq remains the immutable commit ID.

@@ -434,6 +434,58 @@ public sealed class TimelineTests
     private static ParsedMessage At(string body, int y = 0, int x = 0) =>
         Row(body) with { PlayerRowAnchor = new(x, y, x + 180, y + 20) };
 
+    [Fact]
+    public void RestorationUsesTheActiveHistoryOffsetAndCannotSurviveCancellation()
+    {
+        var partial = Row("wait by the bridge") with { SenderName = null, ClosingBracketResidualAnchor = new(0, 0, 180, 20) };
+        var player = At(partial.Body) with { MayTranslateRemotely = true };
+        var anchor = At("go around the corner", 25);
+        Tick(At("previous screen"));
+        Assert.Single(Tick(At("previous screen")));
+        Tick(partial, anchor);
+        Assert.Equal(2, Tick(partial, anchor).Count);
+        Assert.Empty(Tick(player, anchor));
+        Assert.True(consensus.HasPendingCandidates);
+        Assert.Empty(consensus.CancelFrame(Start()));
+        Assert.False(consensus.HasPendingCandidates);
+        Assert.Empty(Tick(player, anchor));
+        var upgraded = Assert.Single(Tick(player, anchor));
+        Assert.Equal(2, upgraded.Message.Seq);
+        Assert.True(upgraded.SuppressAutoTargetLangUpdate);
+        Assert.Equal([1L, 2L, 3L], consensus.Timeline.Messages.Select(m => m.Seq));
+    }
+
+    [Fact]
+    public void EvictingAResidualDropsItsUnconfirmedName()
+    {
+        var partial = Row("wait by the bridge") with { SenderName = null, ClosingBracketResidualAnchor = new(0, 0, 180, 20) };
+        var player = At(partial.Body) with { MayTranslateRemotely = true };
+        var rest = Enumerable.Range(1, TimelineAligner.Capacity - 1).Select(i => At($"sector {i}", 25 * i)).ToArray();
+        var bottom = At("take the stairs", 25 * TimelineAligner.Capacity);
+        Assert.Empty(Tick([partial, .. rest]));
+        Assert.Equal(TimelineAligner.Capacity, Tick([partial, .. rest]).Count);
+        Assert.Empty(Tick([partial, .. rest, bottom]));
+        Assert.Equal(bottom.Body, Assert.Single(Tick([player, .. rest, bottom])).Message.Body);
+        Assert.False(consensus.HasPendingCandidates);
+        Assert.DoesNotContain(consensus.Timeline.Messages, m => m.Seq == 1);
+    }
+
+    [Fact]
+    public void AmbiguousMatchingResidualsCannotAcquireASender()
+    {
+        var partial = Row("wait by the bridge") with { SenderName = null, ClosingBracketResidualAnchor = new(0, 0, 180, 20) };
+        var player = At(partial.Body) with { MayTranslateRemotely = true };
+        Tick(partial, partial);
+        Assert.Equal(2, Tick(partial, partial).Count);
+        Tick(player);
+        Tick(player);
+        Assert.All(consensus.Timeline.Messages.Take(2), m =>
+        {
+            Assert.Equal(MessageStatus.SkippedLocal, m.Status);
+            Assert.Null(m.SenderName);
+        });
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

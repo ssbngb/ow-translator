@@ -268,8 +268,13 @@ internal static class LabeledReplay
         output.WriteLine($"  Missing={scores.Count(row => row.Hits == 0)}, split={scores.Count(row => row.Hits > 1)}, merged={scores.Count(row => row.Merged)}, extra OCR lines={extras}, dropped frames={dropped}/{scenes.Count}");
         foreach (var group in scores.GroupBy(row => row.Label.Script))
             output.WriteLine($"  {group.Key}: channel={group.Count(row => row.Channel)}/{group.Count()}, exact={group.Count(row => row.Parsed)}/{group.Count()}");
-        foreach (var row in scores.Where(row => !row.Parsed).Take(4))
-            output.WriteLine($"  expected [{row.Label.Sender}]: {row.Label.Body}; OCR={row.Actual}");
+        foreach (var row in scores.Where(row => !row.Parsed || !row.Channel || row.BoxError > boxLimit))
+        {
+            var reason = row.Hits == 0 ? "missing" : row.Merged ? "merged" : row.Hits > 1 ? "split" :
+                !row.Channel ? "channel" : !row.Parsed ? "text" : "geometry";
+            output.WriteLine(FormattableString.Invariant(
+                $"  {name} {scale}x {row.Label.Script} {reason} parsed={row.Parsed} box={row.BoxError:F3} expected [{row.Label.Sender}]: {row.Label.Body}; OCR={row.Actual}"));
+        }
         return passed;
     }
 

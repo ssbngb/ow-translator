@@ -8,17 +8,19 @@ public static class ChannelColorSampler
 
     public static OcrLine Apply(CaptureFrame frame, OcrLine line, bool subtractBackground, bool measureInk)
     {
-        var sample = Analyze(frame, line.RawBox, subtractBackground, measureInk, out var ink);
-        return line with { Channel = sample.Channel, ChannelConfidence = sample.Confidence, InkBox = ink };
+        var sample = Analyze(frame, line.RawBox, subtractBackground, measureInk, out var ink, out bool inconclusive);
+        return line with { Channel = sample.Channel, ChannelConfidence = sample.Confidence, InkBox = ink,
+            InconclusiveColorSample = inconclusive };
     }
 
     public static (ChatChannel Channel, double Confidence) Sample(CaptureFrame frame, RectD bbox) =>
-        Analyze(frame, bbox, false, false, out _);
+        Analyze(frame, bbox, false, false, out _, out _);
 
     private static (ChatChannel Channel, double Confidence) Analyze(CaptureFrame frame, RectD bbox,
-        bool subtractBackground, bool measureInk, out RectD? ink)
+        bool subtractBackground, bool measureInk, out RectD? ink, out bool inconclusive)
     {
         ink = null;
+        inconclusive = false;
         var (left, top, right, bottom) = bbox.ToDiscretePixelBounds(frame.Width, frame.Height);
         Span<int> counts = stackalloc int[(int)ChatChannel.SystemAlert + 1];
         counts.Clear();
@@ -69,6 +71,7 @@ public static class ChannelColorSampler
                 double support = Math.Min(1, colored / (double)evidenceTarget);
                 return ((ChatChannel)i, support * counts[i] / colored);
             }
+        inconclusive = colored > 0 || evidenceTarget == 0;
         return (ChatChannel.Unknown, 0);
     }
 

@@ -63,7 +63,11 @@ public static partial class LanguageDetector
         // Kana and kanji together are ordinary Japanese. Without kana, Han alone is ambiguous.
         // In short kanji-only chat, require a whole distinctive Japanese token;
         // common shared words like 集合 remain ambiguous and keep the Chinese default.
-        bool japanese = kana || hanCount > 0 && JapaneseChatTerms().IsMatch(text);
+        // These exact glossary keys consist entirely of BMP Han characters. Reject
+        // punctuation or damaged OCR that became spaces during normalization.
+        bool wholeCallout = hanCount is 3 or 4 && body.AsSpan().Trim().Length == hanCount &&
+            text.AsSpan().Trim() is "集団戦" or "延長戦" or "回復阻害";
+        bool japanese = kana || wholeCallout || hanCount > 0 && JapaneseChatTerms().IsMatch(text);
         bool chinese = hanCount > 0 && !japanese;
         int languages = (chinese ? 1 : 0) + (japanese ? 1 : 0) + (hangul ? 1 : 0) + (latin ? 1 : 0);
         var language = languages switch
@@ -92,7 +96,34 @@ public static partial class LanguageDetector
             (hangulCount >= nonNameLatinCount || HasOnlyShortGameTerms(text, hangulCount)) ? DetectedLanguage.Korean :
             japanese && !hangul && kanaCount + hanCount >= nonNameLatinCount ? DetectedLanguage.Japanese :
             chinese && !hangul && !needsTranslation ? DetectedLanguage.Chinese : DetectedLanguage.Unknown;
+        if (primary == DetectedLanguage.Unknown && hangul && !chinese && !japanese)
+        {
+            string withoutNames = LatinHeroNames.Replace(text, " ");
+            if (EnglishWithLaughter().IsMatch(withoutNames) && HasOrdinaryEnglishWords(withoutNames, minimumWords: 3))
+                primary = DetectedLanguage.English;
+        }
         return new(language, needsTranslation, primary);
+    }
+
+    // NFKC turns the compatibility jamo ㅋ and ㅎ into ᄏ and ᄒ.
+    [GeneratedRegex(@"^[a-zA-Z0-9 ]+[ᄏᄒ][ᄏᄒ ]*$")]
+    private static partial Regex EnglishWithLaughter();
+
+    internal static bool HasEnglishPhrase(string body) =>
+        HasOrdinaryEnglishWords(LatinHeroNames.Replace(NormalizeLanguageEvidence(body), " "), minimumWords: 2);
+
+    private static bool HasOrdinaryEnglishWords(string text, int minimumWords)
+    {
+        int words = 0, letters = 0;
+        foreach (Match match in AlphanumericTokens().Matches(text))
+        {
+            string word = match.Value;
+            if (!word.All(char.IsAsciiLetter) || ShortSlang.Contains(word)) continue;
+            words++;
+            letters += word.Length;
+            if (words >= minimumWords && letters >= 8) return true;
+        }
+        return false;
     }
 
     private static string NormalizeLanguageEvidence(string body)

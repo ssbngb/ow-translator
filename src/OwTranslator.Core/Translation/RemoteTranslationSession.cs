@@ -35,15 +35,19 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         return identity.ToString();
     }
 
-    private static bool IsIncomingForeignEcho(TranslationRequest request, string response)
+    private static bool IsIncomingForeignEcho(TranslationRequest request, string response, bool protectedText = false)
     {
         if (request.Direction != TranslationDirection.Incoming || request.TargetLang != DetectedLanguage.Chinese)
             return false;
         if (response.EnumerateRunes().Any(r => LanguageDetector.IsHan(r.Value))) return false;
-        if (!response.EnumerateRunes().Any(r => LanguageDetector.IsHangul(r.Value) || LanguageDetector.IsKana(r.Value)))
-            return false;
         string source = LetterDigitIdentity(request.Text);
-        return source.Length > 0 && string.Equals(source, LetterDigitIdentity(response), StringComparison.OrdinalIgnoreCase);
+        if (source.Length == 0 || !string.Equals(source, LetterDigitIdentity(response), StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (response.EnumerateRunes().Any(r => LanguageDetector.IsHangul(r.Value) || LanguageDetector.IsKana(r.Value)))
+            return true;
+        // Count only the untranslated words outside glossary slots, never the random marker text.
+        return LanguageDetector.HasEnglishPhrase(protectedText
+            ? ProtectedPhrase.InputMarker().Replace(request.Text, " ") : request.Text);
     }
 
     private static bool IsOutgoingSourceEcho(TranslationRequest request, string response)
@@ -165,8 +169,9 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                     .WaitAsync(lane.Token).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 // Restoring glossary terms can disguise a verbatim echo of the protected request.
-                bool protectedEcho = protectedPhrase != null && !string.IsNullOrWhiteSpace(text) &&
-                    IsOutgoingSourceEcho(request, text);
+                bool protectedEcho = protectedPhrase != null && request.Text != original.Text &&
+                    !string.IsNullOrWhiteSpace(text) && (IsOutgoingSourceEcho(request, text) ||
+                        IsIncomingForeignEcho(request, text, protectedText: true));
                 if (!protectedEcho && !string.IsNullOrWhiteSpace(text) && protectedPhrase != null && !protectedPhrase.TryRestore(text, out text))
                 {
                     // One original-text retry shares the current provider lane as well as the outer deadline.
@@ -224,14 +229,15 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                     (int)ex.StatusCode >= 500;
             }
             catch (Exception ex) when (ex is JsonException or InvalidDataException) { }
-            catch (Exception ex) when (ex is IOException or TimeoutException)
+            catch (IOException)
             {
                 networkFailure = true;
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested && gate.IsCurrent(original.PolicyGeneration, original.TimelineEpoch))
+            catch (Exception ex) when (ex is TimeoutException || ex is OperationCanceledException &&
+                !ct.IsCancellationRequested && gate.IsCurrent(original.PolicyGeneration, original.TimelineEpoch))
             {
-                // A provider timeout is a route-bound network failure. A user's cancellation never increments the circuit.
-                networkFailure = true;
+                // Only the owner of a page GET or an independent POST can incur a Bing timeout.
+                networkFailure = countFailure = service.Id != ProviderId.EdgeFree || lane.SettleTimeout();
             }
 
             ct.ThrowIfCancellationRequested();

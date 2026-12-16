@@ -100,6 +100,30 @@ public sealed class LineMergerTests
     }
 
     [Fact]
+    public void SplitPlayerDelimiterRequiresMatchingBracketsAndSameRowAndChannel()
+    {
+        foreach (var (name, delimiter) in new[] { ("[Kim]", ":"), ("【Kim】", "：") })
+        {
+            var row = Assert.Single(LineMerger.Merge([
+                new(name, new(0, 1, 60, 21), ChatChannel.Team, 1),
+                new(delimiter + " hold the", new(64, 0, 172, 20), ChatChannel.Team, 1),
+                new("point", new(176, 0, 220, 20), ChatChannel.Team, 1)]));
+            var player = Assert.IsType<ParsedMessage>(OwChatParser.Parse(row, new()));
+            Assert.Equal("Kim", player.SenderName);
+            Assert.Equal("hold the point", player.Body);
+            Assert.True(player.MayTranslateRemotely);
+            Assert.Equal(new RectD(0, 0, 220, 21), player.PlayerRowAnchor);
+        }
+        foreach (string name in new[] { "[System]", "[Kim] (Ana)", "Kim]", "(Kim]", "[Kim] more" })
+            AssertNoPlayer(Line(name, 0), Line(": hold the point", 0, left: 104));
+        AssertNoPlayer(Line("[Kim]", 0), Line(": hold the point", 21));
+        AssertNoPlayer(Line("[Kim]", 0), Line(": hold the point", 0, ChatChannel.All, 104));
+
+        static void AssertNoPlayer(params OcrLine[] lines) => Assert.DoesNotContain(LineMerger.Merge(lines),
+            row => OwChatParser.Parse(row, new())?.MayTranslateRemotely == true);
+    }
+
+    [Fact]
     public void SamePhysicalRowIsReadLeftToRightDespiteTopEdgeJitter()
     {
         var rows = LineMerger.Merge([

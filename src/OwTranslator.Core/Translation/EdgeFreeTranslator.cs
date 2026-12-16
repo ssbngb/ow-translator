@@ -41,10 +41,13 @@ internal sealed partial class EdgeFreeTranslator(PolicyGate gate, TimeProvider c
 
     private async Task<Session> GetSessionAsync(TranslationRequest request, Session? rejected, TranslationBudget budget)
     {
+        budget.WaitForSession();
         long priorFailure = Volatile.Read(ref failureVersion);
         await sessionLock.WaitAsync(budget.Token).ConfigureAwait(false);
         try
         {
+            // A delayed timer can leave a queued caller with an expired absolute budget.
+            if (!budget.IsOpen) throw new SharedPageFailure();
             if (cached is { } current && current.Generation == request.PolicyGeneration &&
                 !ReferenceEquals(current, rejected) && clock.GetElapsedTime(current.Started) < current.Lifetime)
                 return current;

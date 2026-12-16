@@ -23,6 +23,7 @@ public sealed class AppRuntimeHostTests : IDisposable
     private readonly AppRuntimeHost host;
     private readonly ConfigStore store;
     private readonly WindowsMediaOcrEngine windows;
+    private IReadOnlyList<PhysicalRect> monitors = [new(-1920, -200, 3840, 1500)];
 
     public AppRuntimeHostTests() : this(null) { }
 
@@ -33,7 +34,8 @@ public sealed class AppRuntimeHostTests : IDisposable
         capture = new(clock);
         windows = new(["ja-JP"], new Backend(limit), clock);
         host = new(store, new GlossaryStore(Path.Combine(folder, "glossary.json")), clock, game, capture, windows,
-            engine, () => new(-1920, -200, 3840, 1500), nativeClipboard ?? clipboard, new Foreground());
+            engine, () => new(-1920, -200, 3840, 1500), nativeClipboard ?? clipboard, new Foreground(),
+            monitorBounds: () => monitors);
     }
 
     [Fact]
@@ -283,6 +285,70 @@ public sealed class AppRuntimeHostTests : IDisposable
     }
 
     [Fact]
+    public async Task LateInvalidSelectionCannotPauseAnAlreadyMovedWindow()
+    {
+        using var release = new ManualResetEventSlim();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        capture.FirstCapture = () =>
+        {
+            started.TrySetResult();
+            release.Wait(TimeSpan.FromSeconds(5));
+            return new(CaptureStatus.InvalidSelection);
+        };
+        host.StartMonitoring();
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            game.Window = game.Window with { ClientRect = new(100, 100, 800, 600) };
+            await Until(() => host.CurrentCaptureRect == new PhysicalRect(110, 112, 20, 10));
+        }
+        finally { release.Set(); }
+        await Until(() => engine.Calls > 0);
+        Assert.Null(host.Status.PauseReason);
+    }
+
+    [Fact]
+    public async Task MovingBackFromMonitorGapRestartsCaptureWithoutDisplayEvent()
+    {
+        monitors = [new(-1920, -200, 1920, 1500), new(0, 300, 1920, 1000)];
+        var initial = game.Window;
+        host.StartMonitoring();
+        await Until(() => capture.Calls > 0);
+        capture.Status = CaptureStatus.InvalidSelection;
+        game.Window = initial with { ClientRect = new(20, 100, 800, 600) };
+        await Until(() => host.Status.PauseReason == CaptureStatus.InvalidSelection);
+        int blocked = capture.Calls;
+        capture.Status = CaptureStatus.Captured;
+        game.Window = initial with { ClientRect = new(40, 100, 800, 600) };
+        int polls = game.FindCalls;
+        await Until(() => game.FindCalls > polls + 3);
+        Assert.Equal(blocked, capture.Calls);
+        game.Window = initial;
+        await Until(() => capture.Calls > blocked && host.Status.PauseReason == null);
+        Assert.Equal(new PhysicalRect(-90, 112, 20, 10), host.CurrentCaptureRect);
+    }
+
+    [Theory]
+    [InlineData(true, false, MonitoringState.Monitoring)]
+    [InlineData(false, false, MonitoringState.WaitingForSelection)]
+    [InlineData(true, true, MonitoringState.Paused)]
+    public async Task DemoDoesNotInheritMissingGameAnchor(bool calibrated, bool paused, MonitoringState expected)
+    {
+        if (calibrated) host.SaveDemoCaptureRect(new(-60, 5, 20, 10));
+        if (paused) host.TogglePause();
+        game.Window = game.Window with { ClientRect = new(-100, 100, 900, 600) };
+        host.StartMonitoring();
+        await Until(() => host.Status.PauseReason == CaptureStatus.ClientSizeChanged);
+        host.UpdateConfig(host.Config with { DemoMode = true });
+        int polls = game.FindCalls;
+        await Until(() => game.FindCalls > polls + 2);
+        Assert.Equal(expected, host.Status.MonitoringState);
+        Assert.Null(host.Status.PauseReason);
+        if (calibrated && !paused) await Until(() => capture.Calls > 0);
+        else Assert.Equal(0, capture.Calls);
+    }
+
+    [Fact]
     public async Task InvalidCaptureStaysPausedUntilTheDesktopLayoutChanges()
     {
         capture.Status = CaptureStatus.InvalidSelection;
@@ -472,6 +538,61 @@ public sealed class AppRuntimeHostTests : IDisposable
     }
 
     [Fact]
+    public async Task StaticRetryRestoresSplitPlayerAndMissingSecondRowInHudOrder()
+    {
+        var first = new OcrLine("]: group up", new(0, 0, 20, 3));
+        var second = new OcrLine("[Lee]: 모이자", new(0, 6, 20, 9));
+        capture.TwoRows = true;
+        engine.Script = call => call switch
+        {
+            1 => [first, second],
+            2 => [first],
+            _ => [new("[Scout]", new(0, 0, 7, 3)), new(": group up", new(8, 0, 20, 3)), second]
+        };
+        var projected = new TaskCompletionSource<IReadOnlyList<ChatMessage>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.VisibleLinesChanged += lines => { if (lines.Count == 2) projected.TrySetResult(lines); };
+        host.StartMonitoring();
+        await Until(() => projected.Task.IsCompleted);
+        var lines = await projected.Task;
+        Assert.Equal(["Scout", "Lee"], lines.Select(m => m.SenderName));
+        Assert.Equal([1L, 2L], lines.Select(m => m.Seq));
+        Assert.All(lines, m =>
+        {
+            Assert.Equal(ChatChannel.Team, m.Channel);
+            Assert.Equal("集合", m.TranslatedText);
+        });
+        Assert.Equal(lines, host.History.Select(e => e.Message));
+        Assert.Equal(DetectedLanguage.Korean, host.LastSpeakerLanguage);
+        Assert.Equal(2, host.ReadHealthSnapshot().LocalFastHits);
+        Assert.Equal(4, engine.Calls);
+    }
+
+    [Fact]
+    public async Task EngineFailurePublishesConfirmedBottomAndBacksOffWithoutAnotherFrame()
+    {
+        host.UpsertGlossaryEntry(new("모이자", "集合", DetectedLanguage.Korean, DetectedLanguage.Chinese));
+        var visible = new TaskCompletionSource<ChatMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.VisibleLinesChanged += lines => { if (lines.Count == 1) visible.TrySetResult(lines[0]); };
+        var bottom = new OcrLine("[Lee]: 모이자", new(0, 30, 40, 50));
+        engine.Script = call => call switch
+        {
+            1 => [bottom],
+            2 => [new("[Kim]: top", new(0, 0, 40, 20)), bottom],
+            3 => throw new InvalidDataException("engine failure"),
+            _ => []
+        };
+        host.StartMonitoring();
+        await Until(() => host.Status.PauseReason == CaptureStatus.DesktopUnavailable);
+        var message = await visible.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(3, engine.Calls);
+        Assert.Equal("集合", message.TranslatedText);
+        Assert.Equal(message, Assert.Single(host.VisibleLines));
+        Assert.Equal(message, Assert.Single(host.History).Message);
+        Assert.Equal(DetectedLanguage.Korean, host.LastSpeakerLanguage);
+        await Until(() => engine.Calls > 3 && host.Status.PauseReason == null);
+    }
+
+    [Fact]
     public async Task ReplyIntersectionImmediatelyCancelsAnOcrInFlightInDemoMode()
     {
         host.SaveDemoCaptureRect(new(-60, 5, 20, 10));
@@ -521,12 +642,26 @@ public sealed class AppRuntimeHostTests : IDisposable
         internal volatile byte Blue = 248;
         internal volatile CaptureStatus Status = CaptureStatus.Captured;
         internal bool FailMetadata;
+        internal bool TwoRows;
+        internal Func<ScreenCaptureResult>? FirstCapture;
         public long DisplayGeneration { get { if (FailMetadata) { FailMetadata = false; throw new InvalidOperationException(); } return field; } private set; }
         public void NotifyDisplayChanged() => DisplayGeneration++;
         public ScreenCaptureResult Capture(CaptureSelection selection, long generation, long epoch)
         {
-            Interlocked.Increment(ref Calls);
+            if (Interlocked.Increment(ref Calls) == 1 && FirstCapture != null) return FirstCapture();
             if (Status != CaptureStatus.Captured) return new(Status);
+            if (TwoRows)
+            {
+                byte[] pixels = new byte[20 * 10 * 4];
+                for (int i = 0; i < 200; i++)
+                {
+                    if (i / 20 is not (1 or 7)) continue;
+                    pixels[4 * i] = Blue;
+                    pixels[4 * i + 1] = 189;
+                    pixels[4 * i + 2] = 56;
+                }
+                return new(Status, new(20, 10, 80, pixels, clock.GetTimestamp() / TimeSpan.TicksPerMillisecond, generation, epoch));
+            }
             return new(CaptureStatus.Captured, new(1, 1, 4, [Blue, 189, 56, 255],
                 clock.GetElapsedTime(0, clock.GetTimestamp()).Ticks / TimeSpan.TicksPerMillisecond, generation, epoch));
         }
@@ -537,6 +672,7 @@ public sealed class AppRuntimeHostTests : IDisposable
         internal string Text = "[Kim]: hold";
         internal string? SecondRow;
         internal bool Hang;
+        internal Func<int, IReadOnlyList<OcrLine>>? Script;
         internal int Calls;
         internal CancellationToken Token;
         public OcrEngineState State => OcrEngineState.Ready;
@@ -544,7 +680,8 @@ public sealed class AppRuntimeHostTests : IDisposable
             CancellationToken cancellationToken = default)
         {
             Token = cancellationToken;
-            Interlocked.Increment(ref Calls);
+            int call = Interlocked.Increment(ref Calls);
+            if (Script != null) return Script(call);
             if (Hang) await Task.Delay(Timeout.Infinite, cancellationToken);
             RectD bounds = new(0, 0, 1, 1);
             return SecondRow is { } second ? [new(Text, bounds), new(second, bounds)] : [new(Text, bounds)];

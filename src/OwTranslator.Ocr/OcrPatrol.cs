@@ -5,7 +5,10 @@ using OwTranslator.Ocr.Imaging;
 
 namespace OwTranslator.Ocr;
 
-public sealed record OcrPatrolResult(CaptureStatus? CaptureStatus, IReadOnlyList<PipelineCommit> Commits);
+public sealed record OcrPatrolResult(CaptureStatus? CaptureStatus, IReadOnlyList<PipelineCommit> Commits)
+{
+    public Exception? Failure { get; init; }
+}
 
 /// <summary>Runs one patrol tick. The caller can surface geometry/foreground failures during calibration.</summary>
 public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capturer, OcrRuntimeManager engines)
@@ -37,14 +40,13 @@ public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capt
             if (capturer is BitBltScreenCapturer bitBlt) bitBlt.ReturnUnsubmitted(frame);
             return new(capture.Status, pipeline.CheckConsensusDeadline(target));
         }
+        IReadOnlyList<OcrLine> lines;
         try
         {
             long ocrStart = System.Diagnostics.Stopwatch.GetTimestamp();
-            var lines = await engines.RecognizeSelectedAsync(engine, frame, scaleOverride, permit.CancellationToken)
+            lines = await engines.RecognizeSelectedAsync(engine, frame, scaleOverride, permit.CancellationToken)
                 .ConfigureAwait(false);
             pipeline.Health.RecordOcrFrame((long)System.Diagnostics.Stopwatch.GetElapsedTime(ocrStart).TotalMilliseconds);
-            var commits = pipeline.CompleteOcr(permit, frame, lines.Select(line => ChannelColorSampler.Apply(frame, line)), target);
-            return new(capture.Status, commits);
         }
         catch (OcrFrameDroppedException)
         {
@@ -55,10 +57,13 @@ public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capt
         {
             return new(capture.Status, pipeline.CancelOcr(permit, frame, target));
         }
-        catch
+        catch (Exception error)
         {
-            pipeline.CancelOcr(permit, frame, target);
-            throw;
+            return new(capture.Status, pipeline.CancelOcr(permit, frame, target)) { Failure = error };
         }
+
+        var commits = pipeline.CompleteOcr(permit, frame, lines.Select(line => ChannelColorSampler.Apply(frame, line)),
+            target, out var failure);
+        return new(capture.Status, commits) { Failure = failure };
     }
 }
