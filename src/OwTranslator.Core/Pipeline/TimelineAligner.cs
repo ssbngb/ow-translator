@@ -110,7 +110,7 @@ public sealed class TimelineAligner
             decisions[j] = new(restore ? RowKind.Restore : RowKind.History, entry.Message.Seq);
             // Keep canonical spelling and original residual identity immutable.
             if (!restore && entry.Row.Value.ClosingBracketResidualAnchor.IsEmpty)
-                entry.Observation = current[j];
+                entry.Observation = PreserveFullRow(entry.Observation, current[j]);
         }
         if (current.Length == 1 && mapping[0] is >= 0 and var index &&
             OcrRowMatch.SamePlayerSlot(history[index].Row.Value, current[0].Value) &&
@@ -168,7 +168,15 @@ public sealed class TimelineAligner
         SelfEchoFilter echo, FilterSettings settings)
     {
         var message = CreateMessage(++lastSeq, confirmed, observedAt);
-        if (history.Count == Capacity) history.RemoveAt(0);
+        if (history.Count == Capacity)
+        {
+            // Input hints and partial drafts can otherwise evict a still-visible player.
+            // Keep bracket residuals eligible for restoration.
+            static bool IsLocalHint(ParsedMessage row) =>
+                row is { SenderName: null, Status: MessageStatus.SkippedLocal, ClosingBracketResidualAnchor.IsEmpty: true };
+            int index = IsLocalHint(confirmed) ? history.FindIndex(e => IsLocalHint(e.Row.Value)) : 0;
+            history.RemoveAt(Math.Max(0, index));
+        }
         var result = echo.ApplyCommitted(message, settings, firstSpelling);
         history.Add(new(result.Message, new(confirmed), firstSpelling));
         return result;

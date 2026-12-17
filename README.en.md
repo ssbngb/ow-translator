@@ -168,7 +168,11 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 The December 17 update-check implementation is included in the v0.3.3 Beta packages. The About & Updates page was checked in both themes at the minimum window size. Live API validation reached GitHub's access/rate limit, so successful responses were verified with HTTP fixtures. See the [update-check verification report](docs/superpowers/verification/2026-12-17-update-check.md) for those checks and the [packaging verification report](docs/superpowers/verification/2026-12-17-v0.3.3-packaging.md) for the final artifacts and remaining limitations.
 
-The current build is **v0.3.3 (Beta)**.
+The current build is **v0.3.4 (Beta)**.
+
+When you reopen chat, the translator uses the text and relative positions of neighboring lines to recognize previously translated messages. Offline replay of two recordings removed 12 false submissions and retained all five new messages. No change to DeepSeek thinking settings is required.
+
+### Verification for v0.3.3 and earlier builds
 
 - **Automated Tests & Release Audit** — After removing build caches, the Release build completed with **0 warnings / 0 errors** and **1,420 / 1,420** tests passing (0 failed, 0 skipped). Both v0.3.3 Beta packages passed release audits, native Worker smoke **10/10**, all six simulated patrol scenarios, and extracted-ZIP self-tests. All **15/15** negative release audit fixtures were rejected. See the [packaging verification report](docs/superpowers/verification/2026-12-17-v0.3.3-packaging.md) for package sizes, hashes, and verification boundaries. Earlier source audits are available in [Dimensions 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) and [Dimensions 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md).
 - **Live *Overwatch* Verification**: Hardened across multi-round audits, live punctuation-spacing & faded-gray replay deduplication, and JP-server cross-script East Asian sender recovery (e.g. `[てんい]` misread as `[Tht]`/`[Thl]`/`[Thti]`), channel-badge prefix parsing, and full-pipeline multi-jitter deduplication.

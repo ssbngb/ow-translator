@@ -39,12 +39,17 @@ internal static class RowAlignment
         if (n == 0 || m == 0) return mapping;
         int[] residuals = FindClosingBracketMatches(canonical, visible);
         var exact = new bool[n, m];
+        var fragments = new bool[n, m];
         for (int i = 0; i < n; i++)
             for (int j = 0; j < m; j++)
+            {
                 exact[i, j] = ExactHistoryText(canonical[i], visible[j]) || ExactHistoryText(prior[i], visible[j]) ||
                     canonical[i].Value.Status == visible[j].Value.Status && canonical[i].SameSender(visible[j]) &&
                     string.Equals(firstSpellings[i], visible[j].Value.Body, StringComparison.OrdinalIgnoreCase) &&
                     (CompatibleColor(canonical[i], visible[j]) || CanIgnoreHistoryColor(canonical[i], visible[j]));
+                fragments[i, j] = !exact[i, j] && (IsFragment(prior[i], visible[j]) ||
+                    canonical[i] != prior[i] && IsFragment(canonical[i], visible[j]));
+            }
 
         int playerRows = visible.Count(row => !row.Value.PlayerRowAnchor.IsEmpty);
         // Earlier visible matches leave surplus identical bottom rows available as new occurrences.
@@ -90,15 +95,25 @@ internal static class RowAlignment
             bool compatible = CompatibleColor(old, current);
             if (exact[i, j] && (compatible || m > 1)) return MatchQuality.Exact;
             bool stationary = OcrRowMatch.SameHistorySlot(old.Value, current.Value);
+            bool iconNoise = IsIconNoise(old, current);
+            bool needsSupport = fragments[i, j] || iconNoise;
             bool anchored = stationary;
+            bool corroborated = false;
             bool independentExact = false;
             for (int a = 0; a < n; a++)
                 for (int b = 0; b < m; b++)
                 {
-                    if (a == i || b == j || !exact[a, b] || (a < i) != (b < j)) continue;
-                    independentExact = true;
+                    if (a == i || b == j || (a < i) != (b < j)) continue;
+                    if (!exact[a, b] && !(needsSupport && fragments[a, b])) continue;
+                    independentExact |= exact[a, b];
                     double offset = visible[b].Value.PlayerRowAnchor.Top - prior[a].Value.PlayerRowAnchor.Top;
-                    if (OcrRowMatch.SameHistorySlot(old.Value, current.Value, offset)) anchored = true;
+                    if (iconNoise && OcrRowMatch.SameHistorySlot(prior[a].Value, visible[b].Value))
+                        corroborated = true;
+                    if (OcrRowMatch.SameHistorySlot(old.Value, current.Value, offset))
+                    {
+                        anchored = true;
+                        corroborated |= CanIgnoreHistoryColor(prior[a], visible[b]);
+                    }
                 }
             bool soleJamo = playerRows == 1 && old.SameSender(current) && compatible &&
                 old.Value.Status == current.Value.Status && OcrRowMatch.SameHangulJamoSkeleton(old.Body, current.Body);
@@ -108,10 +123,13 @@ internal static class RowAlignment
                 !old.Value.PlayerRowAnchor.IsEmpty && !current.Value.PlayerRowAnchor.IsEmpty &&
                 current.Value.PlayerRowAnchor.Top < old.Value.PlayerRowAnchor.Top &&
                 OcrRowMatch.SameHistorySlot(old.Value, visible[^1].Value);
-            if (!anchored && !tailScroll) return MatchQuality.None;
+            bool fragment = needsSupport && corroborated ||
+                fragments[i, j] && HasFragmentGeometry(old, canonical[i], current, stationary);
+            if (!anchored && !tailScroll && !fragment) return MatchQuality.None;
             // Exact row identity takes precedence over explaining it as another row's OCR edit.
             for (int a = 0; a < n; a++)
                 if (a != i && exact[a, j]) return MatchQuality.None;
+            if (fragment) return MatchQuality.Variant;
             if ((old.IsVariantOf(current, stationary) || canonical[i].IsVariantOf(current, stationary)) &&
                 (old.SameSender(current) && (compatible || independentExact || tailScroll) || independentExact)) return MatchQuality.Variant;
             if (!old.IsSameBodySenderVariantOf(current, stationary) &&
@@ -132,6 +150,106 @@ internal static class RowAlignment
             return MatchQuality.None;
         }
     }
+
+    // Without a neighboring row, a text prefix alone is insufficient evidence.
+    private static bool HasFragmentGeometry(MatchRow old, MatchRow canonical, MatchRow current, bool stationary)
+    {
+        var a = old.Value.PlayerRowAnchor;
+        var b = current.Value.PlayerRowAnchor;
+        if (IsBrokenName(old, current)) return true;
+        bool narrower = a.Width - b.Width > a.Height;
+        if (stationary && (old.SameSender(current) || canonical.SameSender(current)))
+            return narrower || IsMergedEnding(old, current);
+        return narrower && old.SameSender(current) && b.Top > a.Top &&
+            Math.Abs(a.Left - b.Left) < a.Height && OcrRowMatch.HasEnoughLetters(current.Body) &&
+            old.Body.Length > current.Body.Length && old.Body[current.Body.Length] == ' ' &&
+            old.Body.StartsWith(current.Body, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static MatchRow PreserveFullRow(MatchRow old, MatchRow current)
+    {
+        if (old.Value.Body == current.Value.Body && old.SameSender(current)) return current;
+        // Keep the last full snapshot intact. Updating just one clipped row's
+        // position would corrupt the relative spacing on the next frame.
+        if (IsIconNoise(old, current)) return old;
+        bool partial = current.Body.Length != old.Body.Length || IsBrokenName(old, current);
+        return partial && IsFragment(old, current) ? old : current;
+    }
+
+    private static bool IsIconNoise(MatchRow old, MatchRow current)
+    {
+        var a = old.Value.PlayerRowAnchor;
+        var b = current.Value.PlayerRowAnchor;
+        // The channel icon has been included in the name box, with only
+        // scattered glyphs left in the body. Require a stationary neighbor too.
+        return !a.IsEmpty && !b.IsEmpty && a.Left - b.Left > a.Height &&
+            Math.Abs(a.Top - b.Top) < a.Height * 0.5 && Math.Abs(a.Right - b.Right) < a.Height &&
+            old.Value.Status == current.Value.Status && old.SameSender(current) && CompatibleColor(old, current) &&
+            current.Body.Length * 2 < old.Body.Length && current.Body.Contains(' ') &&
+            current.Body.Split(' ').All(word => word.Length == 1);
+    }
+
+    // Reopening chat can move every row while OCR loses parts of several lines at
+    // once. Use the ordered alignment above to check their relative spacing.
+    private static bool IsFragment(MatchRow old, MatchRow current)
+    {
+        if (!CanIgnoreHistoryColor(old, current) || !CompatibleColor(old, current) ||
+            old.Value.Status != current.Value.Status || old.Sender == null || current.Sender == null)
+            return false;
+        if (!old.SameSender(current) && !SimilarName(old.Sender, current.Sender)) return false;
+
+        var full = old.Body.AsSpan().TrimStart("• ");
+        var part = current.Body.AsSpan().TrimStart("• ");
+        if (part.Length == 0) return false;
+        if (full.StartsWith(part, StringComparison.OrdinalIgnoreCase))
+            return full.Length == part.Length || full[part.Length] == ' ';
+        if (part.Length >= 4 && full.EndsWith(part, StringComparison.OrdinalIgnoreCase) &&
+            full[^(part.Length + 1)] == ' ') return true;
+        int noise = part.IndexOfAny('.', ',', '「');
+        if (noise > 0 && part.Length - noise <= 2 && part[..noise].Contains(' ') &&
+            !char.IsDigit(part[noise - 1]) && !char.IsDigit(part[^1]) &&
+            full.StartsWith(part[..noise].TrimEnd(), StringComparison.OrdinalIgnoreCase)) return true;
+        return IsMergedEnding(old, current);
+    }
+
+    private static bool IsMergedEnding(MatchRow old, MatchRow current)
+    {
+        // A pair of final glyphs can merge even though the box still spans the entire line.
+        var full = old.Body.AsSpan();
+        var part = current.Body.AsSpan();
+        return part.Length >= 8 && full.Length == part.Length + 1 &&
+            full.StartsWith(part[..^1], StringComparison.OrdinalIgnoreCase) && char.IsLetter(part[^1]) &&
+            char.IsLetter(full[^1]) && char.IsLetter(full[^2]) &&
+            Math.Abs(old.Value.PlayerRowAnchor.Right - current.Value.PlayerRowAnchor.Right) <= 2;
+    }
+
+    private static bool SimilarName(string name, string observed)
+    {
+        if (name.Length < 5 || observed.Length < 5 || Math.Abs(name.Length - observed.Length) > 2) return false;
+        int index = 0, matched = 0, extra = 0;
+        foreach (char c in observed)
+        {
+            if (!char.IsLetterOrDigit(c)) continue;
+            if (index < name.Length && char.ToUpperInvariant(name[index]) == char.ToUpperInvariant(c))
+                index++;
+            else if (index + 1 < name.Length && char.ToUpperInvariant(name[index + 1]) == char.ToUpperInvariant(c))
+                index += 2;
+            else
+            {
+                if (char.IsDigit(c) || ++extra > 2) return false;
+                continue;
+            }
+            matched++;
+        }
+        return matched >= 5 && matched >= name.Length - 2;
+    }
+
+    private static bool IsBrokenName(MatchRow old, MatchRow current) =>
+        current.Sender != null && current.Sender.Any(char.IsWhiteSpace) &&
+        OcrRowMatch.HasEnoughLetters(old.Body) &&
+        string.Equals(old.Body, current.Body, StringComparison.OrdinalIgnoreCase) &&
+        Math.Abs(old.Value.PlayerRowAnchor.Right - current.Value.PlayerRowAnchor.Right) <= 2 &&
+        Math.Abs(old.Value.PlayerRowAnchor.Top - current.Value.PlayerRowAnchor.Top) <= old.Value.PlayerRowAnchor.Height;
 
     internal static int[] FindClosingBracketMatches(MatchRow[] prior, MatchRow[] visible)
     {

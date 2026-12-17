@@ -623,6 +623,138 @@ public class ChatReplayTests
     }
 
     [Fact]
+    public void ReopenedChatWithShiftedAndClippedHistoryDoesNotReplayOldRows()
+    {
+        var replay = new Replay();
+        (string, int, ChatChannel)[] original =
+        [
+            ("[STARLING]: i have ult", 100, ChatChannel.Team),
+            ("[STARLING]: go ana", 125, ChatChannel.Team),
+            ("[STARLING]: go kiri", 150, ChatChannel.Team)
+        ];
+        (string, int, ChatChannel)[] reopened =
+        [
+            ("[STARLING]: i", 138, ChatChannel.Team),
+            ("[STARLING]: • go ana", 163, ChatChannel.Team),
+            ("[STARLING]: go ki 「i", 188, ChatChannel.Team)
+        ];
+
+        Assert.Empty(replay.Observe(original));
+        Assert.Equal(3, replay.Observe(original).Count);
+
+        Assert.Empty(replay.Observe(reopened));
+        Assert.Empty(replay.Observe(reopened));
+        Assert.Equal(new long[] { 1, 2, 3 }, replay.Consensus.Timeline.Messages.Select(message => message.Seq));
+
+        var withNewMessage = reopened.Append(("[STARLING]: recontest left", 213, ChatChannel.Team)).ToArray();
+        Assert.Empty(replay.Observe(withNewMessage));
+        var added = Assert.Single(replay.Observe(withNewMessage)).Message;
+        Assert.Equal((4L, "recontest left"), (added.Seq, added.Body));
+    }
+
+    [Fact]
+    public void ReopenedChatWithSamePositionGlyphNoiseDoesNotReplayOldRows()
+    {
+        var replay = new Replay();
+        (string, int, ChatChannel)[] original =
+        [
+            ("[STARLING]: i have ult", 100, ChatChannel.Team),
+            ("[STARLING]: go ana", 125, ChatChannel.Team),
+            ("[STARLING]: go kiri", 150, ChatChannel.Team)
+        ];
+        (string, int, ChatChannel)[] noisy =
+        [
+            ("[STARLING]: i", 100, ChatChannel.Team),
+            ("[STARLING]: • go ana", 125, ChatChannel.Team),
+            ("[STARLING]: go ki 「i", 150, ChatChannel.Team)
+        ];
+
+        Assert.Empty(replay.Observe(original));
+        Assert.Equal(3, replay.Observe(original).Count);
+        Assert.Empty(replay.Observe(noisy));
+        Assert.Empty(replay.Observe(noisy));
+        Assert.Equal(new long[] { 1, 2, 3 }, replay.Consensus.Timeline.Messages.Select(message => message.Seq));
+    }
+
+    [Theory]
+    [InlineData("STARLING")]
+    [InlineData("STARIJING")]
+    public void AmbiguousReopenedChatDoesNotTranslateClippedOldRowsAgain(string recognizedName)
+    {
+        var replay = new Replay();
+        (string, int, ChatChannel)[] original =
+        [
+            ("[STARLING]: i have ult", 100, ChatChannel.Team),
+            ("[STARLING]: just push left now", 125, ChatChannel.Team),
+            ("[STARLING]: go ana", 150, ChatChannel.Team)
+        ];
+        (string, int, ChatChannel)[] ambiguous =
+        [
+            ($"[{recognizedName}]: I have", 200, ChatChannel.Team),
+            ("[STARLING]: just p.l", 225, ChatChannel.Team)
+        ];
+
+        Assert.Empty(replay.Observe(original));
+        Assert.Equal(3, replay.Observe(original).Count);
+        Assert.Empty(replay.Observe(ambiguous));
+        Assert.Empty(replay.Observe(ambiguous));
+        Assert.Equal(new long[] { 1, 2, 3 }, replay.Consensus.Timeline.Messages.Select(message => message.Seq));
+    }
+
+    [Fact]
+    public void ShorterCalloutWithTheSameOpeningWordIsStillNew()
+    {
+        var replay = new Replay();
+        var first = ("[Scout]: go kiriko", 100, ChatChannel.Team);
+        var next = ("[Scout]: go ana", 160, ChatChannel.Team);
+        Assert.Empty(replay.Observe(first));
+        Assert.Single(replay.Observe(first));
+        Assert.Empty(replay.Observe(next));
+        Assert.Equal("go ana", Assert.Single(replay.Observe(next)).Message.Body);
+    }
+
+    [Fact]
+    public void ALongerNameContainingAnOldNameCanRepeatTheSameCallout()
+    {
+        var replay = new Replay();
+        var first = ("[Scout]: guard the bridge", 100, ChatChannel.Team);
+        var next = ("[Scout_99]: guard the bridge", 100, ChatChannel.Team);
+        Assert.Empty(replay.Observe(first));
+        Assert.Single(replay.Observe(first));
+        Assert.Empty(replay.Observe(next));
+        Assert.Equal("Scout_99", Assert.Single(replay.Observe(next)).Message.SenderName);
+    }
+
+    [Theory]
+    [InlineData("go ana now", "go ana")]
+    [InlineData("wait for rein", "rein")]
+    [InlineData("wait 2.5", "wait 2.1")]
+    public void APartialTextMatchAloneDoesNotSuppressAFreshCallout(string previous, string fresh)
+    {
+        var replay = new Replay();
+        var first = ($"[Scout]: {previous}", 100, ChatChannel.Team);
+        var next = ($"[Scout]: {fresh}", 100, ChatChannel.Team);
+        Assert.Empty(replay.Observe(first));
+        Assert.Single(replay.Observe(first));
+        Assert.Empty(replay.Observe(next));
+        Assert.Equal(fresh, Assert.Single(replay.Observe(next)).Message.Body);
+    }
+
+    [Fact]
+    public void ReopeningDoesNotReplayAnOldRowWhenOnlyTheNameBreaksUp()
+    {
+        var replay = new Replay();
+        var first = ("[STARLING]: i have ult", 207, ChatChannel.Team);
+        var moved = ("[S ・ARLIN]: i have ult", 223, ChatChannel.Team);
+        var next = ("[S ARLING]: just push left now", 253, ChatChannel.Team);
+        Assert.Empty(replay.Observe(first));
+        Assert.Single(replay.Observe(first));
+        Assert.Empty(replay.Observe(moved));
+        Assert.Empty(replay.Observe(moved, next));
+        Assert.Equal("just push left now", Assert.Single(replay.Observe(next)).Message.Body);
+    }
+
+    [Fact]
     public void PreviouslyCommittedTextReappearingAloneAfterAnUnrelatedViewIsNotReplayed()
     {
         long capturedAt = 0;

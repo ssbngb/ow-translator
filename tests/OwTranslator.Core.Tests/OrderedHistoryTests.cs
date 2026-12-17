@@ -25,6 +25,45 @@ public sealed class OrderedHistoryTests
     private void Commit(params ParsedMessage[] rows) { Observe(rows); Observe(rows); }
 
     [Fact]
+    public void LocalPromptAtCapacityDoesNotEvictTheVisiblePlayerAboveIt()
+    {
+        var first = Player("change kiri", 73);
+        var last = Player("change rein", 103);
+        var noise = Enumerable.Range(0, TimelineAligner.Capacity - 2)
+            .Select(i => Prompt with { Body = $"input {i}" });
+        Commit([first, .. noise, last]);
+        Commit(first, last, Prompt);
+        Assert.Equal(TimelineAligner.Capacity, consensus.Timeline.Messages.Count);
+        Assert.Empty(Observe(first));
+        Assert.Empty(Observe(first));
+    }
+
+    [Fact]
+    public void ShorterOcrBoxAfterChatMovesDoesNotReplaceTheFullSpelling()
+    {
+        var line = Player("i have ult", 87);
+        Commit(line, Player("just push left now", 117));
+        var clipped = Player("I have", 133) with { PlayerRowAnchor = new(60, 133, 330, 160) };
+        Assert.Empty(Observe(clipped));
+        Assert.Empty(Observe(clipped));
+        Assert.Empty(Observe(line));
+        Assert.Empty(Observe(line));
+    }
+
+    [Fact]
+    public void IconAndScatteredGlyphsInAStationaryHistoryBlockDoNotReplayItsLastLine()
+    {
+        Commit(Player("change kiri", 73), Player("change rein", 103), Player("just go genji", 253));
+        var damaged = new[] { Player("change kid", 73), Player("rein", 103),
+            Player("ル 叩 い", 253) with { PlayerRowAnchor = new(15, 253, 400, 280) } };
+        Assert.Empty(Observe(damaged));
+        Assert.Empty(Observe(damaged));
+        var fresh = Player("こんにちは", 253);
+        Assert.Empty(Observe(fresh));
+        Assert.Equal("こんにちは", Assert.Single(Observe(fresh)).Message.Body);
+    }
+
+    [Fact]
     public void FieldTrace_InputPromptDisappearsWhenSending_OnlyTheNewBottomIsCommitted()
     {
         // Reduced from the 2026-12-17 field recording. Coordinates retain the actual chat movement.
