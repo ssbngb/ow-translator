@@ -100,6 +100,7 @@ internal sealed class OpenAiCompatibleTranslator(PolicyGate gate, TimeProvider? 
         var (text, rejected) = await SendTranslationAsync(request, config, budget, context).ConfigureAwait(false);
         if (rejected && context.Length > 0 && budget.IsOpen)
         {
+            request.RecordAttempt?.Invoke(Id, "rejected_retry_without_context", 0);
             var retry = await SendTranslationAsync(request, config, budget, [], context).ConfigureAwait(false);
             text = retry.Text;
             rejected = retry.Rejected;
@@ -148,7 +149,12 @@ internal sealed class OpenAiCompatibleTranslator(PolicyGate gate, TimeProvider? 
         if (!string.IsNullOrWhiteSpace(config.ApiKey))
             post.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey);
 
-        using var json = JsonDocument.Parse(await SendAsync(post, request, budget).ConfigureAwait(false));
+        var clock = timeProvider ?? TimeProvider.System;
+        long started = request.RecordAttempt == null ? 0 : clock.GetTimestamp();
+        request.RecordAttempt?.Invoke(Id, "http_start", 0);
+        var response = await SendAsync(post, request, budget).ConfigureAwait(false);
+        request.RecordAttempt?.Invoke(Id, "http_ok", (long)clock.GetElapsedTime(started).TotalMilliseconds);
+        using var json = JsonDocument.Parse(response);
         var choice = First(Property(json.RootElement, "choices"));
         var finish = Property(choice, "finish_reason");
         // Some compatible non-streaming gateways omit the reason or return null.

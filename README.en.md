@@ -67,8 +67,8 @@ Download the latest archive from **[GitHub Releases](https://github.com/ssbngb/o
 
 | Package | Size | Best For |
 | :--- | :---: | :--- |
-| **`OWTranslator-win-x64.zip`** | ~6.8 MB | Systems with [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) installed (recommended) |
-| **`OWTranslator-win-x64-self-contained.zip`** | ~79.3 MB | Ready to run out of the box without installing .NET 10 |
+| **`OWTranslator-win-x64.zip`** | 6.91 MiB | Systems with [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0) installed (recommended) |
+| **`OWTranslator-win-x64-self-contained.zip`** | 79.41 MiB | Ready to run out of the box without installing .NET 10 |
 
 ### 2. Prerequisites
 
@@ -81,6 +81,14 @@ Download the latest archive from **[GitHub Releases](https://github.com/ssbngb/o
 1. **Launch & Review**: Run `OwTranslator.App.exe` and accept the first-launch privacy notice.
 2. **Calibrate Chat Box (`F6`)**: In game, press `F6`, drag over the chat box, and confirm. Monitoring starts automatically and saves the region for the current game resolution. To try **Demo Mode** on the desktop, select foreign text such as `hold the point` in black on white or white on black. No player name is required.
 3. **Read & Reply**: Translations float outside the chat region (and remain searchable in the in-memory **Match History** panel). Press **`F5`** → type Chinese or click a tactical callout → paste the copied translation in game with `Ctrl+V` and send manually.
+
+### About & Updates
+
+Open **关于与更新 (About & Updates)** in the sidebar to view the installed version, read release notes, or check GitHub Releases manually. By default, the app checks once in the background on each startup. Available updates appear in a persistent window banner and a clickable tray notification when the app is in the background. Failed checks show an error and can be retried manually.
+
+The download button opens the project's release page in your browser. Download the appropriate portable archive, exit the app, and extract the new version. Configuration remains in your Windows user profile. The app does not download, install, or replace files automatically.
+
+Checks use the saved translation proxy settings and send no chats, screenshots, API keys, or recordings. Prerelease builds also check prereleases, while stable builds check stable releases. Update checks run independently of translation mode. For fully offline use, disable the startup check and avoid manual checks.
 
 ### Hotkeys Reference
 
@@ -158,9 +166,11 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## Current Beta Verification Status
 
-Current release: **v0.3.2 (Beta)**
+The December 17 update-check implementation is included in the v0.3.3 Beta packages. The About & Updates page was checked in both themes at the minimum window size. Live API validation reached GitHub's access/rate limit, so successful responses were verified with HTTP fixtures. See the [update-check verification report](docs/superpowers/verification/2026-12-17-update-check.md) for those checks and the [packaging verification report](docs/superpowers/verification/2026-12-17-v0.3.3-packaging.md) for the final artifacts and remaining limitations.
 
-- **Automated Tests & Release Audit**: Release builds with **0 warnings / 0 errors**; **1,345 / 1,345** automated tests passing (0 failed, 0 skipped), native Worker smoke **10/10**, and **15/15** negative release audit fixtures rejected. See the [2026-12-16 Fix Verification Report](docs/superpowers/verification/2026-12-16-ow-translator-fix-verification.md) and both audit reports ([Dimensions 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [Dimensions 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)).
+The current build is **v0.3.3 (Beta)**.
+
+- **Automated Tests & Release Audit** — After removing build caches, the Release build completed with **0 warnings / 0 errors** and **1,420 / 1,420** tests passing (0 failed, 0 skipped). Both v0.3.3 Beta packages passed release audits, native Worker smoke **10/10**, all six simulated patrol scenarios, and extracted-ZIP self-tests. All **15/15** negative release audit fixtures were rejected. See the [packaging verification report](docs/superpowers/verification/2026-12-17-v0.3.3-packaging.md) for package sizes, hashes, and verification boundaries. Earlier source audits are available in [Dimensions 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) and [Dimensions 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md).
 - **Live *Overwatch* Verification**: Hardened across multi-round audits, live punctuation-spacing & faded-gray replay deduplication, and JP-server cross-script East Asian sender recovery (e.g. `[てんい]` misread as `[Tht]`/`[Thl]`/`[Thti]`), channel-badge prefix parsing, and full-pipeline multi-jitter deduplication.
 - **Dual-OCR Labeled Replay (56 synthetic 4-language labels)**: At the default 1.5× scale, both engines exceed the raw bounding box error limits and Windows OCR falls below the exact parsing target.
   - **OneOCR 1.5×**: **56/56** channel and exact parsing (0 missed, split, or extra lines), shadow InkBox P95 = **`1.000 px`** (raw native box P95 = `3.333 px`; boundary conventions to be harmonized against annotated real game frames);
@@ -180,13 +190,15 @@ dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 
 # 2. Build portable packages (generates release-manifest.json and runs release audit automatically)
-.\scripts\publish-portable.ps1                                                         # Framework-dependent (~6.8 MB)
-.\scripts\publish-portable.ps1 -Configuration Release -Runtime win-x64 -SelfContained  # Self-contained (~79.3 MB)
+.\scripts\publish-portable.ps1                                                         # Framework-dependent (6.91 MiB)
+.\scripts\publish-portable.ps1 -Configuration Release -Runtime win-x64 -SelfContained  # Self-contained (79.41 MiB)
 
 # 3. Run standalone release audit & 15 negative security audit fixtures
 .\scripts\audit-release.ps1 -ReleaseDir .\dist\OWTranslator-win-x64 -ZipPath .\dist\OWTranslator-win-x64.zip -ExpectedManifestPath .\dist\OWTranslator-win-x64\release-manifest.json
 .\scripts\test-release-audit.ps1 -ReleaseDir .\dist\OWTranslator-win-x64 -SelfContainedReleaseDir .\dist\OWTranslator-win-x64-self-contained
 ```
+
+The updater identifies the installed release using the `GitHubReleaseTag` assembly metadata. Existing beta releases use numeric tags such as `v0.3.2`, so the default removes the prerelease suffix from `Version` and adds `v`. When publishing a suffixed tag, pass the matching value such as `-p:GitHubReleaseTag=v0.4.0-beta.1` during build or publish. See the [update-check verification report](docs/superpowers/verification/2026-12-17-update-check.md) for the scope and limitations of this verification.
 
 - **Design Spec**: [docs/superpowers/specs/2026-12-10-ow-translator-design.md](docs/superpowers/specs/2026-12-10-ow-translator-design.md)
 - **Verification Reports**: [Win11 Verification Report](docs/superpowers/verification/2026-12-10-win11-verification.md) · [2026-12-13 Fix Verification Report](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md)

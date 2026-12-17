@@ -47,6 +47,7 @@ public sealed class PipelineCoordinator : IDisposable
         internal CancellationTokenRegistration DeadlineRegistration;
         internal LinkedListNode<Job>? Node;
         internal bool Running;
+        internal long EnqueuedAtMs;
 
         internal Job(ChatMessage message, TranslationRequest request, AiContextLine[] context, long maxAgeMs,
             TimeSpan due, TimeProvider clock, CancellationToken epochToken)
@@ -78,6 +79,28 @@ public sealed class PipelineCoordinator : IDisposable
         overlay = new OverlayLineBuffer(gate.Snapshot.Config.MaxVisibleLines);
     }
 
+    internal FieldRecording? Recording
+    {
+        get { lock (sync) return patrol.Recording; }
+        set
+        {
+            lock (sync)
+            {
+                if (ReferenceEquals(patrol.Recording, value)) return;
+                patrol.Recording?.Stop();
+                patrol.Recording = consensus.Recording = value;
+            }
+        }
+    }
+    internal FieldRecording? Trace => Recording is { Active: true } trace ? trace : null;
+    internal Task StopRecording()
+    {
+        lock (sync)
+        {
+            Recording?.Stop();
+            return Recording?.Completion ?? Task.CompletedTask;
+        }
+    }
     public long NowMs => AiContextLine.NowMs(clock);
     public long CaptureGeneration { get { lock (sync) return consensus.CaptureGeneration; } }
     public long TimelineEpoch { get { lock (sync) return consensus.Timeline.TimelineEpoch; } }
@@ -139,10 +162,23 @@ public sealed class PipelineCoordinator : IDisposable
             if (disposed || !ReferenceEquals(selectedEngine, permit.Engine) || permit.CancellationToken.IsCancellationRequested ||
                 permit.CaptureGeneration != CaptureGeneration || permit.TimelineEpoch != TimelineEpoch ||
                 frame.CaptureGeneration != CaptureGeneration || frame.TimelineEpoch != TimelineEpoch ||
-                !patrol.CanCapture(permit.Engine, state) ||
-                !patrol.TryBegin(permit.Engine, frame, consensus.HasPendingCandidates, hasBrightTextBand,
-                    consensus.ConfirmationExpired)) return false;
-            if (consensus.BeginFrame(frame)) return true;
+                !patrol.CanCapture(permit.Engine, state)) return false;
+            if (permit.DemoMode) Trace?.Stop();
+            else if (Recording is { Waiting: true } recording)
+                recording.Start(frame, gate.Snapshot.Config, consensus.ExportRecordingState());
+            if (!patrol.TryBegin(permit.Engine, frame, consensus.HasPendingCandidates, hasBrightTextBand,
+                    consensus.ConfirmationExpired))
+            {
+                Trace?.Sample(frame, false);
+                return false;
+            }
+            if (consensus.BeginFrame(frame))
+            {
+                Trace?.Write("begin", new { frame.CapturedAtMs, frame.CaptureGeneration, frame.TimelineEpoch,
+                    frame.Width, frame.Height, engine = permit.Engine.GetType().Name });
+                Trace?.Sample(frame, true);
+                return true;
+            }
             patrol.Finish(permit.Engine, frame, cancelled: true);
             return false;
         }
@@ -173,9 +209,15 @@ public sealed class PipelineCoordinator : IDisposable
             if (!patrol.TryReadResult(permit.Engine, frame)) return [];
         }
         ParsedMessage[] visible;
+        OcrLine[]? recorded = null;
         try
         {
             var mode = permit.DemoMode ? ChatParseMode.Demo : ChatParseMode.Game;
+            if (Trace != null)
+            {
+                recorded = lines.ToArray();
+                lines = recorded;
+            }
             visible = LineMerger.Merge(lines).Select(line => OwChatParser.Parse(line, filters, mode)).OfType<ParsedMessage>().ToArray();
         }
         catch (Exception error)
@@ -183,6 +225,7 @@ public sealed class PipelineCoordinator : IDisposable
             // A broken result ends this confirmation. Previously confirmed rows
             // behind it must still reach the timeline and translation queue.
             failure = error;
+            Trace?.Write("ocrError", new { frame.CapturedAtMs, code = "parse" });
             return CancelOcr(permit, frame, target);
         }
         lock (sync)
@@ -199,6 +242,9 @@ public sealed class PipelineCoordinator : IDisposable
             }
             bool empty = visible.Length == 0;
             if (!patrol.Finish(permit.Engine, frame, out var previous, empty: empty)) return [];
+            if (recorded != null) Trace?.Write("ocr", new { frame.CapturedAtMs, filters = filters with { DisplayName = null },
+                lines = recorded.Select(l => new FieldRecording.Line(l.Text, l.BBox, l.Channel, l.ChannelConfidence,
+                    l.InkBox, l.InconclusiveColorSample, l.NativeGeometry)).ToArray() });
             var commits = consensus.CompleteFrame(frame, visible, filters, out var activity);
             if (!empty) patrol.ReportConsensus(permit.Engine, frame, previous, activity);
             return Schedule(commits, target);
@@ -221,6 +267,7 @@ public sealed class PipelineCoordinator : IDisposable
         lock (sync)
         {
             if (disposed) return [];
+            Trace?.Write("deadline", new { });
             return Schedule(consensus.CheckDeadline(gate.Snapshot.Config.Filters), target);
         }
     }
@@ -244,6 +291,7 @@ public sealed class PipelineCoordinator : IDisposable
     private CancellationTokenSource InvalidateCapture()
     {
         consensus.OnCaptureGenerationChanged();
+        Trace?.Write("invalidate", new { CaptureGeneration });
         var old = captureCts;
         captureCts = new();
         return old;
@@ -263,6 +311,7 @@ public sealed class PipelineCoordinator : IDisposable
             captureCts = new();
             foreach (var job in unfinished.ToArray()) Finish(job, MessageStatus.Cancelled);
             consensus.Reset(next);
+            Trace?.Write("reset", new { TimelineEpoch, CaptureGeneration });
             overlay.Clear();
             history.Clear();
             aiContext.Clear();
@@ -290,11 +339,15 @@ public sealed class PipelineCoordinator : IDisposable
         foreach (var commit in commits)
         {
             var message = commit.Message;
+            Trace?.Write("commit", new { message.TimelineEpoch, message.Seq, message.SenderName, message.Body,
+                message.Channel, message.FirstObservedAtMs, message.Status, message.MayTranslateRemotely,
+                confirmationMs = NowMs - message.FirstObservedAtMs, policy.Config.TranslationMode });
             long remaining = RemainingMs(message, maxAgeMs);
             if (message.Status == MessageStatus.Pending && message.MayTranslateRemotely && remaining <= 0)
             {
                 var expired = message with { Status = MessageStatus.Expired };
                 consensus.Timeline.SetTerminalMessage(expired);
+                RecordOutcome(expired);
                 health.RecordQueueDropOrExpire();
                 scheduled.Add(new(commit with { Message = expired, SuppressAutoTargetLangUpdate = true }, Task.FromResult(expired)));
                 continue;
@@ -322,11 +375,15 @@ public sealed class PipelineCoordinator : IDisposable
             }
             if (message.Status != MessageStatus.Pending)
             {
+                RecordOutcome(message);
                 scheduled.Add(new(commit with { Message = message }, Task.FromResult(message)));
                 continue;
             }
             var request = new TranslationRequest(message.Body, message.SourceLang, target, TranslationDirection.Incoming,
                 policy.Generation, message.TimelineEpoch, CaptureGeneration) { PrimarySourceLang = message.PrimaryLanguage };
+            if (Trace is { } trace)
+                request = request with { RecordAttempt = (provider, code, elapsedMs) => trace.Write("provider",
+                    new { message.TimelineEpoch, message.Seq, provider, code, elapsedMs }) };
             long fastContextCutoff = NowMs - ContextAgeMs;
             ImmutableArray<AiContextLine> fastContext = context.Length == 0 ? [] :
                 [.. context.Where(row => row.ObservedAtMs > fastContextCutoff)];
@@ -336,8 +393,9 @@ public sealed class PipelineCoordinator : IDisposable
                 ChatMessage resolved = message with { Status = MessageStatus.Cancelled };
                 bool accepted = gate.TryAccept(request.PolicyGeneration, request.TimelineEpoch, () =>
                 {
-                    if (!hybrid.TryResolveLocalWithConfig(request with { AiContext = fastContext }, policy.Config, out string direct, out _))
+                    if (!hybrid.TryResolveLocalWithConfig(request with { AiContext = fastContext }, policy.Config, out string direct, out var provider))
                         return;
+                    request.RecordAttempt?.Invoke(provider, provider == ProviderId.LocalGlossary ? "glossary" : "cache", 0);
                     resolvedLocally = true;
                     var fastStatus = RemainingMs(message, maxAgeMs) > 0 ? MessageStatus.Translated : MessageStatus.Expired;
                     if (fastStatus == MessageStatus.Translated) health.RecordLocalFastHit();
@@ -365,6 +423,11 @@ public sealed class PipelineCoordinator : IDisposable
             else if (waiting.Count == MaxQueue - 1) overloaded = preferNewest = true;
             unfinished.Add(job);
             job.Node = waiting.AddLast(job);
+            if (Trace is { } queueTrace)
+            {
+                job.EnqueuedAtMs = NowMs;
+                queueTrace.Write("enqueue", new { message.TimelineEpoch, message.Seq, waiting.Count, running, remaining });
+            }
             job.DeadlineRegistration = job.Deadline.Token.Register(() => Expire(job));
             scheduled.Add(new(commit, job.Finished.Task));
             Dispatch();
@@ -429,14 +492,20 @@ public sealed class PipelineCoordinator : IDisposable
             }
             long contextCutoff = NowMs - ContextAgeMs;
             ImmutableArray<AiContextLine> context = [.. job.Context.Where(row => row.ObservedAtMs > contextCutoff)];
+            Trace?.Write("dispatch", new { job.Message.TimelineEpoch, job.Message.Seq, queueMs = start - job.EnqueuedAtMs, remaining });
             translated = await translator.TranslateAsync(job.Request with { AiContext = context }, TimeSpan.FromMilliseconds(remaining),
                 job.Linked.Token).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(translated?.Text)) status = MessageStatus.Translated;
         }
         catch (OperationCanceledException) { status = MessageStatus.Cancelled; }
-        catch (Exception) { status = MessageStatus.Failed; }
+        catch (Exception error)
+        {
+            Trace?.Write("translationError", new { job.Message.TimelineEpoch, job.Message.Seq, code = error.GetType().Name });
+            status = MessageStatus.Failed;
+        }
         finally
         {
+            Trace?.Write("returned", new { job.Message.TimelineEpoch, job.Message.Seq, status, translated?.Provider, elapsedMs = NowMs - start });
             lock (sync)
             {
                 if (!job.Finished.Task.IsCompleted)
@@ -498,8 +567,12 @@ public sealed class PipelineCoordinator : IDisposable
                 history.Add(terminal.DisplayOrder, new(terminal, clock.GetLocalNow().AddMilliseconds(terminal.FirstObservedAtMs - NowMs)));
             }
         }
+        RecordOutcome(terminal);
         return terminal;
     }
+
+    private void RecordOutcome(ChatMessage message) => Trace?.Write("terminal", new { message.TimelineEpoch,
+        message.Seq, message.Status, totalMs = NowMs - message.FirstObservedAtMs });
 
     private static void CancelAndDispose(CancellationTokenSource? source)
     {
@@ -514,6 +587,7 @@ public sealed class PipelineCoordinator : IDisposable
         {
             if (disposed) return;
             disposed = true;
+            Recording?.Stop();
             foreach (var job in unfinished.ToArray()) Finish(job, MessageStatus.Cancelled);
             history.Clear();
             aiContext.Clear();

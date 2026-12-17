@@ -14,6 +14,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using OwTranslator.App.Runtime;
 using OwTranslator.App.Reply;
+using OwTranslator.App.Updates;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Pipeline;
 using OwTranslator.Core.Translation;
@@ -76,9 +77,12 @@ public partial class MainWindow : Window
     public MainWindow(AppRuntimeHost host, bool startMinimized = false)
         : this(host, startMinimized, StartupRegistration.Apply) { }
 
-    internal MainWindow(AppRuntimeHost host, bool startMinimized, Func<bool, bool, Action> applyStartupRegistration)
+    internal MainWindow(AppRuntimeHost host, bool startMinimized, Func<bool, bool, Action> applyStartupRegistration,
+        Func<ProxyConfig, CancellationToken, Task<UpdateCheckResult>>? checkUpdates = null, Action<Uri>? openReleasePage = null)
     {
         this.applyStartupRegistration = applyStartupRegistration;
+        this.checkUpdates = checkUpdates ?? GitHubUpdateChecker.CheckCurrentAsync;
+        this.openReleasePage = openReleasePage ?? (uri => Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }));
         this.host = host;
         this.startMinimized = startMinimized;
         settings = new(this, host);
@@ -150,6 +154,8 @@ public partial class MainWindow : Window
         RefreshGlossary();
         RefreshWindowsOcrLanguages();
         ApplyStatus(host.Status);
+        InitializeDebugPage();
+        InitializeUpdatesPage();
     }
 
     private void OnStatusChanged(RuntimeStatusSnapshot status) => projections.Post("status", () => ApplyStatus(host.Status));
@@ -162,6 +168,7 @@ public partial class MainWindow : Window
     {
         var view = host.View;
         overlayWindow.UpdateMessages(view.Lines);
+        host.RecordOverlayUpdate(view);
         if (view.SuggestedName == null || pendingSuggestion?.Epoch != view.Epoch)
             DismissSuggestion();
         if (view.SuggestedName != null && (showSuggestion || pendingSuggestion != null))
@@ -225,6 +232,7 @@ public partial class MainWindow : Window
         }
         if (startMinimized || host.Config.StartMinimizedToTray)
             Dispatcher.BeginInvoke(() => { if (!isExiting) Hide(); });
+        if (host.Config.CheckUpdatesOnStartup) _ = CheckForUpdatesAsync();
     }
 
     internal bool HandlePrivacyDecision(bool? accepted)
@@ -307,6 +315,9 @@ public partial class MainWindow : Window
         }
 
         toastTimer.Stop();
+        debugRecordingTimer.Stop();
+        updateLifetime.Cancel();
+        updateLifetime.Dispose();
         settings.Cancel();
         host.StatusSnapshotChanged -= OnStatusChanged;
         host.VisibleLinesChanged -= OnVisibleLinesChanged;
@@ -353,6 +364,8 @@ public partial class MainWindow : Window
         PageOverlay.Visibility = Visibility.Collapsed;
         PageGlossaryOcr.Visibility = Visibility.Collapsed;
         PageHistory.Visibility = Visibility.Collapsed;
+        PageDebug.Visibility = Visibility.Collapsed;
+        PageUpdates.Visibility = Visibility.Collapsed;
         HistoryList.ItemsSource = null;
 
         if (NavDashboard.IsChecked == true)
@@ -376,10 +389,21 @@ public partial class MainWindow : Window
             PageGlossaryOcr.Visibility = Visibility.Visible;
             AnimatePageEnter(PageGlossaryOcrBody, PageGlossaryOcrSlide);
         }
+        else if (NavDebug.IsChecked == true)
+        {
+            PageDebug.Visibility = Visibility.Visible;
+            RefreshDebugRecording();
+            AnimatePageEnter(PageDebugBody, PageDebugSlide);
+        }
         else if (NavHistory.IsChecked == true)
         {
             PageHistory.Visibility = Visibility.Visible;
             RefreshHistory();
+        }
+        else if (NavUpdates.IsChecked == true)
+        {
+            PageUpdates.Visibility = Visibility.Visible;
+            AnimatePageEnter(PageUpdatesBody, PageUpdatesSlide);
         }
     }
 

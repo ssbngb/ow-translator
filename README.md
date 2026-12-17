@@ -67,8 +67,8 @@
 
 | 便携包 | 体积 | 适用环境 |
 | :--- | :---: | :--- |
-| **`OWTranslator-win-x64.zip`** | ~6.8 MB | 已安装 [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)（推荐） |
-| **`OWTranslator-win-x64-self-contained.zip`** | ~79.3 MB | 未安装 .NET 10 运行时，解压即用 |
+| **`OWTranslator-win-x64.zip`** | 6.91 MiB | 已安装 [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)（推荐） |
+| **`OWTranslator-win-x64-self-contained.zip`** | 79.41 MiB | 未安装 .NET 10 运行时，解压即用 |
 
 ### 2. 游戏与运行前提
 
@@ -81,6 +81,14 @@
 1. **启动与确认**：解压后运行 `OwTranslator.App.exe`，阅读并确认首次隐私说明。
 2. **框选聊天区（`F6`）**：进入游戏，按 `F6` 拖选聊天区域并确认。确认后会自动启动监控，并为当前游戏分辨率自动记忆选区。也可以在首页开启 **演示模式**，框选桌面上的普通外语文字（例如黑底白字或白底黑字的 `hold the point`），无需玩家昵称。
 3. **看译文与快捷回话**：译文实时悬浮在聊天区外侧（可在侧栏「本局记录」回看或复制最近 100 条）。需要回话时按 **`F5`** → 输入中文或点击战术短语 → 译文自动复制 → 回游戏按 `Ctrl+V` 粘贴并手动发送。
+
+### 关于与更新
+
+左侧「关于与更新」页面可查看当前版本、发布说明并手动检查 GitHub Releases。默认每次启动在后台检查一次，发现新版后窗口顶部会持续提醒，程序在后台时也会发送可点击的托盘提醒。网络失败、超时或 GitHub 限流会显示原因，可稍后手动重试。
+
+点击下载按钮会打开浏览器中的项目 Release 页面。下载对应便携包，退出软件后解压新版本即可，配置保留在当前 Windows 用户目录。程序不会自动下载、安装或覆盖文件。
+
+检查更新沿用「翻译引擎」中已保存的代理设置，不发送聊天、截图、API 密钥或录制文件。预发布程序会同时检查预发布版本，正式版仅检查正式发布。更新检查独立于翻译模式，完全离线使用时请关闭「启动时自动检查更新」并避免手动检查。
 
 ### 快捷键一览
 
@@ -150,17 +158,48 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 | **反作弊红线** | 仅使用标准 Windows 桌面接口（BitBlt 截图、只读窗口元数据、外部置顶窗、系统剪贴板）。**零 DLL 注入、零读游戏内存、零图形 API Hook、零模拟键鼠输入**。<br>*注：以上为本工具的技术边界说明，具体合规与裁量权归游戏运营方所有。* |
 | **传输与剪贴板提交** | 远端强制 HTTPS；仅显式本机回环 `localhost`、`127.0.0.1`、`[::1]` 允许明文 HTTP 且强制绕过代理。回话与历史复制在剪贴板线程预约提交，预约完成后关闭窗口或清空历史不会撤销本次写入。 |
 | **本地与外发边界** | 截图、选区坐标、本局 100 条历史记录与解析出的**玩家昵称字段**均只留在本地（历史仅驻内存，退出即清）。正式游戏模式下，无前缀地图/HUD 文本、残损前缀与歧义括号片段（`Ambiguous`）、系统消息、中文交流/信号轮盘与定向互动**绝不外发翻译、绝不进入 AI 上下文**（即使取消系统过滤勾选也严格留在本地）。AI 入站可选发送同一对局代际、60 秒内最多 3 条已过滤正文作参考（新安装经隐私同意默认启用；旧版已同意用户升级保持单句外发，可在设置手动开启）。被内容护栏拦截的异常译文绝不展示或缓存。正文中手打提及的人名仍是正文的一部分。 |
-| **凭据、文件与注册表安全** | API Key、自定义端点与损坏配置备份均采用当前 Windows 用户 **DPAPI** 加密保存于 `%AppData%\OWTranslator\config.json`；端点密文无法解密时硬阻断 AI 派发；词典导出禁止覆盖应用托管配置与词典文件；登录自启（默认关闭）仅写入当前用户 `HKCU\...\Run` 并在启动时双向校准。诊断日志仅记录脱敏 `Host`、白名单 `Path`、`HTTP Status` 与耗时，UI 错误提示不透出原始异常正文，**零聊天正文、上下文、查询串、密钥、Token 或 Cookie 泄露**。 |
+| **凭据、文件与注册表安全** | API Key、自定义端点与损坏配置备份均采用当前 Windows 用户 **DPAPI** 加密保存于 `%AppData%\OWTranslator\config.json`；端点密文无法解密时硬阻断 AI 派发；词典导出禁止覆盖应用托管配置与词典文件；登录自启（默认关闭）仅写入当前用户 `HKCU\...\Run` 并在启动时双向校准。常规诊断日志仅记录脱敏 `Host`、白名单 `Path`、`HTTP Status` 与耗时，UI 错误提示不透出原始异常正文，常规日志不写聊天正文、上下文、查询串、密钥、Token 或 Cookie。下方的靶场录制需要单独开启。 |
 | **剪贴板隐私** | 回话、战术短语与本局历史复制均附加 4 项 Windows 剪贴板历史、云同步与监视排除标记（DWORD `0`），并仍由玩家手动 `Ctrl+V` 粘贴发送。 |
 | **零私有依赖分发** | Windows 截图工具附带的 `oneocr.dll`、`oneocr.onemodel`、`onnxruntime.dll` 属于系统私有组件，**严禁提交至仓库或随发布包分发**（构建与发布脚本自动扫描 Git 索引、可达树与发布包强校验拦截）。 |
 
 ---
 
+### 调试模式与离线回放
+
+**默认关闭。** 左侧侧边栏新增「调试模式」独立页面，无需设置环境变量。开关即时生效，仅本次运行有效，重启后默认关闭。页面显示等待、录制中、正在保存、保存完成或失败状态，同时显示时长、图片数量、容量及丢弃警告，可直接打开录制文件夹。
+
+1. 进入游戏或靶场，关闭演示模式，确认已框选聊天区域并配置好翻译服务。
+2. 打开「调试模式」页面的「开启调试录制」开关，启动监控并切回游戏。录制从第一帧有效游戏画面开始，监控中也可开启。
+3. 正常聊天，反复按 Enter 呼出聊天框并等待自动隐藏，复现重复翻译、漏翻或翻译慢。
+4. 录制没有倒计时，完成后点击底栏「停止监控」或关闭调试开关，等待页面显示保存完成。暂停监控、切出游戏或关闭主窗口到托盘后，本次录制仍保留，恢复采集时继续。退出程序或开始采集演示画面会结束录制。
+5. 点击「打开录制文件夹」，检查后将本次整个目录压缩分享给开发者。重新录制时再次打开开关，每次新建独立目录，无需重启。
+
+调试录制会将选区截图、OCR 原文和玩家名保存在本机，退出后仍保留。中途开启时还会记录此前最多 40 条已识别聊天、待确认消息及必要的几何和时序状态，以便正确还原回放起点。开启和关闭录制不会清空聊天历史或中断翻译。录制器不自动上传文件，也不记录 API 密钥、HTTP 请求体、翻译响应正文或剪贴板内容。实时翻译仍按当前设置发送正文。分享前请检查文件，使用完可手动删除本次目录。
+
+仍兼容高级环境变量入口 `OWTRANSLATOR_RECORD=manual`、`60` 或 `120`，分别表示手动停止、60 秒或 120 秒。仅通过环境变量启动的录制结束后，也可在软件内重新开启手动录制。
+
+每次在 `%LOCALAPPDATA%\OWTranslator\Diagnostics\` 下新建一个目录。单份 `session.jsonl` 按毫秒记录调度、OCR、对齐、确认、队列、翻译服务和浮窗更新。只在触发 OCR 或相对上次取样像素有变化时采集选区 PNG，非 OCR 帧距上次取样至少 250 ms。手动和两分钟模式最多 720 张、合计 128 MiB，一分钟模式最多 360 张、合计 64 MiB。图片达到上限后，JSONL 仍会持续增长，测试完成请及时停止监控。页面会提示图片上限、写入失败或队列丢弃。录制结束并保存完成后，在仓库根目录回放最近一次录制。
+
+```powershell
+$log = Get-ChildItem "$env:LOCALAPPDATA\OWTranslator\Diagnostics" -Recurse -Filter session.jsonl |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$log.FullName
+& '.\tests\OwTranslator.Ocr.Smoke\bin\Release\net10.0-windows10.0.19041.0\OwTranslator.Ocr.Smoke.exe' --replay-recording $log.FullName
+```
+
+回放使用记录的初始状态、OCR 行和时间重新运行合行、解析、对齐和多帧确认，无需联网或 PNG，也不会重新调用原生 OCR。每条 `replayed` 输出本次算法实际提交的消息。`replayedPlayers` 为本次玩家消息次数，`recordedOnly` 与 `replayOnly` 按消息身份、出现时间和顺序比较，忽略去重修复造成的序号平移。
+
+退出码 0 表示提交序列一致，1 表示录制不完整或读取失败，2 表示提交有差异。修复重复消息后回放旧日志会返回 2，需要核对实际消息和差异摘要。`recorded-provider`、`recorded-*` 耗时、`lostFrames`、`expired` 与 `gapRows` 均来自原始录制，分别包含服务结果、阶段耗时、丢失未确认候选的帧、确认过期和旧算法缺口判定，不能当作新算法的实测结果。`scanGap` 是两次扫描的间隔。判断文字首次出现到首次识别的延迟需结合 PNG 和 `capturedAtMs`，仅靠扫描间隔无法判断。
+
+新录制的逐行对齐判定包含 `New`、`History`、`HistoricalExpansion` 与 `Restore`，并为已匹配行输出 `matchedSeq`。对齐使用完整保留历史的有序映射，上方或中间展开的历史行不补翻，底部新增行进入确认。单个锚点上方恰好多一个玩家行时保留新消息歧义，上方展开两行及以上时按历史处理。详见 [2026-12-17 靶场回放验证](docs/superpowers/verification/2026-12-17-field-recording-alignment.md)。
+
+---
+
 ## 当前 Beta 验证状态与待签收项
 
-当前版本：**v0.3.2 (Beta)**
+当前版本为 **v0.3.3 (Beta)**。
 
-- **自动化测试与安全审计**：Release 零警告零错误；**1,345 / 1,345** 项自动化测试通过（零失败、零跳过），原生 Worker 冒烟 **10/10**，**15/15** 发布安全负向夹具全部拒绝。详见 [2026-12-16 修复验收报告](docs/superpowers/verification/2026-12-16-ow-translator-fix-verification.md) 与两轮源码审计报告（[维度 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) · [维度 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)）。
+- **2026-12-17 自动化验证**已在清理构建缓存后完成 Release 构建，零警告、零错误，**1,420 / 1,420** 项自动化测试通过，零失败、零跳过。已生成 v0.3.3 Beta 普通便携包与自包含包，两种包均通过发布安全审计、原生 Worker 冒烟 **10/10**、六项模拟调度回放及解压后自检，**15/15** 发布安全负向夹具全部拒绝。包大小、哈希与验证边界见 [打包验收记录](docs/superpowers/verification/2026-12-17-v0.3.3-packaging.md)。独立调试页面已验证开关、重复录制、关闭监控、写入失败、退出等待、深浅色主题及最小窗口滚动。靶场完整录制回放移除一次旧消息重翻并保留真实复读，详见 [靶场回放验证](docs/superpowers/verification/2026-12-17-field-recording-alignment.md)。两轮源码审计报告见 [维度 1/2/5](docs/superpowers/verification/2026-12-13-ow-translator-audit-1-2-5.md) 与 [维度 3/4/6/7](docs/superpowers/verification/2026-12-13-ow-translator-audit-3-4-6-7.md)。
 - **《守望先锋》实机复测**：已完成多轮源码审计加固、实机标点空格/淡出灰条去重，以及日服实机短东亚 ID 拉丁误读（如 `[てんい]` → `[Tht]`/`[Thl]`/`[Thti]`）二次隔离恢复、频道图标前缀兼容与全链路多重 OCR 抖动防重加固。
 - **双 OCR 标注回放实测（56 条合成四语标注）**：默认 1.5× 下两款引擎的原生框误差、Windows OCR 的精确解析率仍未达标。
   - **OneOCR 1.5×**：频道与精确解析均达 **56/56**（0 漏行 / 拆行 / 多余行），影子 InkBox P95 为 **`1.000 px`**（原始原生框 P95 为 `3.333 px`，待后续结合更多真实游戏画面标注统一几何口径）；
@@ -180,8 +219,8 @@ dotnet build OwTranslator.sln -c Release
 dotnet test OwTranslator.sln -c Release
 
 # 2. 生成便携包（自动生成 release-manifest.json 并运行安全审计）
-.\scripts\publish-portable.ps1                                                         # 默认框架依赖包 (~6.8 MB)
-.\scripts\publish-portable.ps1 -Configuration Release -Runtime win-x64 -SelfContained  # 自包含包 (~79.3 MB)
+.\scripts\publish-portable.ps1                                                         # 默认框架依赖包 (6.91 MiB)
+.\scripts\publish-portable.ps1 -Configuration Release -Runtime win-x64 -SelfContained  # 自包含包 (79.41 MiB)
 
 # 3. 独立复核发布包与 15 项负向安全夹具
 .\scripts\audit-release.ps1 -ReleaseDir .\dist\OWTranslator-win-x64 -ZipPath .\dist\OWTranslator-win-x64.zip -ExpectedManifestPath .\dist\OWTranslator-win-x64\release-manifest.json
@@ -194,6 +233,8 @@ $app = '.\dist\OWTranslator-win-x64\OwTranslator.App.exe'
 & $smoke $app
 & $smoke --labeled-replay $app
 ```
+
+更新检查使用程序集中的 `GitHubReleaseTag` 元数据识别已安装版本。现有 Beta 发布使用 `v0.3.2` 一类纯数字标签，因此默认从 `Version` 去掉预发布后缀并添加 `v`。若改用 `v0.4.0-beta.1` 一类标签，构建或发布时需传入匹配的 `-p:GitHubReleaseTag=v0.4.0-beta.1`，避免同版本误提醒。实现与本次验证范围见 [更新检查验证](docs/superpowers/verification/2026-12-17-update-check.md)。
 
 - **设计规格**：[docs/superpowers/specs/2026-12-10-ow-translator-design.md](docs/superpowers/specs/2026-12-10-ow-translator-design.md)
 - **基线记录**：[Win11 验收记录](docs/superpowers/verification/2026-12-10-win11-verification.md) · [2026-12-13 修复验收报告](docs/superpowers/verification/2026-12-13-ow-translator-fix-verification.md)

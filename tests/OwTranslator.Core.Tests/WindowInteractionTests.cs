@@ -10,6 +10,7 @@ using OwTranslator.App.Overlay;
 using OwTranslator.App.Runtime;
 using OwTranslator.App.Reply;
 using OwTranslator.App.UI;
+using OwTranslator.App.Updates;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Pipeline;
 using OwTranslator.Core.Storage;
@@ -106,7 +107,8 @@ public sealed class WindowInteractionTests
                 TranslationMode = TranslationMode.LocalOnly,
                 Hotkeys = new("Ctrl+Alt+Shift+F6", "Ctrl+Alt+Shift+F7", "Ctrl+Alt+Shift+F8", "Ctrl+Alt+Shift+F9")
             });
-            var main = new MainWindow(host, false, (_, _) => () => { });
+            var updates = new UpdateFixture();
+            var main = new MainWindow(host, false, (_, _) => () => { }, updates.CheckAsync, updates.Opened.Add);
             try
             {
                 Assert.Equal(Visibility.Visible, main.RecoveryNoticeBanner.Visibility);
@@ -129,6 +131,8 @@ public sealed class WindowInteractionTests
                     Hotkeys = new("Ctrl+Alt+Shift+F6", "Ctrl+Alt+Shift+F7", "Ctrl+Alt+Shift+F8", "Ctrl+Alt+Shift+F9")
                 });
                 main.Show();
+                CheckUpdatesPage(main, host, configPath, updates);
+                CheckDebugPage(main, host);
                 CheckDesktopAndSandbox(main);
                 CheckProbeDraftVersion(main);
                 CheckHotkeyRollback(main, host, configPath);
@@ -147,11 +151,186 @@ public sealed class WindowInteractionTests
                 host.StopMonitoring();
                 CheckReplyWindow(host, stagedTranslation, clipboard, main);
                 CheckReplyFollowsHud(main, host, application);
+                var pendingUpdate = main.CheckForUpdatesAsync();
+                var updateToken = updates.LastToken;
                 Assert.False(main.HandlePrivacyDecision(dismissed));
+                Assert.True(updateToken.IsCancellationRequested);
+                PumpUntil(main.Dispatcher, () => pendingUpdate.IsCompletedSuccessfully);
             }
             finally { main.ExitApplication(); }
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    private sealed class UpdateFixture
+    {
+        internal int Requests;
+        internal ProxyConfig? LastProxy;
+        internal CancellationToken LastToken;
+        internal readonly Queue<TaskCompletionSource<UpdateCheckResult>> Responses = new();
+        internal readonly List<Uri> Opened = [];
+
+        internal Task<UpdateCheckResult> CheckAsync(ProxyConfig proxy, CancellationToken token)
+        {
+            Requests++;
+            LastProxy = proxy;
+            LastToken = token;
+            var response = new TaskCompletionSource<UpdateCheckResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Responses.Enqueue(response);
+            return response.Task.WaitAsync(token);
+        }
+    }
+
+    private static void CheckUpdatesPage(MainWindow main, AppRuntimeHost host, string configPath, UpdateFixture fixture)
+    {
+        Assert.Equal(1, fixture.Requests);
+        Assert.False(main.CheckUpdatesButton.IsEnabled);
+        main.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+        main.CheckUpdatesButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(1, fixture.Requests);
+        fixture.Responses.Dequeue().SetResult(new(UpdateCheckStatus.UpToDate));
+        PumpUntil(main.Dispatcher, () => main.CheckUpdatesButton.IsEnabled);
+        Assert.Contains("最新", main.UpdateStatusText.Text);
+        main.Close();
+        Assert.False(main.IsVisible);
+        main.Show();
+        Assert.Equal(1, fixture.Requests);
+
+        main.NavUpdates.IsChecked = true;
+        Assert.Equal(Visibility.Visible, main.PageUpdates.Visibility);
+        Assert.Equal(Visibility.Collapsed, main.PageDashboard.Visibility);
+        Assert.Equal(Visibility.Collapsed, main.PageDebug.Visibility);
+        main.AutoUpdateCheck.IsChecked = false;
+        Assert.False(new ConfigStore(configPath).Load().CheckUpdatesOnStartup);
+        using (File.Open(configPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            main.AutoUpdateCheck.IsChecked = true;
+        Assert.False(main.AutoUpdateCheck.IsChecked);
+        Assert.False(host.Config.CheckUpdatesOnStartup);
+        main.AutoUpdateCheck.IsChecked = true;
+        Assert.True(new ConfigStore(configPath).Load().CheckUpdatesOnStartup);
+        Assert.Equal(1, fixture.Requests);
+        main.FeedbackToast.Visibility = Visibility.Collapsed;
+
+        main.CheckUpdatesButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(2, fixture.Requests);
+        Assert.Equal(host.Config.Proxy, fixture.LastProxy);
+        var release = new UpdateRelease("v0.3.3", new Uri("https://github.com/ssbngb/ow-translator/releases/tag/v0.3.3"),
+            "# 更新内容\n修复与改进 <b>按原文显示</b>");
+        fixture.Responses.Dequeue().SetResult(new(UpdateCheckStatus.UpdateAvailable, release));
+        PumpUntil(main.Dispatcher, () => main.CheckUpdatesButton.IsEnabled);
+        Assert.Contains("v0.3.3", main.UpdateStatusText.Text);
+        Assert.Equal(release.Notes, main.UpdateReleaseNotesText.Text);
+        Assert.Equal(Visibility.Visible, main.UpdateAvailableBanner.Visibility);
+        main.OpenReleaseButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.Equal(release.PageUri, Assert.Single(fixture.Opened));
+        main.NavDashboard.IsChecked = true;
+        Assert.Equal(Visibility.Visible, main.UpdateAvailableBanner.Visibility);
+        main.ViewUpdateButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Assert.True(main.NavUpdates.IsChecked);
+
+        main.CheckUpdatesButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        fixture.Responses.Dequeue().SetResult(new(UpdateCheckStatus.Failed, Failure: UpdateCheckFailure.RateLimited));
+        PumpUntil(main.Dispatcher, () => main.CheckUpdatesButton.IsEnabled);
+        Assert.Contains("限流", main.UpdateStatusText.Text);
+        Assert.Equal(Visibility.Visible, main.UpdateAvailableBanner.Visibility);
+        Assert.Equal(release.Notes, main.UpdateReleaseNotesText.Text);
+
+        double width = main.Width, height = main.Height;
+        main.Width = main.MinWidth;
+        main.Height = main.MinHeight;
+        foreach (var theme in new[] { AppTheme.Dark, AppTheme.Light })
+        {
+            ThemeManager.Apply(theme);
+            main.UpdateLayout();
+            PumpUntil(main.Dispatcher, () => main.PageUpdates.ViewportHeight > 0 && main.PageUpdatesBody.Opacity > .99);
+            Assert.True(main.UpdateReleaseNotesText.ActualWidth <= main.PageUpdates.ViewportWidth);
+            Assert.True(main.UpdateUsageText.ActualWidth <= main.PageUpdates.ViewportWidth);
+            Assert.True(main.UpdateUsageText.IsVisible);
+            main.PageUpdates.ScrollToTop();
+            main.UpdateLayout();
+            SaveUpdateScreenshot(main, theme, "top");
+            main.PageUpdates.ScrollToEnd();
+            main.UpdateLayout();
+            Assert.Equal(main.PageUpdates.ScrollableHeight, main.PageUpdates.VerticalOffset, precision: 1);
+            SaveUpdateScreenshot(main, theme, "bottom");
+            main.PageUpdates.ScrollToTop();
+        }
+        ThemeManager.Apply(AppTheme.Dark);
+        main.Width = width;
+        main.Height = height;
+        main.CheckUpdatesButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        fixture.Responses.Dequeue().SetResult(new(UpdateCheckStatus.UpToDate));
+        PumpUntil(main.Dispatcher, () => main.CheckUpdatesButton.IsEnabled);
+        Assert.Equal(Visibility.Collapsed, main.UpdateAvailableBanner.Visibility);
+        main.NavDashboard.IsChecked = true;
+    }
+
+    private static void SaveUpdateScreenshot(MainWindow main, AppTheme theme, string position)
+    {
+        if (Environment.GetEnvironmentVariable("OWTRANSLATOR_TEST_UI_SNAPSHOTS") is not { Length: > 0 } directory) return;
+        Directory.CreateDirectory(directory);
+        var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap((int)main.ActualWidth,
+            (int)main.ActualHeight, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+        bitmap.Render(main);
+        var png = new System.Windows.Media.Imaging.PngBitmapEncoder();
+        png.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+        using var output = File.Create(Path.Combine(directory, $"updates-{theme}-{position}.png"));
+        png.Save(output);
+    }
+
+    private static void CheckDebugPage(MainWindow main, AppRuntimeHost host)
+    {
+        var nav = Assert.IsType<RadioButton>(main.FindName("NavDebug"));
+        nav.IsChecked = true;
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollViewer>(main.FindName("PageDebug")).Visibility);
+        Assert.Equal(Visibility.Collapsed, main.PageDashboard.Visibility);
+        var toggle = Assert.IsType<CheckBox>(main.FindName("DebugModeCheck"));
+        Assert.False(toggle.IsChecked);
+        toggle.IsChecked = true;
+        Assert.Contains("等待", Assert.IsType<TextBlock>(main.FindName("DebugRecordingStateText")).Text);
+        toggle.IsChecked = false;
+        Assert.Contains("关闭", Assert.IsType<TextBlock>(main.FindName("DebugRecordingStateText")).Text);
+        toggle.IsChecked = true;
+        host.StopMonitoring();
+        PumpUntil(main.Dispatcher, () => toggle.IsChecked == false);
+        Assert.False(host.DebugRecording.Enabled);
+        var guide = Assert.IsType<TextBlock>(main.FindName("DebugUsageText")).Text;
+        Assert.Contains("停止监控", guide);
+        Assert.Contains("重新", guide);
+        Assert.Contains("玩家名", Assert.IsType<TextBlock>(main.FindName("DebugPrivacyText")).Text);
+        double width = main.Width, height = main.Height;
+        main.Width = main.MinWidth;
+        main.Height = main.MinHeight;
+        var page = Assert.IsType<ScrollViewer>(main.FindName("PageDebug"));
+        foreach (var theme in new[] { AppTheme.Dark, AppTheme.Light })
+        {
+            ThemeManager.Apply(theme);
+            main.UpdateLayout();
+            PumpUntil(main.Dispatcher, () => page.ViewportHeight > 0 && main.PageDebugBody.Opacity > .99);
+            Assert.True(page.ScrollableHeight > 0);
+            Assert.True(main.DebugUsageText.ActualWidth <= page.ViewportWidth);
+            Assert.True(main.DebugPrivacyText.ActualWidth <= page.ViewportWidth);
+            if (Environment.GetEnvironmentVariable("OWTRANSLATOR_TEST_UI_SNAPSHOTS") is { Length: > 0 } directory)
+            {
+                Directory.CreateDirectory(directory);
+                var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap((int)main.ActualWidth,
+                    (int)main.ActualHeight, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+                bitmap.Render(main);
+                var png = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                png.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+                using var output = File.Create(Path.Combine(directory, $"debug-{theme}.png"));
+                png.Save(output);
+            }
+            page.ScrollToEnd();
+            main.UpdateLayout();
+            Assert.Equal(page.ScrollableHeight, page.VerticalOffset, precision: 1);
+            page.ScrollToTop();
+        }
+        ThemeManager.Apply(AppTheme.Dark);
+        main.Width = width;
+        main.Height = height;
+        main.NavDashboard.IsChecked = true;
+        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollViewer>(main.FindName("PageDebug")).Visibility);
     }
 
     private static void CheckHotkeyRollback(MainWindow main, AppRuntimeHost host, string path)

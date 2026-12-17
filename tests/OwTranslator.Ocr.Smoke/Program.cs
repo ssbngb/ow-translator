@@ -22,6 +22,7 @@ internal static class Program
     private static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (args is ["--replay-recording", var recording]) return RecordingReplay.Run(recording, Console.Out);
         if (args is ["--oneocr-worker", var pipe, var observed])
         {
             if (observed.StartsWith("race:", StringComparison.Ordinal))

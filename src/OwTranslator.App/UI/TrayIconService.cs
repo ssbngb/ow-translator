@@ -18,6 +18,7 @@ internal sealed class TrayIconService : IDisposable
     private bool paused, overlayVisible;
     private string summary = "";
     private bool disposed;
+    private Action? balloonClick;
 
     public TrayIconService(
         Action onShowMain,
@@ -53,6 +54,12 @@ internal sealed class TrayIconService : IDisposable
             Visible = true
         };
         notifyIcon.DoubleClick += (_, _) => onShowMain();
+        notifyIcon.BalloonTipClicked += (_, _) =>
+        {
+            var action = balloonClick;
+            balloonClick = null;
+            action?.Invoke();
+        };
     }
 
     internal string Tooltip => notifyIcon.Text;
@@ -85,9 +92,10 @@ internal sealed class TrayIconService : IDisposable
 
     private static string WithHotkey(string label, string? key) => key == null ? label : $"{label} ({key})";
 
-    public void ShowBalloon(string title, string text)
+    public void ShowBalloon(string title, string text, Action? onClick = null)
     {
         if (disposed) return;
+        balloonClick = onClick;
         notifyIcon.ShowBalloonTip(2500, title, text, ToolTipIcon.Info);
     }
 
@@ -129,6 +137,7 @@ internal sealed class TrayIconService : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        balloonClick = null;
         notifyIcon.Visible = false;
         notifyIcon.ContextMenuStrip?.Dispose();
         notifyIcon.Dispose();

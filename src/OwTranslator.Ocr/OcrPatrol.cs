@@ -31,6 +31,7 @@ public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capt
         var capture = capturer.Capture(selection, permit.CaptureGeneration, permit.TimelineEpoch);
         if (capture.Status != CaptureStatus.Captured || capture.Frame == null)
         {
+            pipeline.Trace?.Write("captureError", new { code = capture.Status });
             return new(pipeline.TryInvalidateCaptureGeneration(permit) ? capture.Status : null, []);
         }
         var frame = capture.Frame;
@@ -46,19 +47,24 @@ public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capt
             long ocrStart = System.Diagnostics.Stopwatch.GetTimestamp();
             lines = await engines.RecognizeSelectedAsync(engine, frame, scaleOverride, permit.CancellationToken)
                 .ConfigureAwait(false);
-            pipeline.Health.RecordOcrFrame((long)System.Diagnostics.Stopwatch.GetElapsedTime(ocrStart).TotalMilliseconds);
+            long elapsedMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(ocrStart).TotalMilliseconds;
+            pipeline.Health.RecordOcrFrame(elapsedMs);
+            pipeline.Trace?.Write("recognized", new { frame.CapturedAtMs, elapsedMs, lines.Count });
         }
         catch (OcrFrameDroppedException)
         {
             pipeline.Health.RecordOcrDrop();
+            pipeline.Trace?.Write("ocrError", new { frame.CapturedAtMs, code = "dropped" });
             return new(capture.Status, pipeline.CancelOcr(permit, frame, target));
         }
         catch (OperationCanceledException) when (permit.CancellationToken.IsCancellationRequested)
         {
+            pipeline.Trace?.Write("ocrError", new { frame.CapturedAtMs, code = "cancelled" });
             return new(capture.Status, pipeline.CancelOcr(permit, frame, target));
         }
         catch (Exception error)
         {
+            pipeline.Trace?.Write("ocrError", new { frame.CapturedAtMs, code = error.GetType().Name });
             return new(capture.Status, pipeline.CancelOcr(permit, frame, target)) { Failure = error };
         }
 

@@ -87,6 +87,7 @@ public sealed record AppConfig
     public ImmutableArray<string> QuickCallouts { get; init; } = DefaultQuickCallouts;
     public bool LaunchAtStartup { get; init; }
     public bool StartMinimizedToTray { get; init; }
+    public bool CheckUpdatesOnStartup { get; init; } = true;
     public bool AutoMonitorOnGameLaunch { get; init; }
     public RectI? DemoCaptureRect { get; init; }
     public bool HasAcceptedPrivacyNotice { get; init; }

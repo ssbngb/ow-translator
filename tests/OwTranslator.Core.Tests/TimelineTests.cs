@@ -73,7 +73,7 @@ public sealed class TimelineTests
     }
 
     [Fact]
-    public void IsolatedRepeatAfterOtherChatCanBeConfirmedAgain()
+    public void IsolatedRetainedTextAfterOtherChatDoesNotBecomeNewByElapsedTime()
     {
         Observe("group up");
         Observe("group up");
@@ -81,8 +81,9 @@ public sealed class TimelineTests
         Observe("take the right stairs");
         now += 10_000;
         Assert.Empty(Observe("group up"));
-        Assert.Equal(3, Assert.Single(Observe("group up")).Message.Seq);
         Assert.Empty(Observe("group up"));
+        Assert.Empty(Observe("group up"));
+        Assert.Equal(2, consensus.Timeline.Messages.Count);
     }
 
     [Theory]
@@ -103,7 +104,7 @@ public sealed class TimelineTests
     }
 
     [Fact]
-    public void AnIsolatedRepeatFromAnOlderBlockStillConfirmsWhenItStaysAlone()
+    public void IsolatedTextFromAnOlderBlockStaysHistoricalWithoutNewOccurrenceEvidence()
     {
         Observe("group up", "wait for me");
         Observe("group up", "wait for me");
@@ -112,7 +113,8 @@ public sealed class TimelineTests
         now += 10_000;
         Assert.Empty(Observe("group up"));
         Assert.Empty(Observe("group up"));
-        Assert.Equal("group up", Assert.Single(Observe("group up")).Message.Body);
+        Assert.Empty(Observe("group up"));
+        Assert.Equal(3, consensus.Timeline.Messages.Count);
     }
 
     [Fact]
@@ -193,8 +195,9 @@ public sealed class TimelineTests
         Assert.Equal("bottom", result.Message.Body);
         Assert.Equal(100, result.Message.FirstObservedAtMs);
         Assert.Empty(consensus.CheckDeadline());
-        Assert.Empty(Observe("top", "bottom"));
-        Assert.Empty(Observe("top", "bottom"));
+        Assert.Empty(Observe("bottom"));
+        Assert.Empty(Observe("bottom"));
+        Assert.Single(consensus.Timeline.Messages);
     }
 
     private void LateConfirmationBehindPredecessor()

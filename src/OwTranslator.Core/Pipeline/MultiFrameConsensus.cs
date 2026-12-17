@@ -9,8 +9,8 @@ public sealed class MultiFrameConsensus
     private const long ConfirmationDeadlineMs = 450;
     private sealed record Restoration(long Epoch, long Generation, long Seq, string Sender, string Body, long ReadyAtMs);
     private sealed record Candidate(ParsedMessage Evidence, long FirstObservedAtMs, long CaptureGeneration, long TimelineEpoch,
-        ParsedMessage? Confirmed = null, FilterSettings? ConfirmationSettings = null, int? VisibleIndex = null,
-        long? ReplayCheckAtMs = null, long? BeforeSeq = null, long? RetryReadyAtMs = null,
+        ParsedMessage? Confirmed = null, FilterSettings? ConfirmationSettings = null,
+        long? RetryReadyAtMs = null,
         long? BlockedSince = null, string? Alternate = null)
     {
         internal EvidenceKey Key { get; } = new(Evidence.Body);
@@ -35,8 +35,41 @@ public sealed class MultiFrameConsensus
     private bool retryingExpiredFrame;
     private List<Candidate> pending = [];
     private List<Restoration> restorations = [];
-    private ParsedMessage[]? deferredObservation;
     internal bool ConfirmationExpired { get; private set; }
+    internal FieldRecording? Recording { get; set; }
+    private FieldRecording? Trace => Recording is { Active: true } trace ? trace : null;
+
+    internal sealed record RecordedCandidate(FieldRecording.RecordedRow Evidence, long FirstObservedAtMs,
+        long CaptureGeneration, long TimelineEpoch, FieldRecording.RecordedRow? Confirmed,
+        FilterSettings? ConfirmationSettings, long? RetryReadyAtMs, long? BlockedSince, string? Alternate);
+    internal sealed record RecordedRestoration(long Epoch, long Generation, long Seq, string Sender, string Body, long ReadyAtMs);
+    internal sealed record RecordingState(TimelineAligner.RecordingState Timeline, long? LastCapturedAt,
+        bool ConfirmationExpired, bool RetryingExpiredFrame, RecordedCandidate[] Pending, RecordedRestoration[] Restorations);
+    internal RecordingState ExportRecordingState()
+    {
+        lock (Timeline.SyncRoot) return new(Timeline.ExportRecordingState(), lastCapturedAt,
+            ConfirmationExpired, retryingExpiredFrame, pending.Select(c => new RecordedCandidate(
+                FieldRecording.RecordedRow.From(c.Evidence), c.FirstObservedAtMs, c.CaptureGeneration, c.TimelineEpoch,
+                c.Confirmed == null ? null : FieldRecording.RecordedRow.From(c.Confirmed),
+                c.ConfirmationSettings is { } filters ? filters with { DisplayName = null } : null,
+                c.RetryReadyAtMs, c.BlockedSince, c.Alternate)).ToArray(),
+            restorations.Select(r => new RecordedRestoration(r.Epoch, r.Generation, r.Seq, r.Sender, r.Body, r.ReadyAtMs)).ToArray());
+    }
+    internal void ImportRecordingState(RecordingState state)
+    {
+        lock (Timeline.SyncRoot)
+        {
+            Timeline.ImportRecordingState(state.Timeline);
+            lastCapturedAt = state.LastCapturedAt;
+            ConfirmationExpired = state.ConfirmationExpired;
+            retryingExpiredFrame = state.RetryingExpiredFrame;
+            pending = state.Pending.Select(c => new Candidate(c.Evidence.Restore(), c.FirstObservedAtMs,
+                c.CaptureGeneration, c.TimelineEpoch, c.Confirmed?.Restore(), c.ConfirmationSettings,
+                c.RetryReadyAtMs, c.BlockedSince, c.Alternate)).ToList();
+            restorations = state.Restorations.Select(r => new Restoration(r.Epoch, r.Generation, r.Seq,
+                r.Sender, r.Body, r.ReadyAtMs)).ToList();
+        }
+    }
 
     public MultiFrameConsensus(Func<long>? clock = null, long initialTimelineEpoch = 0, long initialCaptureGeneration = 0)
     {
@@ -81,7 +114,6 @@ public sealed class MultiFrameConsensus
             pending.Clear();
             restorations.Clear();
             ConfirmationExpired = false;
-            deferredObservation = null;
         }
     }
 
@@ -115,11 +147,14 @@ public sealed class MultiFrameConsensus
         if (inFlight != null || pending.Count == 0 && restorations.Count == 0)
             return;
         long now = clock();
+        int before = pending.Count + restorations.Count;
         if (restorations.RemoveAll(item => now - item.ReadyAtMs >= ConfirmationDeadlineMs) > 0)
             ConfirmationExpired = true;
         if (pending.RemoveAll(candidate => candidate.Confirmed == null &&
-            now - (candidate.ReplayCheckAtMs ?? candidate.RetryReadyAtMs ?? candidate.FirstObservedAtMs) >= ConfirmationDeadlineMs) > 0)
+            now - (candidate.RetryReadyAtMs ?? candidate.FirstObservedAtMs) >= ConfirmationDeadlineMs) > 0)
             ConfirmationExpired = true;
+        if (before != pending.Count + restorations.Count)
+            Trace?.Write("expired", new { count = before - pending.Count - restorations.Count });
     }
 
     public IReadOnlyList<CommitResult> CancelFrame(CaptureFrame frame, FilterSettings? settings = null)
@@ -127,6 +162,7 @@ public sealed class MultiFrameConsensus
         lock (Timeline.SyncRoot)
         {
             if (!ReferenceEquals(inFlight, frame)) return [];
+            Trace?.Write("cancel", new { frame.CapturedAtMs });
             inFlight = null;
             pending.RemoveAll(candidate => candidate.Confirmed == null);
             restorations.Clear();
@@ -148,23 +184,24 @@ public sealed class MultiFrameConsensus
             if (!ReferenceEquals(frame, inFlight) || !IsCurrent(frame))
                 return [];
             inFlight = null;
-            int known = Timeline.FindNewRows(visible, frame.CapturedAtMs, out var matches);
-            var missing = Timeline.FindMissingRows(visible, known);
+            var decisions = Timeline.AlignRows(visible);
+            bool IsNew(int index) => decisions[index].Kind == TimelineAligner.RowKind.New;
+            Dictionary<int, long>? matches = null;
+            for (int i = 0; i < decisions.Length; i++)
+                if (decisions[i] is { Kind: TimelineAligner.RowKind.Restore, MatchedSeq: long seq })
+                    (matches ??= []).Add(i, seq);
             // If slow OCR consumed the confirmation window, start the retry window
             // on return while retaining the original capture age for translation.
             long? retryReady = retryingExpiredFrame ? clock() : null;
             List<CommitResult> results = [];
             bool lost = restorations.Count > 0 && restorations.Exists(item => matches == null || !matches.ContainsValue(item.Seq));
             ConfirmRestorations(matches, visible, retryReady ?? frame.CapturedAtMs, settings, results);
-            // A restored row already owns its position, including inside a gap between anchors.
-            if (matches != null && missing != null)
-                foreach (int index in matches.Keys) missing.Remove(index);
             int previousIndex = 0;
-            int firstUnmatched = missing is { Count: > 0 } ? missing.Keys.Min() : known;
+            int firstUnmatched = 0;
             List<Candidate> next = [];
             for (int i = firstUnmatched; i < visible.Count; i++)
             {
-                if (i < known && missing?.ContainsKey(i) != true) continue;
+                if (!IsNew(i)) continue;
                 ParsedMessage row = visible[i];
                 int match = FindEvidence(row, previousIndex, visible);
                 if (match < 0) continue;
@@ -179,35 +216,25 @@ public sealed class MultiFrameConsensus
                     firstUnmatched = i + 1;
                     continue;
                 }
-                // Give a gradually returning block one more frame to reveal its second row.
-                if (visible.Count == 1 && candidate.Confirmed == null && candidate.ReplayCheckAtMs == null &&
-                    Timeline.CouldResumeOlderBlock(row))
-                {
-                    next.Add(candidate with { ReplayCheckAtMs = frame.CapturedAtMs });
-                    previousIndex = match + 1;
-                    firstUnmatched = i + 1;
-                    continue;
-                }
                 next.Add(candidate with
                 {
                     Confirmed = candidate.Confirmed ?? Confirm(row, candidate.Evidence),
-                    ConfirmationSettings = settings,
-                    VisibleIndex = i,
-                    BeforeSeq = i < known ? missing![i] : null
+                    ConfirmationSettings = settings
                 });
                 previousIndex = match + 1;
                 firstUnmatched = i + 1;
             }
             AddBetweenAnchors(pending.Count, visible.Count);
             pending = next;
-            PublishConfirmedPrefix(settings, results, out int lastPublishedEnd);
-            bool hasAnchoredNewView = results.Any(c =>
-                c.Message.Status != MessageStatus.SkippedLocal || !string.IsNullOrEmpty(c.Message.SenderName));
-            Timeline.RememberVisiblePrefix(visible, Math.Max(known, lastPublishedEnd),
-                known == 0 && hasAnchoredNewView ? results.Count : 0);
-            deferredObservation = pending.Any(c => c.Confirmed != null) ? visible.ToArray() : null;
+            PublishConfirmedPrefix(settings, results);
             activity = new(lost, pending.Count > 0 || restorations.Count > 0,
                 results.Any(c => c.Message.SenderName != null));
+            Trace?.Write("alignment", new { frame.CapturedAtMs, restorations = matches,
+                Timeline.LastObservationAmbiguous, lost, rows = visible.Select((r, index) => new {
+                    r.SenderName, r.Body, r.Channel, r.Status, r.PlayerRowAnchor,
+                    decision = decisions[index].Kind.ToString(), matchedSeq = decisions[index].MatchedSeq }).ToArray(),
+                pending = pending.Select(c => new { c.Evidence.Body, c.FirstObservedAtMs, confirmed = c.Confirmed != null }).ToArray(),
+                committed = results.Select(c => c.Message.Seq).ToArray() });
             return results;
 
             // Preserve previously confirmed rows that scrolled away while an
@@ -218,11 +245,11 @@ public sealed class MultiFrameConsensus
                 for (int j = previousIndex; j < priorEnd; j++)
                 {
                     if (pending[j].Confirmed != null)
-                        next.Add(pending[j] with { VisibleIndex = null });
+                        next.Add(pending[j]);
                     else lost = true;
                 }
                 for (int j = firstUnmatched; j < currentEnd; j++)
-                    if (j >= known || missing?.ContainsKey(j) == true)
+                    if (IsNew(j))
                         next.Add(new(visible[j], frame.CapturedAtMs, frame.CaptureGeneration, frame.TimelineEpoch,
                             RetryReadyAtMs: retryReady));
             }
@@ -255,17 +282,12 @@ public sealed class MultiFrameConsensus
     private IReadOnlyList<CommitResult> PublishDeferred(FilterSettings? settings)
     {
         List<CommitResult> results = [];
-        PublishConfirmedPrefix(settings, results, out int lastPublishedEnd);
-        if (lastPublishedEnd > 0 && deferredObservation != null)
-            Timeline.RememberVisiblePrefix(deferredObservation, lastPublishedEnd,
-                Timeline.LastObservationAmbiguous ? results.Count : 0);
-        if (pending.Count == 0) deferredObservation = null;
+        PublishConfirmedPrefix(settings, results);
         return results;
     }
 
-    private void PublishConfirmedPrefix(FilterSettings? settings, List<CommitResult> results, out int lastPublishedEnd)
+    private void PublishConfirmedPrefix(FilterSettings? settings, List<CommitResult> results)
     {
-        lastPublishedEnd = 0;
         // Only a completed or cancelled frame may retire a blocker. Never steal an in-flight confirmation.
         int blocked = pending.FindIndex(c => c.Confirmed == null);
         if (blocked >= 0)
@@ -291,8 +313,7 @@ public sealed class MultiFrameConsensus
             if (candidate.CaptureGeneration != generation || candidate.TimelineEpoch != Timeline.TimelineEpoch)
                 continue;
             results.Add(Timeline.Append(row, candidate.Evidence.Body, candidate.FirstObservedAtMs,
-                SelfEchoFilter, settings ?? candidate.ConfirmationSettings!, candidate.BeforeSeq));
-            if (candidate.VisibleIndex is int index) lastPublishedEnd = index + 1;
+                SelfEchoFilter, settings ?? candidate.ConfirmationSettings!));
         }
         pending.RemoveRange(0, count);
         if (count > 0 && restorations.Count > 0)

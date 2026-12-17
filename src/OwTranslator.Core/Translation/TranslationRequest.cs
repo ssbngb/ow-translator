@@ -37,6 +37,7 @@ public sealed record TranslationRequest(string Text, DetectedLanguage SourceLang
 {
     public DetectedLanguage PrimarySourceLang { get; init; }
     internal System.Collections.Immutable.ImmutableArray<AiContextLine> AiContext { get; init; } = [];
+    internal Action<ProviderId, string, long>? RecordAttempt { get; init; }
 }
 internal sealed record AiContextLine(string Body, long ObservedAtMs)
 {

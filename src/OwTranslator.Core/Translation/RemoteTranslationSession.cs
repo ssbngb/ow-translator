@@ -137,12 +137,20 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         ct.ThrowIfCancellationRequested();
         if (!gate.IsCurrent(original.PolicyGeneration, original.TimelineEpoch))
             throw new OperationCanceledException("Translation policy or timeline changed.");
-        if (!budget.IsOpen) return null;
+        if (!budget.IsOpen)
+        {
+            original.RecordAttempt?.Invoke(service.Id, "budget", 0);
+            return null;
+        }
         using var lane = budget.ForProvider(service.TimeoutFor(config));
         var request = protectedPhrase is null ? original : original with { Text = protectedPhrase.Text };
         if (service.Id == ProviderId.MyMemory)
         {
-            if (!MyMemoryTranslator.CanSend(original)) return null;
+            if (!MyMemoryTranslator.CanSend(original))
+            {
+                original.RecordAttempt?.Invoke(service.Id, "unsupported", 0);
+                return null;
+            }
             if (!MyMemoryTranslator.CanSend(request))
             {
                 request = original;
@@ -153,13 +161,17 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         long ticket = 0;
         if (!probe && !breaker.TryEnter(out ticket))
         {
+            original.RecordAttempt?.Invoke(service.Id, "cooldown", 0);
             Observed?.Invoke(new(service.Id, original.PolicyGeneration, ProviderOutcome.CoolingDown));
             return null;
         }
 
+        long started = original.RecordAttempt == null ? 0 : clock.GetTimestamp();
+        original.RecordAttempt?.Invoke(service.Id, "start", 0);
+        string code = "empty";
         try
         {
-            if (!lane.IsOpen) return null;
+            if (!lane.IsOpen) { code = "timeout"; return null; }
             bool countFailure = true;
             bool rejectedContent = false, networkFailure = false;
             TimeSpan? retryAfter = null;
@@ -176,6 +188,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                 {
                     // One original-text retry shares the current provider lane as well as the outer deadline.
                     // Never publish artifacts from the failed substitution as translated chat.
+                    code = "glossary_mismatch";
                     text = null;
                     if (request.Text != original.Text && lane.IsOpen)
                     {
@@ -193,6 +206,7 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                     text = null;
                     countFailure = false;
                     rejectedContent = true;
+                    code = "rejected_display_or_echo";
                 }
                 if (!string.IsNullOrWhiteSpace(text))
                 {
@@ -210,33 +224,39 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                         throw new OperationCanceledException("Translation policy or timeline changed.");
                     if (timely)
                     {
+                        code = "success";
                         Observed?.Invoke(new(service.Id, original.PolicyGeneration, ProviderOutcome.Succeeded));
                         return new(translated, service.Id);
                     }
+                    code = "timeout";
                 }
             }
-            catch (EdgeFreeTranslator.SharedPageFailure) { countFailure = false; }
+            catch (EdgeFreeTranslator.SharedPageFailure) { countFailure = false; code = "shared_page"; }
             catch (OpenAiCompatibleTranslator.RejectedContentException)
             {
+                code = "rejected";
                 countFailure = false;
                 rejectedContent = true;
             }
             catch (HttpRequestException ex)
             {
                 networkFailure = ex.StatusCode == null;
+                if (original.RecordAttempt != null) code = ex.StatusCode is { } status ? $"http_{(int)status}" : "network";
                 retryAfter = (ex as TranslationHttpException)?.RetryAfter;
                 countFailure = ex.StatusCode is null or HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout ||
                     (int)ex.StatusCode >= 500;
             }
-            catch (Exception ex) when (ex is JsonException or InvalidDataException) { }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException) { code = "invalid_response"; }
             catch (IOException)
             {
+                code = "io";
                 networkFailure = true;
             }
             catch (Exception ex) when (ex is TimeoutException || ex is OperationCanceledException &&
                 !ct.IsCancellationRequested && gate.IsCurrent(original.PolicyGeneration, original.TimelineEpoch))
             {
                 // Only the owner of a page GET or an independent POST can incur a Bing timeout.
+                code = "timeout";
                 networkFailure = countFailure = service.Id != ProviderId.EdgeFree || lane.SettleTimeout();
             }
 
@@ -250,9 +270,12 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                 !rejectedContent && breaker.IsCoolingDown ? ProviderOutcome.CoolingDown : ProviderOutcome.Failed));
             return null;
         }
+        catch (OperationCanceledException) { code = "cancelled"; throw; }
+        catch (Exception) { code = "error"; throw; }
         finally
         {
             if (!probe) breaker.Abandon(ticket);
+            original.RecordAttempt?.Invoke(service.Id, code, (long)clock.GetElapsedTime(started).TotalMilliseconds);
         }
     }
 }

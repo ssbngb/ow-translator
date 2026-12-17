@@ -38,6 +38,8 @@
                                Text="非离线模式经 HTTPS 发送获准正文或回话输入，仅显式本机回环可用 HTTP（正文内手打提及的人名如 heal Kim99 会随正文外发）。" />
                     <TextBlock Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,5,0,0"
                                Text="AI 入站默认可附带近 60 秒内最多 3 条已过滤正文，可在「翻译引擎」关闭。本局记录只保留在内存。" />
+                    <TextBlock Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,5,0,0"
+                               Text="默认每次启动向 GitHub 检查一次公开发布信息，不发送聊天、截图或密钥。此检查独立于翻译模式，可在「关于与更新」关闭。" />
                 </StackPanel>
                 <Border Style="{StaticResource FullDivider}" />
                 <StackPanel Margin="18,13,18,13">

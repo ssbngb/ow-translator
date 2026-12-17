@@ -35,7 +35,105 @@ public sealed class AppRuntimeHostTests : IDisposable
         windows = new(["ja-JP"], new Backend(limit), clock);
         host = new(store, new GlossaryStore(Path.Combine(folder, "glossary.json")), clock, game, capture, windows,
             engine, () => new(-1920, -200, 3840, 1500), nativeClipboard ?? clipboard, new Foreground(),
-            monitorBounds: () => monitors);
+            monitorBounds: () => monitors, diagnosticsDirectory: Path.Combine(folder, "diagnostics"));
+    }
+
+    [Fact]
+    public void DebugRecordingCanBeCancelledBeforeMonitoringWithoutPersistingTheSwitch()
+    {
+        Assert.False(host.DebugRecording.Enabled);
+        var before = File.ReadAllText(Path.Combine(folder, "config.json"));
+        host.SetDebugRecording(true);
+        Assert.True(host.DebugRecording.Enabled);
+        Assert.True(host.DebugRecording.Waiting);
+        string waitingDirectory = host.DebugRecording.Directory;
+        host.SetDebugRecording(true);
+        Assert.Equal(waitingDirectory, host.DebugRecording.Directory);
+        host.StopMonitoring();
+        Assert.False(host.DebugRecording.Enabled);
+        Assert.False(Directory.Exists(waitingDirectory));
+        Assert.Equal(before, File.ReadAllText(Path.Combine(folder, "config.json")));
+    }
+
+    [Fact]
+    public async Task DebugRecordingCanRestartInTheSameProcessAndEachSessionReplays()
+    {
+        host.StartMonitoring();
+        await Until(() => engine.Calls > 0);
+        var directories = new List<string>();
+        for (int i = 0; i < 2; i++)
+        {
+            host.SetDebugRecording(true);
+            await Until(() => host.DebugRecording.Started);
+            var status = host.DebugRecording;
+            directories.Add(status.Directory);
+            Assert.True(status.Enabled);
+            if (i == 0) host.SetDebugRecording(false);
+            else host.StopMonitoring();
+            Assert.False(host.DebugRecording.Enabled);
+            await Until(() => !host.DebugRecording.Saving);
+            Assert.Null(host.DebugRecording.FailureCode);
+            var output = new StringWriter();
+            Assert.True(OwTranslator.Ocr.Smoke.RecordingReplay.Run(
+                Path.Combine(status.Directory, "session.jsonl"), output) == 0, output.ToString());
+        }
+        Assert.NotEqual(directories[0], directories[1]);
+        host.Dispose();
+        Assert.True(await host.ShutdownCompletion.WaitAsync(TimeSpan.FromSeconds(4)));
+    }
+
+    [Fact]
+    public async Task ShutdownDrainsAPreviousRecordingAfterTheSwitchIsEnabledAgain()
+    {
+        using var release = new ManualResetEventSlim();
+        var encoding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recorder = new FieldRecording(Path.Combine(folder, "first"), clock, _ =>
+        {
+            encoding.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(8))) throw new TimeoutException();
+            return [1];
+        }, durationSeconds: null);
+        using var runtime = new AppRuntimeHost(store, new GlossaryStore(), clock, game, capture, windows,
+            engine, () => new(-1920, -200, 3840, 1500), clipboard, new Foreground(),
+            monitorBounds: () => monitors, recording: recorder, diagnosticsDirectory: Path.Combine(folder, "diagnostics"));
+        runtime.StartMonitoring();
+        await Until(() => engine.Calls > 0);
+        await encoding.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        try
+        {
+            runtime.SetDebugRecording(false);
+            runtime.SetDebugRecording(true);
+            runtime.Dispose();
+            Assert.False(runtime.ShutdownCompletion.IsCompleted);
+            release.Set();
+            Assert.True(await runtime.ShutdownCompletion.WaitAsync(TimeSpan.FromSeconds(4)));
+            Assert.True(recorder.Completion.IsCompletedSuccessfully);
+            Assert.Contains("\"kind\":\"end\"", File.ReadAllText(Path.Combine(folder, "first", "session.jsonl")));
+        }
+        finally { release.Set(); await recorder.Completion; }
+    }
+
+    [Fact]
+    public async Task ManualRecordingSurvivesPauseAndEndsWhenMonitoringStops()
+    {
+        var recorder = Assert.IsType<FieldRecording>(FieldRecording.FromSetting("manual", folder, clock, AppRuntimeHost.EncodePng));
+        using var runtime = new AppRuntimeHost(store, new GlossaryStore(), clock, game, capture, windows,
+            engine, () => new(-1920, -200, 3840, 1500), clipboard, new Foreground(),
+            monitorBounds: () => monitors, recording: recorder);
+        runtime.StartMonitoring();
+        await Until(() => engine.Calls > 0);
+        runtime.TogglePause();
+        clock.Advance(TimeSpan.FromMinutes(3));
+        Assert.True(recorder.Active);
+        int calls = engine.Calls;
+        runtime.TogglePause();
+        await Until(() => engine.Calls > calls);
+        runtime.StopMonitoring();
+        Assert.False(recorder.Active);
+        await recorder.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        var file = Path.Combine(folder, "session.jsonl");
+        var report = new StringWriter();
+        Assert.True(OwTranslator.Ocr.Smoke.RecordingReplay.Run(file, report) == 0, report.ToString());
     }
 
     [Fact]

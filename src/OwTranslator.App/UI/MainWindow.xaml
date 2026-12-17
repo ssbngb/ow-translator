@@ -57,6 +57,12 @@
                     <RadioButton x:Name="NavHistory" Style="{StaticResource AppleSidebarNav}" Content="本局记录"
                                  Tag="M4,4 H20 V18 H10 L5,22 V18 H4 Z M8,9 H16 M8,13 H16"
                                  Checked="Nav_Checked" />
+                    <RadioButton x:Name="NavDebug" Style="{StaticResource AppleSidebarNav}" Content="调试模式"
+                                 Tag="M9,3 H15 M10,3 V9 L4,19 Q3,21 6,21 H18 Q21,21 20,19 L14,9 V3 M7,15 H17"
+                                 Checked="Nav_Checked" />
+                    <RadioButton x:Name="NavUpdates" Style="{StaticResource AppleSidebarNav}" Content="关于与更新"
+                                 Tag="M12,3 V15 M7,10 L12,15 L17,10 M4,16 V21 H20 V16"
+                                 Checked="Nav_Checked" />
                 </StackPanel>
 
                 <!-- Sidebar Footer: 1-Click Dark / Light Theme Switcher + Hotkey Hint -->
@@ -88,8 +94,27 @@
 
         <!-- ==================== RIGHT CANVAS + FLOATING APPLE DOCK ==================== -->
         <Grid Grid.Column="1" Background="{DynamicResource BgDeepBrush}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
 
-            <Grid Margin="30,24,30,0">
+            <Border x:Name="UpdateAvailableBanner" Grid.Row="0" Visibility="Collapsed" Margin="30,18,30,0"
+                    Padding="14,10" CornerRadius="12" Background="{DynamicResource BannerInfoBgBrush}"
+                    BorderBrush="{DynamicResource BannerInfoBorderBrush}" BorderThickness="1">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="UpdateAvailableText" Grid.Column="0" TextWrapping="Wrap" VerticalAlignment="Center"
+                               Foreground="{DynamicResource BannerInfoTextBrush}" FontSize="12.5" />
+                    <Button x:Name="ViewUpdateButton" Grid.Column="1" Style="{StaticResource SecondaryButton}" Content="查看更新"
+                            Padding="12,5" Margin="12,0,0,0" Click="ViewUpdate_Click" />
+                </Grid>
+            </Border>
+
+            <Grid Grid.Row="1" Margin="30,24,30,0">
 
                 <!-- ==================== PAGE 1: LISTEN NOW / HOME ==================== -->
                 <ScrollViewer x:Name="PageDashboard" VerticalScrollBarVisibility="Auto">
@@ -762,6 +787,81 @@
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
+                <ScrollViewer x:Name="PageDebug" Visibility="Collapsed" VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="PageDebugBody" Margin="0,0,0,96">
+                        <StackPanel.RenderTransform><TranslateTransform x:Name="PageDebugSlide" Y="0" /></StackPanel.RenderTransform>
+                        <TextBlock Text="调试模式" Style="{StaticResource LargePageTitle}" />
+                        <TextBlock Text="遇到重复翻译、漏翻或翻译慢时，录下现场以便离线分析。" Style="{StaticResource MutedHint}"
+                                   TextWrapping="Wrap" Margin="0,0,0,18" />
+                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,18">
+                            <StackPanel>
+                                <CheckBox x:Name="DebugModeCheck" Style="{StaticResource SwitchCheckBox}" Content="开启调试录制"
+                                          Checked="DebugModeCheck_Changed" Unchecked="DebugModeCheck_Changed" />
+                                <TextBlock Text="即时生效，仅本次运行有效，重启后默认关闭。" Style="{StaticResource MutedHint}"
+                                           TextWrapping="Wrap" Margin="0,10,0,12" />
+                                <TextBlock x:Name="DebugRecordingStateText" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <TextBlock x:Name="DebugRecordingDetailsText" Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                                <TextBlock x:Name="DebugRecordingWarningText" Foreground="{DynamicResource BannerErrorTextBrush}"
+                                           TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed" />
+                                <TextBlock x:Name="DebugRecordingPathText" Style="{StaticResource MutedHint}"
+                                           TextWrapping="Wrap" Margin="0,10,0,10" />
+                                <Button x:Name="DebugOpenFolderButton" Style="{StaticResource SecondaryButton}" Content="打开录制文件夹"
+                                        HorizontalAlignment="Left" Click="DebugOpenFolder_Click" />
+                            </StackPanel>
+                        </Border>
+                        <TextBlock Text="使用方法" Style="{StaticResource GroupHeader}" />
+                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,18">
+                            <TextBlock x:Name="DebugUsageText" TextWrapping="Wrap" LineHeight="24"
+                                       Text="1. 关闭演示模式，确认已框选游戏聊天区域并配置好翻译服务。&#10;2. 打开上方开关并启动监控，切回游戏后，从第一帧有效游戏画面开始录制。监控中也可随时开启。&#10;3. 复现问题，可反复按 Enter 呼出聊天框，等待自然隐藏，并正常收发消息。录制没有倒计时。&#10;4. 点击底栏「停止监控」或关闭上方开关结束录制，等待状态显示保存完成。暂停监控、切出游戏或关闭主窗口到托盘后，本次录制仍保留，恢复采集时继续。退出程序或开始采集演示画面会结束录制。&#10;5. 点击「打开录制文件夹」，检查后将本次整个目录压缩分享给开发者。需要重新录制时再次打开开关，每次会新建独立目录，无需重启。" />
+                        </Border>
+                        <TextBlock Text="记录内容与隐私" Style="{StaticResource GroupHeader}" />
+                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14">
+                            <StackPanel>
+                                <TextBlock x:Name="DebugPrivacyText" TextWrapping="Wrap" LineHeight="23"
+                                           Text="录制会将选区截图、OCR 原文、玩家名、文本位置与频道，以及调度、对齐判定、翻译各阶段耗时和失败码保存到本机。监控中途开启时，还会保存此前最多 40 条已识别聊天及待确认消息，用于还原回放起点。&#10;不会记录 API 密钥、HTTP 请求体、翻译响应正文或剪贴板内容，也不会自动上传录制文件。实时翻译仍遵循当前翻译设置。&#10;文件退出后仍保留，分享前请检查隐私，用完可手动删除本次目录。" />
+                                <TextBlock Text="仅在触发 OCR 或像素变化时保存 PNG，每次最多 720 张、合计 128 MiB。达到上限后仍继续记录 JSONL，日志没有固定大小上限，请在复现完成后及时停止。录制会增加少量 CPU 和磁盘开销。"
+                                           Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,12,0,0" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+                <ScrollViewer x:Name="PageUpdates" Visibility="Collapsed" VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="PageUpdatesBody" Margin="0,0,0,96">
+                        <StackPanel.RenderTransform><TranslateTransform x:Name="PageUpdatesSlide" Y="0" /></StackPanel.RenderTransform>
+                        <TextBlock Text="关于与更新" Style="{StaticResource LargePageTitle}" />
+                        <TextBlock Text="从项目的 GitHub Releases 检查新版本。" Style="{StaticResource MutedHint}"
+                                   TextWrapping="Wrap" Margin="0,0,0,18" />
+                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,18">
+                            <StackPanel>
+                                <TextBlock Text="OW Translator" FontSize="20" FontWeight="Bold" />
+                                <TextBlock x:Name="CurrentVersionText" Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,6,0,14" />
+                                <CheckBox x:Name="AutoUpdateCheck" Style="{StaticResource SwitchCheckBox}" Content="启动时自动检查更新"
+                                          Checked="AutoUpdateCheck_Changed" Unchecked="AutoUpdateCheck_Changed" />
+                                <TextBlock Text="每次启动在后台检查一次，不阻塞监控。关闭后仍可手动检查。"
+                                           Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,10,0,16" />
+                                <TextBlock x:Name="UpdateStatusText" Text="尚未检查更新" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <TextBlock x:Name="UpdateLastCheckedText" Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,6,0,12" />
+                                <WrapPanel>
+                                    <Button x:Name="CheckUpdatesButton" Style="{StaticResource PrimaryButton}" Content="检查更新"
+                                            Click="CheckUpdates_Click" Margin="0,0,10,6" />
+                                    <Button x:Name="OpenReleaseButton" Style="{StaticResource SecondaryButton}" Content="前往 GitHub Releases"
+                                            Click="OpenRelease_Click" Margin="0,0,0,6" />
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+                        <TextBlock Text="更新说明" Style="{StaticResource GroupHeader}" />
+                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,18">
+                            <TextBlock x:Name="UpdateReleaseNotesText" Text="检查完成后，将在此显示发布说明。" TextWrapping="Wrap" LineHeight="23" />
+                        </Border>
+                        <TextBlock Text="使用说明与网络请求" Style="{StaticResource GroupHeader}" />
+                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14">
+                            <TextBlock x:Name="UpdateUsageText" TextWrapping="Wrap" LineHeight="23"
+                                       Text="发现新版本后，窗口顶部会持续提醒。程序在后台时也会发送托盘提醒，点击可查看更新。&#10;点击「前往 GitHub Release 下载」后，在浏览器下载对应便携包，退出软件后解压新版本，配置仍保存在当前 Windows 用户目录。软件不会自动下载、安装或覆盖文件。&#10;更新检查沿用「翻译引擎」中已保存的代理设置，仅向 GitHub 查询公开发布信息，不发送聊天、截图、API 密钥或录制文件。预发布程序会同时检查预发布版本，正式版仅检查正式发布。&#10;检查更新独立于翻译模式。若需完全离线，请关闭「启动时自动检查更新」并避免手动检查。检查失败时可稍后重试，也可直接打开 GitHub Releases 查看。" />
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
                 <Grid x:Name="PageHistory" Visibility="Collapsed" Margin="0,0,0,88">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -806,7 +906,7 @@
             </Grid>
 
             <!-- ==================== FLOATING AUTO-FADE TOAST (TOP-RIGHT) ==================== -->
-            <Border x:Name="FeedbackToast" VerticalAlignment="Top" HorizontalAlignment="Right" Margin="0,20,28,0"
+            <Border x:Name="FeedbackToast" Grid.Row="1" VerticalAlignment="Top" HorizontalAlignment="Right" Margin="0,20,28,0"
                     CornerRadius="11" Padding="14,9" Background="{DynamicResource BgToastBrush}" BorderBrush="{DynamicResource StrongHairlineBrush}" BorderThickness="1"
                     Visibility="Collapsed" IsHitTestVisible="False">
                 <Border.Effect>
@@ -822,7 +922,7 @@
             </Border>
 
             <!-- ==================== APPLE MUSIC FLOATING BOTTOM CONTROL DOCK ==================== -->
-            <Border VerticalAlignment="Bottom" Margin="26,0,26,18" Height="62" CornerRadius="16"
+            <Border Grid.Row="1" VerticalAlignment="Bottom" Margin="26,0,26,18" Height="62" CornerRadius="16"
                     Background="{DynamicResource BgDockBrush}" BorderBrush="{DynamicResource StrongHairlineBrush}" BorderThickness="1" Padding="16,0">
                 <Border.Effect>
                     <DropShadowEffect Color="#000000" BlurRadius="32" ShadowDepth="9" Opacity="0.28" />

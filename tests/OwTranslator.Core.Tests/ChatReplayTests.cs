@@ -63,7 +63,7 @@ public class ChatReplayTests
     }
 
     [Fact]
-    public void ScrollDoesNotHideNewRowsBeforeARepeatInTheOldBottomSlot()
+    public void UnmatchedInteriorRowBeforeAnOldBottomAnchorIsHistoricalBrowsing()
     {
         var replay = new Replay();
         var a = ("[Kim]: group up", 75, ChatChannel.Team);
@@ -74,8 +74,8 @@ public class ChatReplayTests
         Assert.Equal(2, replay.Observe(a, b).Count);
         Assert.Empty(replay.Observe(moved, intervening, b));
         var commits = replay.Observe(moved, intervening, b);
-        Assert.Equal(new[] { (3L, "take the stairs"), (4L, "we can wait") },
-            commits.Select(c => (c.Message.Seq, c.Message.Body)));
+        Assert.Empty(commits);
+        Assert.Equal(["group up", "we can wait"], replay.Consensus.Timeline.Messages.Select(m => m.Body));
     }
 
     [Fact]
@@ -440,18 +440,19 @@ public class ChatReplayTests
     [InlineData("ABC D ACD", "ABCD")]
     [InlineData("AB CD BD", "ABCD")]
     [InlineData("ABC D ACDD", "ABCDD")]
-    [InlineData("AC ABC ABC", "ACB")]
-    [InlineData("AD ABCD ABCD", "ADBC")]
-    [InlineData("AC ABCD ABCD", "ACBD")]
+    [InlineData("AC ABC ABC", "AC")]
+    [InlineData("AD ABCD ABCD", "AD")]
+    [InlineData("AC ABCD ABCD", "ACD")]
     [InlineData("ABC AC ABC", "ABC")]
     [InlineData("AB ABB", "ABB")]
     [InlineData("AB C CA CAB", "ABCAB")]
-    [InlineData("AC D ABCD ABCD", "ACDB")]
-    [InlineData("AC ABC AC ABC", "ACB")]
-    [InlineData("BAC BABC BABC", "BACB")]
-    [InlineData("AC ABBC ABBC", "ACBB")]
-    [InlineData("ABC ABBC ABBC", "ABCB")]
-    public void PartialViewsCommitEachOccurrenceOnce(string views, string expected)
+    [InlineData("AC D ABCD ABCD", "ACD")]
+    [InlineData("AC ABC AC ABC", "AC")]
+    [InlineData("BAC BABC BABC", "BAC")]
+    [InlineData("AC ABBC ABBC", "AC")]
+    [InlineData("ABC ABBC ABBC", "ABC")]
+    // Unmatched rows before the last historical anchor are browsing, including interior copies.
+    public void PartialViewsCommitOnlyNewBottomOccurrences(string views, string expected)
     {
         string[] text = ["[Alice]: group up", "[Bob]: wait for me", "[Cody]: take the stairs", "[Dan]: push now"];
         var replay = new Replay();
@@ -593,7 +594,7 @@ public class ChatReplayTests
     }
 
     [Fact]
-    public void ScrolledOffMessageCanBeRepeatedAfterAnotherLineRemainsVisible()
+    public void IsolatedRetainedTextRemainsHistoryAfterAnotherLineWasVisible()
     {
         long capturedAt = 0;
         var consensus = new MultiFrameConsensus(() => capturedAt);
@@ -616,8 +617,9 @@ public class ChatReplayTests
         Assert.Empty(Observe(second));
         capturedAt += 10_000;
         Assert.Empty(Observe(first));
-        Assert.Equal(3, Assert.Single(Observe(first)).Message.Seq);
         Assert.Empty(Observe(first));
+        Assert.Empty(Observe(first));
+        Assert.Equal(2, consensus.Timeline.Messages.Count);
     }
 
     [Fact]

@@ -5,7 +5,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <OutputType>WinExe</OutputType>
-    <Version>0.3.2-beta</Version>
+    <Version>0.3.3-beta</Version>
+    <!-- Existing releases use numeric tags, with Beta in the release title. Override for suffixed tags. -->
+    <GitHubReleaseTag Condition="'$(GitHubReleaseTag)' == ''">v$([System.Text.RegularExpressions.Regex]::Replace('$(Version)', '-.*$', ''))</GitHubReleaseTag>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <StartupObject>OwTranslator.App.Program</StartupObject>
@@ -14,6 +16,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <AssemblyMetadata Include="GitHubReleaseTag" Value="$(GitHubReleaseTag)" />
     <Resource Include="Resources\app.ico" />
   </ItemGroup>
 

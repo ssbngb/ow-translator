@@ -12,6 +12,18 @@ namespace OwTranslator.Core.Tests;
 public sealed class ConfigStoreTests
 {
     [Fact]
+    public void StartupUpdateCheckDefaultsOnForExistingConfigAndOptOutPersists()
+    {
+        using var folder = new TempConfigDirectory();
+        string path = Path.Combine(folder.Path, "config.json");
+        File.WriteAllText(path, "{}");
+        var store = new ConfigStore(path);
+        Assert.True(store.Load().CheckUpdatesOnStartup);
+        store.Save(store.Load() with { CheckUpdatesOnStartup = false });
+        Assert.False(new ConfigStore(path).Load().CheckUpdatesOnStartup);
+    }
+
+    [Fact]
     public void PreviousDefaultHotkeysMigrateOnLoadAndArePersisted()
     {
         using var folder = new TempConfigDirectory();

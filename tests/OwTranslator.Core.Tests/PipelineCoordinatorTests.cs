@@ -53,7 +53,7 @@ public sealed class PipelineCoordinatorTests : IDisposable
     }
 
     [Fact]
-    public async Task RestoredMiddleLineKeepsScreenOrderAndDoesNotChangeTheLastSpeaker()
+    public async Task HistoricalMiddleLineDoesNotEnterTranslationQueueOrHistory()
     {
         var top = new OcrLine("[Kim]: group up", new(0, 25, 180, 45), ChatChannel.Team, 1);
         var middle = new OcrLine("[Lee]: wait for me", new(0, 50, 180, 70), ChatChannel.Team, 1);
@@ -64,14 +64,14 @@ public sealed class PipelineCoordinatorTests : IDisposable
         Assert.Equal(2, original.Count);
         clock.Advance(TimeSpan.FromMilliseconds(750));
         Assert.Empty(ObserveRows([top, middle, bottom], background: 1));
-        clock.Advance(TimeSpan.FromMilliseconds(250));
-        var added = Assert.Single(ObserveRows([top, middle, bottom], background: 1));
-        for (int i = 0; i < 3; i++)
+        clock.Advance(TimeSpan.FromMilliseconds(750));
+        Assert.Empty(ObserveRows([top, middle, bottom], background: 2));
+        for (int i = 0; i < 2; i++)
             (await Next()).Reply.SetResult(new("译文", ProviderId.EdgeFree));
-        await Task.WhenAll(original.Select(c => c.Completion).Append(added.Completion));
-        Assert.Equal(["Kim", "Lee", "Zoe"], pipeline.Visible.Select(m => m.SenderName));
-        Assert.Equal(["Kim", "Lee", "Zoe"], pipeline.History.Select(e => e.Message.SenderName));
-        Assert.True(added.Commit.SuppressAutoTargetLangUpdate);
+        await Task.WhenAll(original.Select(c => c.Completion));
+        Assert.Equal(["Kim", "Zoe"], pipeline.Visible.Select(m => m.SenderName));
+        Assert.Equal(["Kim", "Zoe"], pipeline.History.Select(e => e.Message.SenderName));
+        Assert.False(translator.Calls.Reader.TryRead(out _));
     }
 
     [Theory]
@@ -111,7 +111,7 @@ public sealed class PipelineCoordinatorTests : IDisposable
     }
 
     [Fact]
-    public async Task StaticPartialOcrFindsLostMiddleCandidateEvenWhenRowCountStayedTheSame()
+    public void ReturnedMiddleCandidateBelowTwoCommittedAnchorsDoesNotTriggerBackfill()
     {
         var a = new OcrLine("[Kim]: 集合", new(0, 0, 180, 20), ChatChannel.Team, 1);
         var b = new OcrLine("[Zoe]: hold the corner", new(0, 25, 180, 45), ChatChannel.Team, 1);
@@ -120,12 +120,9 @@ public sealed class PipelineCoordinatorTests : IDisposable
         Assert.Equal("Kim", Assert.Single(After(250, 0, a, c)).Commit.Message.SenderName);
         Assert.Equal("Lee", Assert.Single(After(250, 0, a, c)).Commit.Message.SenderName);
         Assert.Empty(After(250, 0, a, b, c));
-        var recovered = Assert.Single(After(250, 0, a, b, c));
-        var call = await Next();
-        Assert.Equal("hold the corner", call.Request.Text);
-        call.Reply.SetResult(new("守住拐角", ProviderId.EdgeFree));
-        Assert.Equal(MessageStatus.Translated, (await recovered.Completion).Status);
-        Assert.Equal(["Kim", "Zoe", "Lee"], pipeline.Messages.Select(m => m.SenderName));
+        Assert.Empty(After(750, 1, a, b, c));
+        Assert.False(translator.Calls.Reader.TryRead(out _));
+        Assert.Equal(["Kim", "Lee"], pipeline.Messages.Select(m => m.SenderName));
     }
 
     [Fact]
@@ -1319,7 +1316,7 @@ public sealed class PipelineCoordinatorTests : IDisposable
     }
 
     [Fact]
-    public async Task RecoveredMiddleRowDoesNotAppendOutOfOrderToAiContext()
+    public async Task HistoricalMiddleRowDoesNotEnterAiContext()
     {
         var recordings = Channel.CreateUnbounded<JsonElement>();
         using var policy = new PolicyGate(new()
@@ -1345,7 +1342,7 @@ public sealed class PipelineCoordinatorTests : IDisposable
             new("[Alpha]: 先守高台", new(0, 0, 180, 18), ChatChannel.Team, 1),
             new("[Gamma]: 等我大招", new(0, 48, 180, 66), ChatChannel.Team, 1)
         ]);
-        // Now middle row appears between Alpha and Gamma and is recovered via BeforeSeq.
+        // A row revealed between committed anchors is historical browsing and remains uncommitted.
         await CommitFrame([
             new("[Alpha]: 先守高台", new(0, 0, 180, 18), ChatChannel.Team, 1),
             new("[Beta]: 刚才漏掉的旧话", new(0, 24, 180, 42), ChatChannel.Team, 1),

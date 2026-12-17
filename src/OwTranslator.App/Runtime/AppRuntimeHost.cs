@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.IO;
+using System.Windows.Media.Imaging;
 using static OwTranslator.App.Runtime.SettingsCommit;
 using OwTranslator.App.Overlay;
 using OwTranslator.App.Reply;
@@ -24,6 +25,7 @@ public sealed class AppRuntimeHost : IDisposable
     private readonly ConfigStore store;
     private readonly GlossaryStore glossary;
     private readonly string ocrCacheDirectory;
+    private readonly string diagnosticsDirectory;
     private readonly PolicyGate policy;
     private readonly HybridTranslator translator;
     private readonly PipelineCoordinator pipeline;
@@ -63,6 +65,8 @@ public sealed class AppRuntimeHost : IDisposable
     private string? suggestedName;
     private long viewRevision;
     internal sealed record ViewSnapshot(long Epoch, long Revision, IReadOnlyList<ChatMessage> Lines, string? SuggestedName);
+    internal void RecordOverlayUpdate(ViewSnapshot view) => pipeline.Trace?.Write("overlay", new { view.Epoch,
+        seqs = view.Lines.Select(m => m.Seq).ToArray() });
     internal ViewSnapshot View
     {
         get { lock (sync) return new(pipeline.TimelineEpoch, viewRevision, visible, suggestedName); }
@@ -86,13 +90,18 @@ public sealed class AppRuntimeHost : IDisposable
         : this(new ConfigStore(configPath), new GlossaryStore(glossaryPath ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OWTranslator", "glossary.json")),
             TimeProvider.System, new GameWindowLocator(), null, null, null, DisplayWorkAreaProvider.GetVirtualDesktopBounds,
-            monitorBounds: Win32WindowMonitor.ReadMonitors) { }
+            monitorBounds: Win32WindowMonitor.ReadMonitors,
+            recording: FieldRecording.FromSetting(Environment.GetEnvironmentVariable("OWTRANSLATOR_RECORD"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "OWTranslator", "Diagnostics", $"{DateTimeOffset.Now:yyyyMMdd-HHmmss-fff}-{Environment.ProcessId}"),
+                TimeProvider.System, EncodePng)) { }
 
     internal AppRuntimeHost(ConfigStore store, GlossaryStore glossary, TimeProvider clock, IGameWindowLocator games,
         IScreenCapturer? capturer, WindowsMediaOcrEngine? windows, IOcrEngine? oneOcr, Func<PhysicalRect> desktopBounds,
         IReplyClipboard? clipboard = null, IForegroundWindowService? foregroundService = null,
         ITranslator? replyTranslator = null, Func<bool, OneOcrWorkerClient>? createWorker = null,
-        Func<IReadOnlyList<PhysicalRect>>? monitorBounds = null)
+        Func<IReadOnlyList<PhysicalRect>>? monitorBounds = null, FieldRecording? recording = null,
+        string? diagnosticsDirectory = null)
     {
         this.store = store;
         this.glossary = glossary;
@@ -100,6 +109,8 @@ public sealed class AppRuntimeHost : IDisposable
         this.games = games;
         this.desktopBounds = desktopBounds;
         this.monitorBounds = monitorBounds;
+        this.diagnosticsDirectory = diagnosticsDirectory ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OWTranslator", "Diagnostics");
         config = store.Load();
         ValidateConfig(config);
         monitoring = new(sync, clock, TimeSpan.FromMilliseconds(50));
@@ -110,7 +121,7 @@ public sealed class AppRuntimeHost : IDisposable
         pipeline = new(policy, translator, clock, source =>
         {
             if (source != null) shutdown.Track(CancelCaptureAsync(source));
-        });
+        }) { Recording = recording };
         if (capturer == null)
         {
             var created = new BitBltScreenCapturer(new Win32WindowMonitor(), clock);
@@ -144,6 +155,31 @@ public sealed class AppRuntimeHost : IDisposable
     };
     public AppConfig Config { get { lock (sync) return config; } }
     public RuntimeStatusSnapshot Status { get { lock (sync) return BuildStatus(); } }
+    internal string DiagnosticsDirectory => diagnosticsDirectory;
+    internal FieldRecording.Snapshot DebugRecording
+    {
+        get
+        {
+            lock (sync) return pipeline.Recording?.Status ?? new(diagnosticsDirectory,
+                false, false, false, false, 0, 0, 0, false, 0, 0, 0, null);
+        }
+    }
+    internal void SetDebugRecording(bool enabled)
+    {
+        lock (sync)
+        {
+            EnsureOpen();
+            if (!enabled) { StopDebugRecording(); return; }
+            if (pipeline.Recording is { } current && current.Status.Enabled) return;
+            var previous = pipeline.Recording;
+            string directory = Path.Combine(diagnosticsDirectory,
+                $"{clock.GetLocalNow():yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}");
+            pipeline.Recording = new(directory, clock, EncodePng,
+                maxImageBytes: 128 * 1024 * 1024, durationSeconds: null);
+            if (previous != null) shutdown.Track(previous.Completion);
+        }
+    }
+    private void StopDebugRecording() => shutdown.Track(pipeline.StopRecording());
     public IReadOnlyList<ChatMessage> VisibleLines { get { lock (sync) return visible; } }
     public IReadOnlyList<TranslationHistoryEntry> History => pipeline.History;
     public SessionHealthSnapshot ReadHealthSnapshot()
@@ -230,6 +266,7 @@ public sealed class AppRuntimeHost : IDisposable
         lock (sync)
         {
             EnsureOpen();
+            StopDebugRecording();
             if (!monitoring.Running) return;
             if (!config.DemoMode && monitoredGame is { Pid: > 0 } stopped)
                 manuallyStoppedGames.Add(stopped);
@@ -359,12 +396,17 @@ public sealed class AppRuntimeHost : IDisposable
                 observationState != MonitoringState.Monitoring || block.HasValue ||
                 desktopFailureAt is long failedAt && clock.GetElapsedTime(failedAt) < DesktopRetryInterval)
             {
+                if (!manuallyPaused)
+                    pipeline.Trace?.Write("blocked", new { observationState, block, calibrating, redetecting, recalibrationReason });
                 PublishStatus();
                 return;
             }
             var engine = engines.ActiveEngine;
             if (ReferenceEquals(engine, worker) && worker.NeedsStartup && monitoring.TryAcquire(worker))
+            {
+                pipeline.Trace?.Write("warmup", new { engine.State });
                 shutdown.Track(WarmUpAsync(worker, lifetime.Token));
+            }
             else if (engine != null && engine.State == OcrEngineState.Ready && !monitoring.IsBusy(engine))
             {
                 var geometry = checkedGeometry!.Value;
@@ -379,8 +421,10 @@ public sealed class AppRuntimeHost : IDisposable
             }
             else if (engine == null || engine.State != OcrEngineState.Ready)
             {
+                pipeline.Trace?.Write("unavailable", new { engine?.State });
                 foreach (var commit in pipeline.CheckConsensusDeadline()) AcceptCommit(commit);
             }
+            else pipeline.Trace?.Write("busy", new { engine.State });
             PublishStatus();
         }
         catch (Exception e) when (e is Win32Exception or InvalidOperationException or OverflowException or IOException)
@@ -388,6 +432,17 @@ public sealed class AppRuntimeHost : IDisposable
             DeferDesktopCapture();
             PublishStatus();
         }
+    }
+
+    internal static byte[] EncodePng(CaptureFrame frame)
+    {
+        var bitmap = BitmapSource.Create(frame.Width, frame.Height, 96, 96, System.Windows.Media.PixelFormats.Bgra32,
+            null, frame.BgraData, frame.Stride);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var stream = new MemoryStream();
+        encoder.Save(stream);
+        return stream.ToArray();
     }
 
     private PhysicalRect? GetObservedRect(CaptureAnchor? anchor, GameWindowInfo? game)
@@ -512,6 +567,7 @@ public sealed class AppRuntimeHost : IDisposable
             EnsureOpen();
             if (calibrating || recalibrationReason.HasValue) return;
             manuallyPaused = !manuallyPaused;
+            pipeline.Trace?.Write("pause", new { manuallyPaused });
             pipeline.InvalidateCaptureGeneration();
             PublishStatus();
         }
@@ -926,6 +982,7 @@ public sealed class AppRuntimeHost : IDisposable
         ownedClipboard?.Dispose();
         ownedCapturer?.Dispose();
         pipeline.Dispose();
+        if (pipeline.Recording != null) shutdown.Track(pipeline.Recording.Completion);
         OcrShutdown = FinishOcrShutdownAsync(ownedWorker, cancellation);
         policy.Dispose();
         shutdown.Track(OcrShutdown);

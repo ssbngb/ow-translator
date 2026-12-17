@@ -37,6 +37,7 @@ public sealed class AdaptivePatrolScheduler
     }
 
     private readonly ConditionalWeakTable<object, EngineSlot> slots = new();
+    internal FieldRecording? Recording { get; set; }
 
     public bool CanCapture(object engine, OcrEngineState state)
     {
@@ -71,6 +72,8 @@ public sealed class AdaptivePatrolScheduler
                 slot.NextProbe = now + 150;
                 slot.LastComparison = now;
                 slot.LastSuccess = null;
+                if (Recording is { Active: true } trace)
+                    trace.Write("patrol", new { frame.CapturedAtMs, first, due = true });
             }
             else
             {
@@ -79,10 +82,12 @@ public sealed class AdaptivePatrolScheduler
 
                 long sinceOcr = now - slot.LastOcr;
                 bool needsScan = signature != slot.LastScannedSignature;
+                bool signatureChanged = needsScan, compared = false, probed = false;
                 bool compareDue = now - slot.LastComparison >= 750;
                 if (!needsScan && (compareDue || slot.PartialRetry && sinceOcr >= 250) && slot.LastSuccess is { } baseline)
                 {
                     if (compareDue) slot.LastComparison = now;
+                    compared = true;
                     needsScan = !PixelDiffDetector.SameBgr(baseline, frame);
                 }
                 if (needsScan) slot.PartialRetry = false;
@@ -90,6 +95,7 @@ public sealed class AdaptivePatrolScheduler
                 {
                     slot.NextProbe = now + 150;
                     bool bright = (hasBrightTextBand ?? HasBrightBand)(frame);
+                    probed = true;
                     // An unchanged bright band over moving scenery is one hit. Re-arm
                     // after the band disappears or polling has been idle.
                     if (bright && (!slot.BandPresent || sinceOcr >= 1500))
@@ -104,6 +110,10 @@ public sealed class AdaptivePatrolScheduler
                     || sinceOcr >= 750 && needsScan
                     || !needsScan && slot.EmptyRetryMs > 0 && sinceOcr >= slot.EmptyRetryMs
                     || confirmationExpired && sinceOcr >= 1500;
+                if (Recording is { Active: true } trace)
+                    trace.Write("patrol", new { frame.CapturedAtMs, first, due, sinceOcr, signatureChanged, compared,
+                        needsScan, probed, slot.BandPresent, slot.NextProbe, slot.BurstActivity, slot.EmptyBurstScans,
+                        hasPendingCandidate, confirmationExpired, retry, slot.PartialRetry, slot.EmptyRetryMs });
                 if (!due) return false;
                 if (needsScan)
                 {
