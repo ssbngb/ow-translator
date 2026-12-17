@@ -6,10 +6,17 @@ using OwTranslator.Core.Translation;
 
 namespace OwTranslator.Core.Pipeline;
 
-// Explicit opt-in. Never enqueue live configuration, HTTP objects, exceptions or recycled pixels.
+// Never enqueue live configuration, HTTP objects, exceptions or recycled pixels.
 internal sealed class FieldRecording(string directory, TimeProvider clock, Func<CaptureFrame, byte[]> encodePng,
-    int maxImageBytes = 64 * 1024 * 1024, int? durationSeconds = 60)
+    int maxImageBytes = 64 * 1024 * 1024, int? durationSeconds = 60, FeedbackLog? feedback = null)
 {
+    internal bool Detailed => feedback?.Detailed ?? true;
+    internal bool Legacy => feedback == null;
+    internal bool Screenshots => feedback?.Screenshots ?? true;
+    internal void SetScreenshots(bool enabled) => feedback?.SetScreenshots(enabled);
+    private long checkpointAt;
+    internal bool NeedsCheckpoint => Waiting || feedback != null && Active &&
+        (Now - checkpointAt >= 60000 || feedback.NeedsStart);
     internal static FieldRecording? FromSetting(string? setting, string directory, TimeProvider clock,
         Func<CaptureFrame, byte[]> encodePng) => setting switch
     {
@@ -48,27 +55,55 @@ internal sealed class FieldRecording(string directory, TimeProvider clock, Func<
     private string? failureCode;
     private long startedAt;
     private CaptureFrame? lastImage;
+    private long? lastSampleMs;
     private long Now => AiContextLine.NowMs(clock);
     internal Task Completion { get; private set; } = Task.CompletedTask;
     internal bool Active => started && Volatile.Read(ref stoppedAt) < 0;
     internal bool Waiting => !started && Volatile.Read(ref stoppedAt) < 0;
-    internal Snapshot Status => new(directory, Waiting || Active, Waiting, !Active && !Completion.IsCompleted,
-        started, started ? Math.Max(0, (Volatile.Read(ref stoppedAt) is >= 0 and var end ? end : Now) - startedAt) : 0,
-        Volatile.Read(ref images), Volatile.Read(ref bytes), imageLimit, Volatile.Read(ref dropped),
-        Volatile.Read(ref skippedImages), Volatile.Read(ref imageErrors), Volatile.Read(ref failureCode));
+    internal Snapshot Status
+    {
+        get
+        {
+            var stats = feedback?.Stats;
+            return new(directory, Waiting || Active, Waiting, !Active && !Completion.IsCompleted,
+                started, started ? Math.Max(0, EndMs - (stats is { Bytes: > 0 } s ? s.Start : startedAt)) : 0,
+                stats?.Images ?? Volatile.Read(ref images), stats is { } f ? f.Bytes + f.ImageBytes : Volatile.Read(ref bytes),
+                stats?.Trimmed ?? imageLimit, Volatile.Read(ref dropped), Volatile.Read(ref skippedImages),
+                Volatile.Read(ref imageErrors), Volatile.Read(ref failureCode));
+        }
+    }
+    private long EndMs => Volatile.Read(ref stoppedAt) is >= 0 and var end ? end : Now;
 
     // Start and Sample are called under the coordinator lock. No filesystem work on the patrol path.
     internal void Start(CaptureFrame frame, AppConfig config, MultiFrameConsensus.RecordingState? state = null)
+        => Checkpoint(frame.CaptureGeneration, frame.TimelineEpoch, config, state);
+
+    internal void Checkpoint(long captureGeneration, long timelineEpoch, AppConfig config,
+        MultiFrameConsensus.RecordingState? state = null)
     {
-        if (!Waiting) return;
+        if (!NeedsCheckpoint) return;
+        long ms = Now;
+        if (!queue.Writer.TryWrite((ms, "start", new { version = 1, durationSeconds, captureGeneration,
+            timelineEpoch, appVersion = feedback?.Version, os = Environment.OSVersion.VersionString,
+            runtime = Environment.Version.ToString(), localTime = clock.GetLocalNow(),
+            config.TranslationMode, config.AiTimeoutMs, config.AllowAiFallback, config.EnableAiContext,
+            config.OcrEngineMode, config.DisableDeepSeekThinking, model = SafeModel(config),
+            state = Detailed ? state : null }, null))) return;
+        checkpointAt = ms;
+        if (started) return;
         if (durationSeconds is int seconds)
             timer = clock.CreateTimer(_ => Stop(), null, TimeSpan.FromSeconds(seconds), Timeout.InfiniteTimeSpan);
-        startedAt = Now;
-        queue.Writer.TryWrite((startedAt, "start", new { version = 1, durationSeconds, frame.CaptureGeneration,
-            frame.TimelineEpoch, config.TranslationMode, config.AiTimeoutMs, config.AllowAiFallback, config.EnableAiContext, state }, null));
+        startedAt = ms;
         Completion = Task.Run(DrainAsync);
         started = true;
     }
+
+    private static string SafeModel(AppConfig config) => config.Model is
+        AppConfig.DefaultAiModel or "deepseek-chat" or "deepseek-reasoner" or "deepseek-pro" ? config.Model : "custom";
+
+    internal void Settings(AppConfig config) => Write("settings", new { config.TranslationMode,
+        config.AiTimeoutMs, config.AllowAiFallback, config.EnableAiContext, config.OcrEngineMode,
+        config.DisableDeepSeekThinking, model = SafeModel(config) });
 
     internal void Stop()
     {
@@ -80,12 +115,18 @@ internal sealed class FieldRecording(string directory, TimeProvider clock, Func<
 
     internal void Write(string kind, object data)
     {
+        if (!Detailed && kind is not ("settings" or "performance" or "begin" or "recognized" or "message"
+            or "enqueue" or "dispatch" or "provider" or "returned" or "terminal" or "translationError"
+            or "captureError" or "ocrError" or "invalidate" or "reset" or "expired" or "cancel"
+            or "overlay" or "pause" or "blocked" or "warmup" or "unavailable")) return;
         if (Active && !queue.Writer.TryWrite((Now, kind, data, null))) Interlocked.Increment(ref dropped);
     }
 
     internal void Sample(CaptureFrame frame, bool ocr)
     {
-        if (!Active) return;
+        int generation = feedback?.ImageGeneration ?? 0;
+        if (!Active || !Screenshots) return;
+        if (feedback != null && (!ocr || frame.CapturedAtMs - lastSampleMs < 500)) return;
         if (imageLimit) { if (ocr) Interlocked.Increment(ref capped); return; }
         // Compare independently of the sparse patrol signature, without feeding back into scheduling.
         var prior = lastImage;
@@ -95,14 +136,54 @@ internal sealed class FieldRecording(string directory, TimeProvider clock, Func<
         var copy = ocr ? frame : new CaptureFrame(frame.Width, frame.Height, frame.Stride, (byte[])frame.BgraData.Clone(),
             frame.CapturedAtMs, frame.CaptureGeneration, frame.TimelineEpoch);
         Interlocked.Increment(ref pendingImages);
-        if (queue.Writer.TryWrite((Now, "png", new { frame.CapturedAtMs, frame.CaptureGeneration, ocr }, copy))) lastImage = copy;
+        object data = feedback != null ? generation : new { frame.CapturedAtMs, frame.CaptureGeneration, ocr };
+        if (queue.Writer.TryWrite((Now, "png", data, copy)))
+        {
+            if (feedback != null) lastSampleMs = frame.CapturedAtMs;
+            else lastImage = copy;
+        }
         else { Interlocked.Decrement(ref pendingImages); skippedImages++; }
+    }
+
+    internal async Task<string> ExportAsync(string target)
+    {
+        if (feedback == null || !started) throw new InvalidOperationException();
+        if (Active)
+        {
+            var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                await queue.Writer.WriteAsync((Now, "flush", barrier, null)).ConfigureAwait(false);
+                await Task.WhenAny(barrier.Task, Completion).ConfigureAwait(false);
+            }
+            catch (ChannelClosedException) { await Completion.ConfigureAwait(false); }
+        }
+        else await Completion.ConfigureAwait(false);
+        return await Task.Run(() => feedback.Export(target, EndMs, Status)).ConfigureAwait(false);
     }
 
     private async Task DrainAsync()
     {
         try
         {
+            if (feedback != null)
+            {
+                await foreach (var item in queue.Reader.ReadAllAsync().ConfigureAwait(false))
+                {
+                    if (item.Data is TaskCompletionSource barrier) barrier.TrySetResult();
+                    else if (item.Image is { } frame)
+                    {
+                        try
+                        {
+                            if (Screenshots) feedback.AddImage((int)item.Data, item.Ms, $"{frame.CapturedAtMs}.png", encodePng(frame));
+                        }
+                        catch (Exception) { imageErrors++; }
+                        finally { Interlocked.Decrement(ref pendingImages); }
+                    }
+                    else feedback.Append(item.Ms, item.Kind, item.Data);
+                }
+                return;
+            }
             Directory.CreateDirectory(directory);
             using var log = new StreamWriter(Path.Combine(directory, "session.jsonl")) { AutoFlush = true };
             await foreach (var item in queue.Reader.ReadAllAsync().ConfigureAwait(false))

@@ -164,27 +164,28 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ---
 
-### 调试模式与离线回放
+### 日志与反馈
 
-**默认关闭。** 左侧侧边栏新增「调试模式」独立页面，无需设置环境变量。开关即时生效，仅本次运行有效，重启后默认关闭。页面显示等待、录制中、正在保存、保存完成或失败状态，同时显示时长、图片数量、容量及丢弃警告，可直接打开录制文件夹。
+遇到问题后，在侧栏「日志与反馈」导出一个 ZIP，点击「打开反馈文件夹」，检查内容后连同问题出现的时间和操作步骤一起反馈。导出不需要停止监控。**退出程序前请导出**，缓存仅保存在内存中。
 
-1. 进入游戏或靶场，关闭演示模式，确认已框选聊天区域并配置好翻译服务。
-2. 打开「调试模式」页面的「开启调试录制」开关，启动监控并切回游戏。录制从第一帧有效游戏画面开始，监控中也可开启。
-3. 正常聊天，反复按 Enter 呼出聊天框并等待自动隐藏，复现重复翻译、漏翻或翻译慢。
-4. 录制没有倒计时，完成后点击底栏「停止监控」或关闭调试开关，等待页面显示保存完成。暂停监控、切出游戏或关闭主窗口到托盘后，本次录制仍保留，恢复采集时继续。退出程序或开始采集演示画面会结束录制。
-5. 点击「打开录制文件夹」，检查后将本次整个目录压缩分享给开发者。重新录制时再次打开开关，每次新建独立目录，无需重启。
+- **基础日志**随游戏监控自动开启，可以关闭。包含版本、系统、游戏窗口尺寸和 DPI、资源使用量、OCR 引擎、翻译模式、DeepSeek 思考开关、队列和请求耗时、重试及错误码，不含聊天正文、玩家名或截图。导出的 `events.jsonl` 适合排查性能和请求失败。
+- **详细诊断**默认关闭。遇到重翻或漏翻，请先开启，再按 Enter 开关聊天框复现，导出详细日志。可回放的 `session.jsonl` 还包含 OCR 原文、玩家名、坐标、频道、对齐结果及时间线状态（包括开始时最多 40 条历史和待确认消息）。详细诊断期间基础日志暂停，关闭详细诊断后会开始新的基础日志。停止监控会关闭详细诊断。重新开始同类型日志会替换上一份缓存。
+- **附带聊天选区截图**需要另外勾选。仅排查画面或识别问题时需要，取消勾选会清除缓存图片。截图以采集时间命名，最多 120 张、共 8 MiB。
+- 每份日志滚动保留最近 30 分钟，最多 32 MiB。ZIP 会包含中文摘要 `summary.txt`，列出耗时、失败及待核对时间点。重复发言也可能是玩家主动重复。开关仅本次运行有效，演示模式不采集。清空缓存不会删除已导出的文件。
+- 程序不会自动上传诊断包。日志不记录 API 密钥、代理凭据、HTTP 请求体、翻译响应正文或剪贴板内容。实时翻译仍遵循当前翻译设置。
 
-调试录制会将选区截图、OCR 原文和玩家名保存在本机，退出后仍保留。中途开启时还会记录此前最多 40 条已识别聊天、待确认消息及必要的几何和时序状态，以便正确还原回放起点。开启和关闭录制不会清空聊天历史或中断翻译。录制器不自动上传文件，也不记录 API 密钥、HTTP 请求体、翻译响应正文或剪贴板内容。实时翻译仍按当前设置发送正文。分享前请检查文件，使用完可手动删除本次目录。
+高级入口 `OWTRANSLATOR_RECORD=manual`、`60` 或 `120` 仍使用传统录制，直接将详细日志和截图写入磁盘，分别手动停止或在 60、120 秒后结束。该入口不适用上述内存滚动限制。
 
-仍兼容高级环境变量入口 `OWTRANSLATOR_RECORD=manual`、`60` 或 `120`，分别表示手动停止、60 秒或 120 秒。仅通过环境变量启动的录制结束后，也可在软件内重新开启手动录制。
+#### 离线回放详细日志
 
-每次在 `%LOCALAPPDATA%\OWTranslator\Diagnostics\` 下新建一个目录。单份 `session.jsonl` 按毫秒记录调度、OCR、对齐、确认、队列、翻译服务和浮窗更新。只在触发 OCR 或相对上次取样像素有变化时采集选区 PNG，非 OCR 帧距上次取样至少 250 ms。手动和两分钟模式最多 720 张、合计 128 MiB，一分钟模式最多 360 张、合计 64 MiB。图片达到上限后，JSONL 仍会持续增长，测试完成请及时停止监控。页面会提示图片上限、写入失败或队列丢弃。录制结束并保存完成后，在仓库根目录回放最近一次录制。
+在仓库根目录运行以下命令，解压并回放最近一次导出的详细日志。解压目录也包含聊天内容，用完请自行删除。
 
 ```powershell
-$log = Get-ChildItem "$env:LOCALAPPDATA\OWTranslator\Diagnostics" -Recurse -Filter session.jsonl |
+$zip = Get-ChildItem "$env:LOCALAPPDATA\OWTranslator\Diagnostics" -Filter 'OWTranslator-detailed-*.zip' |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
-$log.FullName
-& '.\tests\OwTranslator.Ocr.Smoke\bin\Release\net10.0-windows10.0.19041.0\OwTranslator.Ocr.Smoke.exe' --replay-recording $log.FullName
+$folder = Join-Path $env:TEMP ([Guid]::NewGuid().ToString('N'))
+Expand-Archive -LiteralPath $zip.FullName -DestinationPath $folder
+& '.\tests\OwTranslator.Ocr.Smoke\bin\Release\net10.0-windows10.0.19041.0\OwTranslator.Ocr.Smoke.exe' --replay-recording (Join-Path $folder 'session.jsonl')
 ```
 
 回放使用记录的初始状态、OCR 行和时间重新运行合行、解析、对齐和多帧确认，无需联网或 PNG，也不会重新调用原生 OCR。每条 `replayed` 输出本次算法实际提交的消息。`replayedPlayers` 为本次玩家消息次数，`recordedOnly` 与 `replayOnly` 按消息身份、出现时间和顺序比较，忽略去重修复造成的序号平移。

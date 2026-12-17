@@ -164,6 +164,15 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ---
 
+## Logs and feedback
+
+Open **日志与反馈** before quitting. Export a ZIP, review its contents, and include the time and steps that triggered the issue. Nothing uploads automatically.
+
+- Basic logging starts with game monitoring. It records environment, engine settings, queue and request timing, retries and error codes. It excludes player names, chat text and screenshots.
+- For repeated or missing translations, enable detailed diagnostics before reproducing the issue. The replayable log includes OCR text, player names, geometry, channels, up to 40 earlier chat entries and pending messages. Screenshots require a separate opt-in and are limited to 120 images or 8 MiB. Turning screenshots off clears cached images.
+- Each log retains up to 30 minutes or 32 MiB in memory. The ZIP includes a Chinese summary. Stopping monitoring ends detailed collection. Starting a new log of the same type replaces the previous one. Clearing the cache leaves exported files intact. Settings reset on exit.
+- Logs exclude API keys, proxy credentials, request bodies, translation response bodies and clipboard data. The advanced OWTRANSLATOR_RECORD environment variable still enables the legacy file recorder with screenshots.
+
 ## Current Beta Verification Status
 
 The December 17 update-check implementation is included in the v0.3.3 Beta packages. The About & Updates page was checked in both themes at the minimum window size. Live API validation reached GitHub's access/rate limit, so successful responses were verified with HTTP fixtures. See the [update-check verification report](docs/superpowers/verification/2026-12-17-update-check.md) for those checks and the [packaging verification report](docs/superpowers/verification/2026-12-17-v0.3.3-packaging.md) for the final artifacts and remaining limitations.

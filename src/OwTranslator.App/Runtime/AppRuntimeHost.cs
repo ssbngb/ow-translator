@@ -67,6 +67,8 @@ public sealed class AppRuntimeHost : IDisposable
     internal sealed record ViewSnapshot(long Epoch, long Revision, IReadOnlyList<ChatMessage> Lines, string? SuggestedName);
     internal void RecordOverlayUpdate(ViewSnapshot view) => pipeline.Trace?.Write("overlay", new { view.Epoch,
         seqs = view.Lines.Select(m => m.Seq).ToArray() });
+    internal void RecordOverlayVisibility(bool visible, bool fading) =>
+        pipeline.Trace?.Write("overlay", new { visible, fading });
     internal ViewSnapshot View
     {
         get { lock (sync) return new(pipeline.TimelineEpoch, viewRevision, visible, suggestedName); }
@@ -122,6 +124,7 @@ public sealed class AppRuntimeHost : IDisposable
         {
             if (source != null) shutdown.Track(CancelCaptureAsync(source));
         }) { Recording = recording };
+        detailedLog = recording;
         if (capturer == null)
         {
             var created = new BitBltScreenCapturer(new Win32WindowMonitor(), clock);
@@ -156,29 +159,118 @@ public sealed class AppRuntimeHost : IDisposable
     public AppConfig Config { get { lock (sync) return config; } }
     public RuntimeStatusSnapshot Status { get { lock (sync) return BuildStatus(); } }
     internal string DiagnosticsDirectory => diagnosticsDirectory;
-    internal FieldRecording.Snapshot DebugRecording
+    private FieldRecording? basicLog, detailedLog;
+    private bool basicEnabled = true;
+    private long? lastSample;
+    internal bool BasicEnabled { get { lock (sync) return basicEnabled; } }
+    internal bool ScreenshotsEnabled { get { lock (sync) return detailedLog?.Screenshots == true; } }
+    internal bool LegacyRecording { get { lock (sync) return detailedLog?.Legacy == true; } }
+    private FieldRecording.Snapshot EmptyLog => new(diagnosticsDirectory,
+        false, false, false, false, 0, 0, 0, false, 0, 0, 0, null);
+    internal FieldRecording.Snapshot DebugRecording { get { lock (sync) return detailedLog?.Status ?? EmptyLog; } }
+    internal FieldRecording.Snapshot FeedbackStatus { get { lock (sync) return basicLog?.Status ?? EmptyLog; } }
+
+    private FieldRecording CreateLog(bool detailed, bool screenshots = false)
     {
-        get
-        {
-            lock (sync) return pipeline.Recording?.Status ?? new(diagnosticsDirectory,
-                false, false, false, false, 0, 0, 0, false, 0, 0, 0, null);
-        }
+        var previous = pipeline.Recording;
+        var log = new FieldRecording(Path.Combine(diagnosticsDirectory, $"{clock.GetLocalNow():yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}"),
+            clock, EncodePng, durationSeconds: null, feedback: new(detailed, screenshots, Updates.AppRelease.CurrentVersion));
+        pipeline.Recording = log;
+        lastSample = null;
+        if (previous != null) shutdown.Track(previous.Completion);
+        return log;
     }
-    internal void SetDebugRecording(bool enabled)
+
+    private void StartBasicLog()
+    {
+        if (!basicEnabled || config.DemoMode || pipeline.Recording is { Active: true } or { Waiting: true }) return;
+        basicLog = CreateLog(false);
+        basicLog.Checkpoint(pipeline.CaptureGeneration, pipeline.TimelineEpoch, config);
+    }
+
+    internal void SetBasicLogging(bool enabled)
     {
         lock (sync)
         {
             EnsureOpen();
-            if (!enabled) { StopDebugRecording(); return; }
-            if (pipeline.Recording is { } current && current.Status.Enabled) return;
-            var previous = pipeline.Recording;
-            string directory = Path.Combine(diagnosticsDirectory,
-                $"{clock.GetLocalNow():yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}");
-            pipeline.Recording = new(directory, clock, EncodePng,
-                maxImageBytes: 128 * 1024 * 1024, durationSeconds: null);
-            if (previous != null) shutdown.Track(previous.Completion);
+            basicEnabled = enabled;
+            if (!enabled && pipeline.Recording == basicLog) StopDebugRecording();
+            if (enabled && monitoring.Running) StartBasicLog();
         }
     }
+
+    internal void SetDebugRecording(bool enabled, bool screenshots = false)
+    {
+        lock (sync)
+        {
+            EnsureOpen();
+            if (!enabled)
+            {
+                if (pipeline.Recording == detailedLog) StopDebugRecording();
+                if (monitoring.Running) StartBasicLog();
+                return;
+            }
+            if (detailedLog is { } current && current.Status.Enabled) current.SetScreenshots(screenshots);
+            else detailedLog = CreateLog(true, screenshots);
+        }
+    }
+
+    internal void SetFeedbackScreenshots(bool enabled)
+    {
+        lock (sync)
+        {
+            EnsureOpen();
+            if (!enabled || detailedLog?.Status.Enabled == true) detailedLog?.SetScreenshots(enabled);
+        }
+    }
+
+    internal Task<string> ExportFeedbackAsync(bool? detailed = null)
+    {
+        lock (sync)
+        {
+            EnsureOpen();
+            var log = (detailed ?? detailedLog?.Status.Started == true) ? detailedLog : basicLog;
+            if (log == null) throw new InvalidOperationException();
+            var export = log.ExportAsync(diagnosticsDirectory);
+            shutdown.Track(export);
+            return export;
+        }
+    }
+
+    internal void ClearFeedback()
+    {
+        lock (sync)
+        {
+            EnsureOpen();
+            StopDebugRecording();
+            pipeline.Recording = basicLog = detailedLog = null;
+            if (monitoring.Running) StartBasicLog();
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint hwnd);
+
+    private void SampleDiagnostics(GameWindowInfo? game)
+    {
+        if (config.DemoMode || pipeline.Trace is not { Legacy: false } log) return;
+        if (log.NeedsCheckpoint) pipeline.CheckpointRecording();
+        if (lastSample.HasValue && clock.GetElapsedTime(lastSample.Value) < TimeSpan.FromSeconds(10)) return;
+        lastSample = clock.GetTimestamp();
+        try
+        {
+            using var process = System.Diagnostics.Process.GetCurrentProcess();
+            log.Write("performance", new { width = game?.ClientRect.Width, height = game?.ClientRect.Height,
+                dpi = game == null ? 0 : GetDpiForWindow(game.Handle), workingSet = Environment.WorkingSet,
+                cpuMs = (long)process.TotalProcessorTime.TotalMilliseconds, cores = Environment.ProcessorCount,
+                heap = GC.GetTotalMemory(false), gen2 = GC.CollectionCount(2) });
+        }
+        catch (Exception error) when (error is Win32Exception or InvalidOperationException or EntryPointNotFoundException)
+        {
+            log.Write("performance", new { code = error.GetType().Name });
+        }
+    }
+
     private void StopDebugRecording() => shutdown.Track(pipeline.StopRecording());
     public IReadOnlyList<ChatMessage> VisibleLines { get { lock (sync) return visible; } }
     public IReadOnlyList<TranslationHistoryEntry> History => pipeline.History;
@@ -250,6 +342,7 @@ public sealed class AppRuntimeHost : IDisposable
 
     private void StartMonitoringLocked(GameWindowInfo? game)
     {
+        StartBasicLog();
         monitoredGame = game?.ProcessIdentity;
         desktopFailureAt = null;
         if (captureBlock == CaptureStatus.DesktopUnavailable) captureBlock = null;
@@ -333,6 +426,7 @@ public sealed class AppRuntimeHost : IDisposable
         {
             if (!config.DemoMode) PruneStoppedGames();
             var game = config.DemoMode ? games.Find() : games.Find(candidate => !IsManuallyStopped(candidate));
+            SampleDiagnostics(game);
             if (!config.DemoMode && game != null) monitoredGame = game.ProcessIdentity;
             var currentForeground = games.GetForegroundState(game?.Handle ?? 0, replyVisible ? replyHwnd : 0);
             if (currentForeground == ForegroundState.ReplyBarForeground)
@@ -732,7 +826,11 @@ public sealed class AppRuntimeHost : IDisposable
                     if (languagesChanged) windows.SetLanguagePriority(next.OcrLanguagePriority);
                     engines.Mode = next.OcrEngineMode;
                     pipeline.SetMaxVisibleLines(next.MaxVisibleLines);
+                    bool demoChanged = config.DemoMode != next.DemoMode;
                     config = next;
+                    if (demoChanged && next.DemoMode) StopDebugRecording();
+                    else if (demoChanged && monitoring.Running) StartBasicLog();
+                    pipeline.Trace?.Settings(next);
                     if (autoMonitoringConfigured) ConfigureAutoMonitoring();
                     if (!string.IsNullOrWhiteSpace(next.Filters.DisplayName) && suggestedName != null) ClearSuggestion();
                     PublishVisible();

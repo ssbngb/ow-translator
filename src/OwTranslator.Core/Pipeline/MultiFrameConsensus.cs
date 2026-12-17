@@ -84,6 +84,7 @@ public sealed class MultiFrameConsensus
     }
 
     public TimelineAligner Timeline { get; }
+    internal bool HasFrameInFlight { get { lock (Timeline.SyncRoot) return inFlight != null; } }
     public SelfEchoFilter SelfEchoFilter { get; } = new();
     public long CaptureGeneration
     {
@@ -229,7 +230,8 @@ public sealed class MultiFrameConsensus
             PublishConfirmedPrefix(settings, results);
             activity = new(lost, pending.Count > 0 || restorations.Count > 0,
                 results.Any(c => c.Message.SenderName != null));
-            Trace?.Write("alignment", new { frame.CapturedAtMs, restorations = matches,
+            if (Trace is { Detailed: true } details)
+                details.Write("alignment", new { frame.CapturedAtMs, restorations = matches,
                 Timeline.LastObservationAmbiguous, lost, rows = visible.Select((r, index) => new {
                     r.SenderName, r.Body, r.Channel, r.Status, r.PlayerRowAnchor,
                     decision = decisions[index].Kind.ToString(), matchedSeq = decisions[index].MatchedSeq }).ToArray(),

@@ -171,6 +171,7 @@ public partial class TranslationOverlayWindow : Window
         };
 
         SourceInitialized += OnSourceInitialized;
+        IsVisibleChanged += (_, _) => { if (!previewMode) VisibilityRecorded?.Invoke(IsVisible, false); };
         DpiChanged += (_, _) => QueueReposition();
         Closed += (_, _) =>
         {
@@ -183,6 +184,7 @@ public partial class TranslationOverlayWindow : Window
 
     public bool IsUserVisible => userVisible;
     internal event Action? PlacementChanged;
+    internal event Action<bool, bool>? VisibilityRecorded;
     public bool IsSuspendedNoSpace => suspendedNoSpace;
     public bool IsPreviewMode => previewMode;
     public bool HasCaptureRect => currentCaptureRect is { Width: > 0, Height: > 0 };
@@ -521,6 +523,7 @@ public partial class TranslationOverlayWindow : Window
 
     private void AnimateOpacity(double target, int durationMs)
     {
+        if (!previewMode) VisibilityRecorded?.Invoke(IsVisible, target == 0);
         var anim = new DoubleAnimation(target, TimeSpan.FromMilliseconds(durationMs))
         {
             EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }

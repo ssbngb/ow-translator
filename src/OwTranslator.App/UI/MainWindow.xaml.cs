@@ -129,6 +129,7 @@ public partial class MainWindow : Window
         replyBarWindow = new ReplyBarWindow(host, () =>
             overlayWindow.ComputeLayout(replyHeight: width => ReplyBarWindow.HeightFor(host.Config, width)).ReplyBar);
         overlayWindow.PlacementChanged += replyBarWindow.QueueLayout;
+        overlayWindow.VisibilityRecorded += host.RecordOverlayVisibility;
 
         tray = new TrayIconService(
             onShowMain: () => QueueUi(RestoreFromTray),
@@ -330,6 +331,7 @@ public partial class MainWindow : Window
         hotkeys?.Dispose();
         tray.Dispose();
         overlayWindow.PlacementChanged -= replyBarWindow.QueueLayout;
+        overlayWindow.VisibilityRecorded -= host.RecordOverlayVisibility;
         overlayWindow.Close();
         calibration?.Close();
         replyBarWindow.CloseForExit();

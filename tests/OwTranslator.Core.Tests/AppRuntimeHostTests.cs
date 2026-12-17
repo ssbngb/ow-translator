@@ -73,6 +73,10 @@ public sealed class AppRuntimeHostTests : IDisposable
             Assert.False(host.DebugRecording.Enabled);
             await Until(() => !host.DebugRecording.Saving);
             Assert.Null(host.DebugRecording.FailureCode);
+            string archive = await host.ExportFeedbackAsync();
+            System.IO.Compression.ZipFile.ExtractToDirectory(archive, status.Directory);
+            Assert.True(File.Exists(Path.Combine(status.Directory, "summary.txt")));
+            Assert.Empty(Directory.GetFiles(status.Directory, "*.png"));
             var output = new StringWriter();
             Assert.True(OwTranslator.Ocr.Smoke.RecordingReplay.Run(
                 Path.Combine(status.Directory, "session.jsonl"), output) == 0, output.ToString());
@@ -80,6 +84,62 @@ public sealed class AppRuntimeHostTests : IDisposable
         Assert.NotEqual(directories[0], directories[1]);
         host.Dispose();
         Assert.True(await host.ShutdownCompletion.WaitAsync(TimeSpan.FromSeconds(4)));
+    }
+
+    [Fact]
+    public async Task MonitoringCollectsOnlyBasicEventsUntilConsentAndCanClearThem()
+    {
+        host.StartMonitoring();
+        await Until(() => engine.Calls > 1);
+        Assert.False(host.DebugRecording.Enabled);
+        Assert.False(Directory.Exists(host.DiagnosticsDirectory));
+        var path = await host.ExportFeedbackAsync();
+        using var zip = System.IO.Compression.ZipFile.OpenRead(path);
+        Assert.Equal(2, zip.Entries.Count);
+        using var reader = new StreamReader(zip.GetEntry("events.jsonl")!.Open());
+        string data = reader.ReadToEnd();
+        Assert.Contains("recognized", data);
+        Assert.Contains("disableDeepSeekThinking", data);
+        Assert.Contains("performance", data);
+        Assert.DoesNotContain("Kim", data);
+        Assert.DoesNotContain("hold", data);
+        Assert.DoesNotContain("senderName", data);
+        Assert.DoesNotContain("\"body\"", data);
+        host.StopMonitoring();
+        host.ClearFeedback();
+        Assert.False(host.FeedbackStatus.Started);
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    public async Task LiveDetailedExportReplaysWithoutScreenshotsAndSurvivesMonitoringRestart()
+    {
+        host.SetBasicLogging(false);
+        host.StartMonitoring();
+        await Until(() => engine.Calls > 0);
+        Assert.False(host.FeedbackStatus.Started);
+        host.SetDebugRecording(true);
+        engine.Text = "[Lee]: keep left";
+        capture.Blue = 113;
+        int calls = engine.Calls;
+        await Until(() => engine.Calls >= calls + 2);
+        string archive = await host.ExportFeedbackAsync(true);
+        string path = host.DebugRecording.Directory;
+        System.IO.Compression.ZipFile.ExtractToDirectory(archive, path);
+        string session = Path.Combine(path, "session.jsonl");
+        Assert.Contains("keep left", File.ReadAllText(session));
+        Assert.Empty(Directory.GetFiles(path, "*.png"));
+        var replay = new StringWriter();
+        Assert.True(OwTranslator.Ocr.Smoke.RecordingReplay.Run(session, replay) == 0, replay.ToString());
+        host.StopMonitoring();
+        host.SetBasicLogging(true);
+        host.StartMonitoring();
+        Assert.True(host.FeedbackStatus.Enabled);
+        using var retained = System.IO.Compression.ZipFile.OpenRead(await host.ExportFeedbackAsync(true));
+        Assert.NotNull(retained.GetEntry("session.jsonl"));
+        host.ClearFeedback();
+        Assert.False(host.DebugRecording.Started);
+        Assert.True(host.FeedbackStatus.Enabled);
     }
 
     [Fact]

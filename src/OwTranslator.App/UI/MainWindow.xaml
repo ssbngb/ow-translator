@@ -57,7 +57,7 @@
                     <RadioButton x:Name="NavHistory" Style="{StaticResource AppleSidebarNav}" Content="本局记录"
                                  Tag="M4,4 H20 V18 H10 L5,22 V18 H4 Z M8,9 H16 M8,13 H16"
                                  Checked="Nav_Checked" />
-                    <RadioButton x:Name="NavDebug" Style="{StaticResource AppleSidebarNav}" Content="调试模式"
+                    <RadioButton x:Name="NavDebug" Style="{StaticResource AppleSidebarNav}" Content="日志与反馈"
                                  Tag="M9,3 H15 M10,3 V9 L4,19 Q3,21 6,21 H18 Q21,21 20,19 L14,9 V3 M7,15 H17"
                                  Checked="Nav_Checked" />
                     <RadioButton x:Name="NavUpdates" Style="{StaticResource AppleSidebarNav}" Content="关于与更新"
@@ -791,38 +791,54 @@
                               HorizontalScrollBarVisibility="Disabled">
                     <StackPanel x:Name="PageDebugBody" Margin="0,0,0,96">
                         <StackPanel.RenderTransform><TranslateTransform x:Name="PageDebugSlide" Y="0" /></StackPanel.RenderTransform>
-                        <TextBlock Text="调试模式" Style="{StaticResource LargePageTitle}" />
-                        <TextBlock Text="遇到重复翻译、漏翻或翻译慢时，录下现场以便离线分析。" Style="{StaticResource MutedHint}"
-                                   TextWrapping="Wrap" Margin="0,0,0,18" />
-                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,18">
+                        <TextBlock Text="日志与反馈" Style="{StaticResource LargePageTitle}" />
+                        <TextBlock Text="遇到问题时，导出一个 ZIP 发给开发者。日志只保存在本机，退出前请导出。"
+                                   Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,0,0,16" />
+                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,14">
                             <StackPanel>
-                                <CheckBox x:Name="DebugModeCheck" Style="{StaticResource SwitchCheckBox}" Content="开启调试录制"
+                                <CheckBox x:Name="BasicLogCheck" Style="{StaticResource SwitchCheckBox}" Content="自动记录基础日志"
                                           Checked="DebugModeCheck_Changed" Unchecked="DebugModeCheck_Changed" />
-                                <TextBlock Text="即时生效，仅本次运行有效，重启后默认关闭。" Style="{StaticResource MutedHint}"
-                                           TextWrapping="Wrap" Margin="0,10,0,12" />
-                                <TextBlock x:Name="DebugRecordingStateText" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                <TextBlock x:Name="DebugRecordingDetailsText" Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,6,0,0" />
-                                <TextBlock x:Name="DebugRecordingWarningText" Foreground="{DynamicResource BannerErrorTextBrush}"
-                                           TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed" />
-                                <TextBlock x:Name="DebugRecordingPathText" Style="{StaticResource MutedHint}"
-                                           TextWrapping="Wrap" Margin="0,10,0,10" />
-                                <Button x:Name="DebugOpenFolderButton" Style="{StaticResource SecondaryButton}" Content="打开录制文件夹"
-                                        HorizontalAlignment="Left" Click="DebugOpenFolder_Click" />
+                                <TextBlock Text="排查卡顿、翻译慢或请求失败。不含聊天正文、玩家名和截图。" TextWrapping="Wrap"
+                                           Style="{StaticResource MutedHint}" Margin="0,6,0,8" />
+                                <TextBlock x:Name="BasicLogStateText" TextWrapping="Wrap" />
+                                <Button x:Name="BasicExportButton" Style="{StaticResource PrimaryButton}" Content="导出基础日志 ZIP"
+                                        Margin="0,10,0,0" HorizontalAlignment="Left" Click="ExportFeedback_Click" />
                             </StackPanel>
                         </Border>
+                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,14">
+                            <StackPanel>
+                                <CheckBox x:Name="DebugModeCheck" Style="{StaticResource SwitchCheckBox}" Content="详细诊断（含聊天原文和玩家名）"
+                                          Checked="DebugModeCheck_Changed" Unchecked="DebugModeCheck_Changed" />
+                                <TextBlock Text="排查重复翻译或漏翻。开启后会记录当前及最近的聊天，支持离线回放。"
+                                           Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,6,0,10" />
+                                <CheckBox x:Name="ScreenshotCheck" Style="{StaticResource SwitchCheckBox}" Content="附带聊天选区截图"
+                                          Checked="DebugModeCheck_Changed" Unchecked="DebugModeCheck_Changed" />
+                                <TextBlock Text="仅排查识别或框选问题时需要。取消勾选会移除缓存中的截图。"
+                                           Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,6,0,10" />
+                                <TextBlock x:Name="DebugRecordingStateText" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                <TextBlock x:Name="DebugRecordingDetailsText" Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                                <Button x:Name="DetailExportButton" Style="{StaticResource SecondaryButton}" Content="导出详细日志 ZIP"
+                                        Margin="0,10,0,0" HorizontalAlignment="Left" Click="ExportFeedback_Click" />
+                            </StackPanel>
+                        </Border>
+                        <TextBlock x:Name="DebugRecordingWarningText" Foreground="{DynamicResource BannerErrorTextBrush}"
+                                   TextWrapping="Wrap" Margin="0,0,0,8" Visibility="Collapsed" />
+                        <WrapPanel>
+                            <Button x:Name="DebugOpenFolderButton" Style="{StaticResource SecondaryButton}" Content="打开反馈文件夹"
+                                    Margin="0,0,8,6" Click="DebugOpenFolder_Click" />
+                            <Button x:Name="ClearFeedbackButton" Style="{StaticResource SecondaryButton}" Content="清空缓存"
+                                    Margin="0,0,0,6" Click="ClearFeedback_Click" />
+                        </WrapPanel>
+                        <TextBlock x:Name="DebugRecordingPathText" Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,4,0,14" />
                         <TextBlock Text="使用方法" Style="{StaticResource GroupHeader}" />
-                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,18">
+                        <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,14">
                             <TextBlock x:Name="DebugUsageText" TextWrapping="Wrap" LineHeight="24"
-                                       Text="1. 关闭演示模式，确认已框选游戏聊天区域并配置好翻译服务。&#10;2. 打开上方开关并启动监控，切回游戏后，从第一帧有效游戏画面开始录制。监控中也可随时开启。&#10;3. 复现问题，可反复按 Enter 呼出聊天框，等待自然隐藏，并正常收发消息。录制没有倒计时。&#10;4. 点击底栏「停止监控」或关闭上方开关结束录制，等待状态显示保存完成。暂停监控、切出游戏或关闭主窗口到托盘后，本次录制仍保留，恢复采集时继续。退出程序或开始采集演示画面会结束录制。&#10;5. 点击「打开录制文件夹」，检查后将本次整个目录压缩分享给开发者。需要重新录制时再次打开开关，每次会新建独立目录，无需重启。" />
+                                       Text="1. 在游戏模式下启动监控。需要复现重翻时，请先开启详细诊断，再按 Enter 开关聊天框。&#10;2. 出现问题后可立即导出，也可先停止监控。打开反馈文件夹，检查 ZIP 内容后再分享，并附上问题发生的时间。&#10;3. 停止监控后详细诊断会关闭，重新开启会替换上次详细日志。退出或清空缓存不会删除已导出的 ZIP。" />
                         </Border>
                         <TextBlock Text="记录内容与隐私" Style="{StaticResource GroupHeader}" />
                         <Border Style="{StaticResource InsetGroupCard}" Padding="16,14">
-                            <StackPanel>
-                                <TextBlock x:Name="DebugPrivacyText" TextWrapping="Wrap" LineHeight="23"
-                                           Text="录制会将选区截图、OCR 原文、玩家名、文本位置与频道，以及调度、对齐判定、翻译各阶段耗时和失败码保存到本机。监控中途开启时，还会保存此前最多 40 条已识别聊天及待确认消息，用于还原回放起点。&#10;不会记录 API 密钥、HTTP 请求体、翻译响应正文或剪贴板内容，也不会自动上传录制文件。实时翻译仍遵循当前翻译设置。&#10;文件退出后仍保留，分享前请检查隐私，用完可手动删除本次目录。" />
-                                <TextBlock Text="仅在触发 OCR 或像素变化时保存 PNG，每次最多 720 张、合计 128 MiB。达到上限后仍继续记录 JSONL，日志没有固定大小上限，请在复现完成后及时停止。录制会增加少量 CPU 和磁盘开销。"
-                                           Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,12,0,0" />
-                            </StackPanel>
+                            <TextBlock x:Name="DebugPrivacyText" TextWrapping="Wrap" LineHeight="23"
+                                       Text="基础日志包含运行环境、引擎设置、处理耗时和错误码。详细诊断还包含 OCR 原文、玩家名、位置、频道和时间线（含此前最多 40 条历史及待确认消息）。日志不记录 API 密钥、代理凭据、请求体、翻译响应正文或剪贴板内容，不会自动上传。&#10;开关仅本次运行有效。每份日志在内存中滚动保留最近 30 分钟，最多 32 MiB。可选截图最多 120 张，共 8 MiB。演示模式不采集。" />
                         </Border>
                     </StackPanel>
                 </ScrollViewer>

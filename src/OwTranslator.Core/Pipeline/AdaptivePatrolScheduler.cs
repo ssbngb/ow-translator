@@ -72,7 +72,7 @@ public sealed class AdaptivePatrolScheduler
                 slot.NextProbe = now + 150;
                 slot.LastComparison = now;
                 slot.LastSuccess = null;
-                if (Recording is { Active: true } trace)
+                if (Recording is { Active: true, Detailed: true } trace)
                     trace.Write("patrol", new { frame.CapturedAtMs, first, due = true });
             }
             else
@@ -110,7 +110,7 @@ public sealed class AdaptivePatrolScheduler
                     || sinceOcr >= 750 && needsScan
                     || !needsScan && slot.EmptyRetryMs > 0 && sinceOcr >= slot.EmptyRetryMs
                     || confirmationExpired && sinceOcr >= 1500;
-                if (Recording is { Active: true } trace)
+                if (Recording is { Active: true, Detailed: true } trace)
                     trace.Write("patrol", new { frame.CapturedAtMs, first, due, sinceOcr, signatureChanged, compared,
                         needsScan, probed, slot.BandPresent, slot.NextProbe, slot.BurstActivity, slot.EmptyBurstScans,
                         hasPendingCandidate, confirmationExpired, retry, slot.PartialRetry, slot.EmptyRetryMs });

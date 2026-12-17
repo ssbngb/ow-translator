@@ -1,0 +1,142 @@
+using System.IO.Compression;
+using OwTranslator.Core.Models;
+using OwTranslator.Core.Pipeline;
+using OwTranslator.Ocr.Smoke;
+using Xunit;
+
+namespace OwTranslator.Core.Tests;
+
+public sealed class FeedbackLogTests : IDisposable
+{
+    private readonly string folder = Directory.CreateTempSubdirectory().FullName;
+    private readonly ManualTimeProvider clock = new();
+    public void Dispose() => Directory.Delete(folder, true);
+
+    private static string Read(ZipArchive zip, string entry)
+    {
+        using var reader = new StreamReader(zip.GetEntry(entry)!.Open());
+        return reader.ReadToEnd();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExportNeverIncludesCredentialsOrUnrequestedImages(bool detailed)
+    {
+        int calls = 0;
+        var log = new FieldRecording(folder, clock, _ => { calls++; return [1]; }, durationSeconds: null,
+            feedback: new(detailed, !detailed, "test"));
+        var cfg = new AppConfig { Model = "secret", ApiKey = "secret", ApiBaseUrl = "https://example.com/secret",
+            Proxy = new(ProxyMode.Http, new Uri("http://secret:secret@localhost")),
+            Filters = new() { DisplayName = "secret" } };
+        log.Checkpoint(0, 0, cfg);
+        log.Settings(cfg);
+        log.Write("ocr", new { text = "knownChat" });
+        log.Write("alignment", new { body = "knownChat" });
+        log.Write("commit", new { senderName = "knownChat", body = "a" });
+        log.Sample(new(1, 1, 4, new byte[4], 0, 0, 0), true);
+        log.Stop();
+        using var zip = ZipFile.OpenRead(await log.ExportAsync(folder));
+        Assert.Equal(0, calls);
+        Assert.Equal(2, zip.Entries.Count);
+        string data = Read(zip, detailed ? "session.jsonl" : "events.jsonl");
+        Assert.DoesNotContain("secret", data);
+        Assert.Equal(detailed, data.Contains("knownChat"));
+        Assert.DoesNotContain("knownChat", Read(zip, "summary.txt"));
+    }
+
+    [Fact]
+    public async Task ScreenshotConsentIsRevocableAndImagesRollIndependently()
+    {
+        var log = new FieldRecording(folder, clock, _ => [1, 2], durationSeconds: null,
+            feedback: new(true, false, "test", imageLimit: 3));
+        log.Checkpoint(1, 1, new());
+        log.SetScreenshots(true);
+        for (int i = 1; i <= 2; i++) log.Sample(new(1, 1, 4, new byte[4], i * 1000, 1, 1), true);
+        using var first = ZipFile.OpenRead(await log.ExportAsync(folder));
+        Assert.NotNull(first.GetEntry("2000.png"));
+        Assert.Null(first.GetEntry("1000.png"));
+        log.SetScreenshots(false);
+        log.Stop();
+        using var second = ZipFile.OpenRead(await log.ExportAsync(folder));
+        Assert.Equal(2, second.Entries.Count);
+        Assert.Equal(0, log.Status.Images);
+    }
+
+    [Fact]
+    public void ReEnablingScreenshotsCannotRestoreFramesQueuedBeforeRevocation()
+    {
+        var log = new FeedbackLog(true, true, "test");
+        log.Append(0, "start", new { });
+        int old = log.ImageGeneration;
+        log.SetScreenshots(false);
+        log.SetScreenshots(true);
+        log.AddImage(old, 1, "1.png", [1]);
+        Assert.Equal(0, log.Stats.Images);
+        log.AddImage(log.ImageGeneration, 2, "2.png", [2]);
+        Assert.Equal(1, log.Stats.Images);
+    }
+
+    [Fact]
+    public async Task TimeWindowExportsOneReplayableStartAndCanRetryAfterIoError()
+    {
+        var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
+            feedback: new(true, false, "test"));
+        for (int minute = 0; minute <= 31; minute++)
+        {
+            log.Checkpoint(1, 1, new(), new MultiFrameConsensus(() => 0, 1, 1).ExportRecordingState());
+            log.Write("recognized", new { elapsedMs = minute });
+            clock.Advance(TimeSpan.FromMinutes(1));
+        }
+        log.Stop();
+        var file = Path.Combine(folder, "file");
+        File.WriteAllText(file, "");
+        await Assert.ThrowsAnyAsync<IOException>(() => log.ExportAsync(file));
+        var path = await log.ExportAsync(folder);
+        ZipFile.ExtractToDirectory(path, folder);
+        var session = Path.Combine(folder, "session.jsonl");
+        string[] lines = File.ReadAllLines(session);
+        Assert.Single(lines, line => line.Contains("\"kind\":\"start\""));
+        Assert.Contains("\"ms\":120000", lines[0]);
+        Assert.True(log.Status.ImageLimit);
+        var output = new StringWriter();
+        Assert.True(RecordingReplay.Run(session, output) == 0, output.ToString());
+    }
+
+    [Fact]
+    public void CapacityRemovesWholeIntervalsAndRecoversAfterOversizedRecord()
+    {
+        var log = new FeedbackLog(true, false, "test", limit: 400);
+        log.Append(0, "start", new { });
+        log.Append(1, "ocr", new { text = new string('a', 200) });
+        log.Append(2, "start", new { });
+        log.Append(3, "ocr", new { text = new string('b', 200) });
+        Assert.Equal(2, log.Stats.Start);
+        log.Append(4, "ocr", new { text = new string('c', 500) });
+        Assert.True(log.NeedsStart);
+        log.Append(5, "start", new { });
+        Assert.False(log.NeedsStart);
+        Assert.Equal(5, log.Stats.Start);
+    }
+
+    [Fact]
+    public async Task SummaryFlagsPossibleRepeatsWithoutExposingTheMessage()
+    {
+        var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
+            feedback: new(true, false, "test"));
+        log.Checkpoint(1, 1, new());
+        for (int i = 0; i < 2; i++)
+            log.Write("commit", new { timelineEpoch = 1, senderName = "example", body = "a" });
+        log.Write("enqueue", new { count = 3 });
+        log.Write("provider", new { code = "rejected_retry_without_context" });
+        log.Write("terminal", new { status = MessageStatus.Translated, totalMs = 420 });
+        log.Stop();
+        using var zip = ZipFile.OpenRead(await log.ExportAsync(folder));
+        string summary = Read(zip, "summary.txt");
+        Assert.Contains("请核对是否重翻", summary);
+        Assert.Contains("单字符", summary);
+        Assert.Contains("420 ms", summary);
+        Assert.Contains("重试 1 次", summary);
+        Assert.DoesNotContain("example", summary);
+    }
+}

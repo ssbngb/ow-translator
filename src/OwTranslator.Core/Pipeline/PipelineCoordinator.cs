@@ -93,6 +93,15 @@ public sealed class PipelineCoordinator : IDisposable
         }
     }
     internal FieldRecording? Trace => Recording is { Active: true } trace ? trace : null;
+    internal void CheckpointRecording()
+    {
+        lock (sync)
+        {
+            if (Trace is not { NeedsCheckpoint: true } log || log.Detailed && consensus.HasFrameInFlight) return;
+            log.Checkpoint(CaptureGeneration, TimelineEpoch, gate.Snapshot.Config,
+                log.Detailed ? consensus.ExportRecordingState() : null);
+        }
+    }
     internal Task StopRecording()
     {
         lock (sync)
@@ -164,7 +173,7 @@ public sealed class PipelineCoordinator : IDisposable
                 frame.CaptureGeneration != CaptureGeneration || frame.TimelineEpoch != TimelineEpoch ||
                 !patrol.CanCapture(permit.Engine, state)) return false;
             if (permit.DemoMode) Trace?.Stop();
-            else if (Recording is { Waiting: true } recording)
+            else if (Recording is { Detailed: true, NeedsCheckpoint: true } recording && !consensus.HasFrameInFlight)
                 recording.Start(frame, gate.Snapshot.Config, consensus.ExportRecordingState());
             if (!patrol.TryBegin(permit.Engine, frame, consensus.HasPendingCandidates, hasBrightTextBand,
                     consensus.ConfirmationExpired))
@@ -213,7 +222,7 @@ public sealed class PipelineCoordinator : IDisposable
         try
         {
             var mode = permit.DemoMode ? ChatParseMode.Demo : ChatParseMode.Game;
-            if (Trace != null)
+            if (Trace is { Detailed: true })
             {
                 recorded = lines.ToArray();
                 lines = recorded;
@@ -242,7 +251,8 @@ public sealed class PipelineCoordinator : IDisposable
             }
             bool empty = visible.Length == 0;
             if (!patrol.Finish(permit.Engine, frame, out var previous, empty: empty)) return [];
-            if (recorded != null) Trace?.Write("ocr", new { frame.CapturedAtMs, filters = filters with { DisplayName = null },
+            if (recorded != null && Trace is { Detailed: true } details)
+                details.Write("ocr", new { frame.CapturedAtMs, filters = filters with { DisplayName = null },
                 lines = recorded.Select(l => new FieldRecording.Line(l.Text, l.BBox, l.Channel, l.ChannelConfidence,
                     l.InkBox, l.InconclusiveColorSample, l.NativeGeometry)).ToArray() });
             var commits = consensus.CompleteFrame(frame, visible, filters, out var activity);
@@ -339,8 +349,12 @@ public sealed class PipelineCoordinator : IDisposable
         foreach (var commit in commits)
         {
             var message = commit.Message;
-            Trace?.Write("commit", new { message.TimelineEpoch, message.Seq, message.SenderName, message.Body,
-                message.Channel, message.FirstObservedAtMs, message.Status, message.MayTranslateRemotely,
+            if (Trace is { Detailed: true } details)
+                details.Write("commit", new { message.TimelineEpoch, message.Seq, message.SenderName, message.Body,
+                    message.Channel, message.FirstObservedAtMs, message.Status, message.MayTranslateRemotely,
+                    confirmationMs = NowMs - message.FirstObservedAtMs, policy.Config.TranslationMode });
+            else Trace?.Write("message", new { message.TimelineEpoch, message.Seq, player = message.SenderName != null,
+                length = message.Body.Length, message.Channel, message.Status, message.MayTranslateRemotely,
                 confirmationMs = NowMs - message.FirstObservedAtMs, policy.Config.TranslationMode });
             long remaining = RemainingMs(message, maxAgeMs);
             if (message.Status == MessageStatus.Pending && message.MayTranslateRemotely && remaining <= 0)

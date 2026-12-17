@@ -281,12 +281,22 @@ public sealed class WindowInteractionTests
     private static void CheckDebugPage(MainWindow main, AppRuntimeHost host)
     {
         var nav = Assert.IsType<RadioButton>(main.FindName("NavDebug"));
+        Assert.Equal("日志与反馈", nav.Content);
         nav.IsChecked = true;
         Assert.Equal(Visibility.Visible, Assert.IsType<ScrollViewer>(main.FindName("PageDebug")).Visibility);
         Assert.Equal(Visibility.Collapsed, main.PageDashboard.Visibility);
         var toggle = Assert.IsType<CheckBox>(main.FindName("DebugModeCheck"));
+        Assert.True(main.BasicLogCheck.IsChecked);
+        Assert.False(main.ScreenshotCheck.IsEnabled);
+        Assert.False(main.DetailExportButton.IsEnabled);
         Assert.False(toggle.IsChecked);
         toggle.IsChecked = true;
+        Assert.True(main.ScreenshotCheck.IsEnabled);
+        Assert.False(main.ScreenshotCheck.IsChecked);
+        main.ScreenshotCheck.IsChecked = true;
+        Assert.True(host.ScreenshotsEnabled);
+        main.ScreenshotCheck.IsChecked = false;
+        Assert.False(host.ScreenshotsEnabled);
         Assert.Contains("等待", Assert.IsType<TextBlock>(main.FindName("DebugRecordingStateText")).Text);
         toggle.IsChecked = false;
         Assert.Contains("关闭", Assert.IsType<TextBlock>(main.FindName("DebugRecordingStateText")).Text);
