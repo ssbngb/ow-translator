@@ -7,24 +7,119 @@ namespace OwTranslator.Core.Tests;
 public sealed class RapidOcrOptimizationTests
 {
     [Fact]
-    public void KoreanShortBodyMaskRejectsFullSizeDateAndSeparatesSmallGlyphsFromName()
+    public void DetDimensionsScaleToMaxSideAndAlignToMultiplesOf32()
     {
-        var frame = new CaptureFrame(120, 32, 480, new byte[480 * 32], 0, 0, 0);
-        void Draw(int x, int y, int width, int height)
+        Assert.Equal((640, 192), RapidImageOps.ComputeDetDimensions(600, 180, 640));
+        Assert.Equal((640, 448), RapidImageOps.ComputeDetDimensions(600, 432, 640));
+        Assert.Equal((640, 352), RapidImageOps.ComputeDetDimensions(1280, 720, 640));
+        Assert.Equal((32, 32), RapidImageOps.ComputeDetDimensions(10, 10, 640));
+    }
+
+    [Fact]
+    public void CropResizeToNchwNormalizesBgrChannelsAndZeroPadsBatchTail()
+    {
+        // 4x2 BGRA image where right half (x=2..3) is solid B=255, G=127.5(~128), R=0.
+        var bgra = new byte[4 * 2 * 4];
+        for (int y = 0; y < 2; y++)
+        for (int x = 2; x < 4; x++)
         {
-            for (int row = y; row < y + height; row++)
-                frame.BgraData.AsSpan(row * frame.Stride + x * 4, width * 4).Fill(255);
+            int p = y * 16 + x * 4;
+            bgra[p] = 255; bgra[p + 1] = 128; bgra[p + 2] = 0; bgra[p + 3] = 255;
         }
-        Draw(55, 8, 3, 16);
-        Draw(70, 12, 16, 2);
-        Draw(84, 12, 2, 8);
-        Draw(94, 12, 14, 8);
-        var box = new RectD(0, 0, 116, 32);
-        using var mask = RapidJamoCrop.TryCreate(frame, box, "[Fox]:1日");
-        Assert.NotNull(mask);
-        Assert.Null(RapidJamoCrop.TryCreate(frame, box, "[Fox]:12"));
-        Draw(94, 6, 14, 20);
-        Assert.Null(RapidJamoCrop.TryCreate(frame, box, "[Fox]:1日"));
+        float[] nchw = new float[3 * 2 * 4]; // dstH=2, batchW=4, valid dstW=2
+        Array.Fill(nchw, 99f);
+        RapidImageOps.CropResizeToNchw(bgra, 4, 2, 16, 2, 0, 4, 2, 2, 2, nchw,
+            [127.5f, 127.5f, 127.5f], [1f / 127.5f, 1f / 127.5f, 1f / 127.5f], batchWidth: 4);
+        int plane = 2 * 4;
+        Assert.Equal(1.0f, nchw[0], 3);                    // B channel valid pixel
+        Assert.Equal((128f - 127.5f) / 127.5f, nchw[plane], 3); // G channel valid pixel
+        Assert.Equal(-1.0f, nchw[2 * plane], 3);           // R channel valid pixel
+        Assert.Equal(0f, nchw[2], 5);                      // right-padded column is 0
+        Assert.Equal(0f, nchw[plane + 3], 5);              // right-padded column is 0
+    }
+
+    [Fact]
+    public void DbNetExtractBoxesFindsUnclippedHorizontalRowsAndDropsWeakNoise()
+    {
+        const int w = 64, h = 32;
+        float[] map = new float[w * h];
+        // Strong text blob at x=8..40, y=6..14
+        for (int y = 6; y < 14; y++)
+        for (int x = 8; x < 40; x++) map[y * w + x] = 0.85f;
+        // Weak noise blob at x=4..12, y=22..26 (above boxThresh 0.28, below boxScoreThresh 0.45)
+        for (int y = 22; y < 26; y++)
+        for (int x = 4; x < 12; x++) map[y * w + x] = 0.35f;
+
+        var boxes = RapidBoxDetector.ExtractBoxes(map, w, h, origW: 128, origH: 64,
+            boxThresh: 0.28f, boxScoreThresh: 0.45f, unclipRatio: 1.4f);
+        var box = Assert.Single(boxes);
+        Assert.True(box.Left < 16 && box.Right > 80, $"Expected unclipped horizontal span, got {box}");
+        Assert.True(box.Top < 12 && box.Bottom > 28, $"Expected unclipped vertical span, got {box}");
+    }
+
+    [Fact]
+    public void MergeAndExtendChatBoxesReattachesSplitFragmentsAndTrailingChannelInk()
+    {
+        var frame = new CaptureFrame(220, 40, 220 * 4, new byte[220 * 40 * 4], 0, 0, 0);
+        void PaintTeam(int x0, int y0, int x1, int y1)
+        {
+            for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++)
+            {
+                int p = y * frame.Stride + x * 4;
+                frame.BgraData[p] = 255; frame.BgraData[p + 1] = 197; frame.BgraData[p + 2] = 84; frame.BgraData[p + 3] = 255;
+            }
+        }
+        PaintTeam(10, 10, 80, 28);   // Prefix "[Fox]:"
+        PaintTeam(92, 16, 118, 26);  // Short trailing Korean jamo "ㄲㅂ" missed by DBNet
+        PaintTeam(195, 10, 215, 28); // Distant unrelated HUD indicator (gap > 1.15 * h)
+
+        var merged = RapidBoxDetector.MergeAndExtendChatBoxes(
+            [new RectD(8, 8, 50, 30), new RectD(54, 9, 82, 30)], frame);
+        var box = Assert.Single(merged);
+        Assert.True(box.Right >= 118 && box.Right < 160, $"Expected trailing jamo included without distant HUD, got {box}");
+    }
+
+    [Fact]
+    public void CtcDecodeTracksTokenStepsAndLocatesPrefixColon()
+    {
+        string[] alphabet = ["", "[", "小", "队", "长", "]", ":", "1", "日"];
+        // Timesteps: 0='[', 1='小', 2='队', 3='长', 4=']', 5=':', 6=blank, 7='1', 8='日', 9=blank
+        int classes = alphabet.Length;
+        float[] probs = new float[10 * classes];
+        void Put(int t, int idx, float score) => probs[t * classes + idx] = score;
+        Put(0, 1, .99f); Put(1, 2, .99f); Put(2, 3, .99f); Put(3, 4, .99f);
+        Put(4, 5, .99f); Put(5, 6, .98f); Put(6, 0, .99f); Put(7, 7, .62f);
+        Put(8, 8, .58f); Put(9, 0, .99f);
+
+        var decoded = RapidLineReader.DecodeDetailed(probs, classes, alphabet);
+        Assert.Equal("[小队长]:1日", decoded.Text);
+        Assert.Equal(10, decoded.Steps);
+        Assert.True(decoded.TryFindPrefixColon(out string prefix, out string body, out float prefixScore, out float bodyScore, out double bodyStartFraction));
+        Assert.Equal("[小队长]:", prefix);
+        Assert.Equal("1日", body);
+        Assert.True(prefixScore > .98f);
+        Assert.InRange(bodyScore, .59f, .61f);
+        Assert.InRange(bodyStartFraction, .55, .70);
+    }
+
+    [Fact]
+    public void BodySliceRoutingKeepsChinesePrefixAndReplacesLowConfidenceOrJamoBody()
+    {
+        var general = new RapidDecodedLine("[小队长]:1日", .91f, 10,
+            [new("[", .99f, 0, 0), new("小", .99f, 1, 1), new("队", .99f, 2, 2), new("长", .99f, 3, 3),
+             new("]", .99f, 4, 4), new(":", .98f, 5, 5), new("1", .62f, 7, 7), new("日", .58f, 8, 8)]);
+        Assert.True(RapidChatRecognizer.ShouldRecheckBodyKorean(general, out string prefix, out _, out double frac));
+        Assert.Equal("[小队长]:", prefix);
+        Assert.InRange(frac, .55, .70);
+        var merged = RapidChatRecognizer.CombinePrefixAndKoreanBody(general, prefix, "1日", .60f, ("ㄲㅂ", .92f));
+        Assert.Equal("[小队长]:ㄲㅂ", merged.Text);
+
+        var cleanChinese = new RapidDecodedLine("[小队长]:请保护队友", .98f, 12,
+            [new("[", .99f, 0, 0), new("小", .99f, 1, 1), new("队", .99f, 2, 2), new("长", .99f, 3, 3),
+             new("]", .99f, 4, 4), new(":", .99f, 5, 5), new("请", .99f, 6, 6), new("保", .99f, 7, 7),
+             new("护", .99f, 8, 8), new("队", .99f, 9, 9), new("友", .99f, 10, 10)]);
+        Assert.False(RapidChatRecognizer.ShouldRecheckBodyKorean(cleanChinese, out _, out _, out _));
     }
 
     [Fact]
@@ -150,5 +245,137 @@ public sealed class RapidOcrOptimizationTests
         var reset = Frame(600, 35, 2);
         cache.Begin(reset, 30, 24);
         Assert.False(cache.CanSkipEmpty(reset));
+    }
+
+    [Fact]
+    public void ForegroundInkCacheReusesScrolledChannelRowAcrossBrightMovingBackdropAndRejectsChangedText()
+    {
+        var cache = new RapidFrameCache();
+        CaptureFrame RenderColoredRow(long time, int rowY, byte bgLum, bool alternateText)
+        {
+            const int w = 160, h = 80, stride = w * 4;
+            var data = new byte[stride * h];
+            for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int p = y * stride + x * 4;
+                data[p] = bgLum; data[p + 1] = bgLum; data[p + 2] = bgLum; data[p + 3] = 255;
+            }
+            void PaintTeam(int x0, int y0, int x1, int y1)
+            {
+                for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++)
+                {
+                    int p = y * stride + x * 4;
+                    data[p] = 255; data[p + 1] = 197; data[p + 2] = 84; data[p + 3] = 255;
+                }
+            }
+            // Draw "[Fox]: push now" vs "[Fox]: fall back" foreground ink blocks.
+            PaintTeam(12, rowY + 4, 48, rowY + 14);
+            if (!alternateText)
+            {
+                PaintTeam(56, rowY + 4, 72, rowY + 14);
+                PaintTeam(80, rowY + 6, 110, rowY + 14);
+            }
+            else
+            {
+                PaintTeam(56, rowY + 2, 64, rowY + 16);
+                PaintTeam(72, rowY + 4, 96, rowY + 10);
+                PaintTeam(102, rowY + 8, 128, rowY + 16);
+            }
+            return new CaptureFrame(w, h, stride, data, time, 1, 0);
+        }
+
+        var first = RenderColoredRow(0, rowY: 44, bgLum: 30, alternateText: false);
+        var firstBox = new RectD(8, 40, 120, 62);
+        cache.Begin(first, 240, 120);
+        cache.Save(first, [new("[Fox]: push now", firstBox)]);
+
+        // Scrolled up 32px AND backdrop jumped from dark (30) to bright sunlit sky (195) AND detector box jittered by 2px!
+        var scrolled = RenderColoredRow(350, rowY: 12, bgLum: 195, alternateText: false);
+        var scrolledBox = new RectD(6, 9, 123, 32);
+        Assert.Null(cache.Begin(scrolled, 240, 120));
+        Assert.Equal("[Fox]: push now", cache.FindText(scrolled, scrolledBox));
+
+        // Different text at same scrolled position must MISS.
+        var different = RenderColoredRow(700, rowY: 12, bgLum: 195, alternateText: true);
+        Assert.Null(cache.Begin(different, 240, 120));
+        Assert.Null(cache.FindText(different, new RectD(6, 9, 134, 32)));
+
+        // Still reused at 1100ms (no synchronized 1s thundering-herd spike on colored chat rows).
+        var stillFresh = RenderColoredRow(1100, rowY: 12, bgLum: 195, alternateText: false);
+        Assert.Null(cache.Begin(stillFresh, 240, 120));
+        Assert.Equal("[Fox]: push now", cache.FindText(stillFresh, scrolledBox));
+
+        // After the 3500ms per-row refresh TTL, staggered refresh forces a fresh recheck.
+        var expired = RenderColoredRow(3600, rowY: 12, bgLum: 195, alternateText: false);
+        Assert.Null(cache.Begin(expired, 240, 120));
+        Assert.Null(cache.FindText(expired, scrolledBox));
+    }
+
+    [Fact]
+    public void MatchBoxesDeterministicallyRefreshesOldestExpiredRowFirst()
+    {
+        var cache = new RapidFrameCache();
+        CaptureFrame RenderTwoRows(long time, byte bgLum)
+        {
+            const int w = 160, h = 80, stride = w * 4;
+            var data = new byte[stride * h];
+            for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int p = y * stride + x * 4;
+                data[p] = bgLum; data[p + 1] = bgLum; data[p + 2] = bgLum; data[p + 3] = 255;
+            }
+            void PaintTeam(int x0, int y0, int x1, int y1)
+            {
+                for (int y = y0; y < y1; y++)
+                for (int x = x0; x < x1; x++)
+                {
+                    int p = y * stride + x * 4;
+                    data[p] = 255; data[p + 1] = 197; data[p + 2] = 84; data[p + 3] = 255;
+                }
+            }
+            // Row 0: top row
+            PaintTeam(12, 10, 48, 20);
+            PaintTeam(56, 10, 110, 20);
+            // Row 1: bottom row (distinct shape)
+            PaintTeam(12, 46, 48, 56);
+            PaintTeam(56, 44, 72, 58);
+            PaintTeam(80, 46, 122, 56);
+            return new CaptureFrame(w, h, stride, data, time, 1, 0);
+        }
+
+        var box0 = new RectD(8, 6, 118, 26);
+        var box1 = new RectD(8, 40, 130, 62);
+        var initial = RenderTwoRows(500, bgLum: 30);
+        cache.Begin(initial, 240, 120);
+        // Row 0 was verified more recently (t=500) than Row 1 (t=0).
+        cache.Save(initial,
+            [new("[Fox]: push now", box0), new("[Hanzo]: fall back", box1)],
+            verifiedAtMs: [500, 0]);
+
+        // At t=4100 over a moved bright backdrop, both rows have passed the 3500ms TTL,
+        // but Row 1 is older (age 4100 vs 3600). MatchBoxes must deterministically refresh
+        // ONLY Row 1 (null) and reuse Row 0 regardless of box order.
+        var later = RenderTwoRows(4100, bgLum: 190);
+        Assert.Null(cache.Begin(later, 240, 120));
+        var hits = cache.MatchBoxes(later, [box0, box1]);
+        Assert.NotNull(hits[0]);
+        Assert.Equal("[Fox]: push now", hits[0]!.Value.Text);
+        Assert.Null(hits[1]);
+    }
+
+    [Fact]
+    public void SessionOptionsEnableArenaOnlyForFixedShapeDetector()
+    {
+        using var det = RapidChatRecognizer.CreateSessionOptions(threads: 2, fixedInputShape: true);
+        using var rec = RapidChatRecognizer.CreateSessionOptions(threads: 1, fixedInputShape: false);
+        Assert.True(det.EnableCpuMemArena);
+        Assert.True(det.EnableMemoryPattern);
+        Assert.Equal(2, det.IntraOpNumThreads);
+        Assert.False(rec.EnableCpuMemArena);
+        Assert.False(rec.EnableMemoryPattern);
+        Assert.Equal(1, rec.IntraOpNumThreads);
     }
 }

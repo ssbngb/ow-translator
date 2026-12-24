@@ -32,7 +32,6 @@ public sealed record ParsedMessage(string? SenderName, string Body, ChatChannel 
     public bool MayTranslateRemotely { get; init; }
     internal RectD PlayerRowAnchor { get; init; }
     internal RectD ClosingBracketResidualAnchor { get; init; }
-    internal bool AllowLocalGlossary { get; init; }
     internal bool HasWrappedBody { get; init; }
 }
 

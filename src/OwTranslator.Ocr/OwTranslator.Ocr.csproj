@@ -11,6 +11,6 @@
     <ProjectReference Include="../OwTranslator.Core/OwTranslator.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="RapidOcrNet" Version="3.0.0" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.27.0" />
   </ItemGroup>
 </Project>

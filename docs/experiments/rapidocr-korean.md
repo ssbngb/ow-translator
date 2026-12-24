@@ -10,7 +10,30 @@ Auto selection still prefers OneOCR with Windows OCR fallback.
 .\scripts\download-rapidocr-korean-model.ps1 -InstallForApp
 .\scripts\download-rapidocr-chinese-model.ps1 -InstallForApp
 dotnet run --project tests/OwTranslator.Ocr.Smoke -c Release -- --rapidocr-dual-replay "$env:LOCALAPPDATA/OWTranslator/rapidocr-korean" "$env:LOCALAPPDATA/OWTranslator/rapidocr-chinese"
+dotnet run --project tests/OwTranslator.Ocr.Smoke -c Release -- --rapidocr-realistic-replay "$env:LOCALAPPDATA/OWTranslator/rapidocr-korean" "$env:LOCALAPPDATA/OWTranslator/rapidocr-chinese"
 ```
+
+### December 24: Phase 1 pure-ORT refactor (Win10 track)
+
+- **Removed `RapidOcrNet`, `SkiaSharp` (`libSkiaSharp.dll` ~10.9 MiB), `Clipper2Lib`, `[UnsafeAccessor]` reflection (RapidOCR), and `RapidJamoCrop`'s 6-word allowlist** across `OwTranslator.Ocr`, `OwTranslator.App`, and `OwTranslator.Ocr.Smoke`. `OwTranslator.Ocr` now depends directly on `Microsoft.ML.OnnxRuntime` 1.27.0 with pure-managed `RapidImageOps` (fused crop/resize/NCHW + Mitchell bicubic for recognition + channel-color foreground matting) and pure-managed DBNet connected-component postprocessing (`RapidBoxDetector`, including same-row fragment merging and trailing same-channel ink extension).
+- **CTC colon-slice body routing**: `RapidLineReader.DecodeDetailed` emits per-token CTC timestep spans, locating the `[Sender]:` colon boundary and snapping to the post-colon ink gap so only the body slice is sent to `korean_PP-OCRv5`. Chinese/Japanese nicknames no longer dilute short Korean body confidence or disappear into `[]:...`.
+- **Deterministic foreground-ink row cache + 2-thread CPU cap**: `RapidFrameCache.MatchBoxes` matches OW chat channel-colored foreground ink bitmasks (`BitOperations.PopCount`) sequentially before parallel recognition, surviving vertical scrolling and bright moving translucent backdrops with per-row TTLs (3.5s normal colored rows, 1.0s short/neutral rows) and deterministic staggered refresh (oldest expired row first, max 1/frame). Detector enables ORT arena/memory pattern for its fixed capture-region shape while dynamic-width recognizers keep them disabled; detector and recognition workers are capped at 2 threads.
+- **Core cleanup**: Reverted the four RapidOCR-specific workarounds in `OwTranslator.Core` (`AllowLocalGlossary`, `MultiFrameConsensus` script conflict, `OcrRowMatch.IsKoreanStrokeJitter`, `TimelineAligner.IsDamagedNeighbor`). `OwTranslator.Core` now differs from `main` only by `OcrEngineMode.RapidOcr` and RapidOCR scan counters in `FeedbackLog`.
+
+Benchmark comparison (same Win11 Ryzen 9 8945HX, Release, 1.5×; synthetic translucent dynamic backdrop — real Win10 gameplay screenshots still pending):
+
+| Suite / Metric | Previous (`RapidOcrNet` + `SkiaSharp`) | Phase 1 (Pure ORT + Ink Cache + CTC Slice) |
+| --- | ---: | ---: |
+| Realistic 12-line translucent scroll — CPU ms/frame | 537.5 | **177.3–188.3** (-65% to -67%) |
+| Realistic 12-line translucent scroll — Wall P50 / P95 (ms) | 184.2 / 215.2 | **86.7–89.5 / 122.1–126.5** |
+| Realistic 12-line translucent scroll — Cache reuse | 0.0% (0/242) | **83.3% (200/240)** |
+| Realistic 12-line translucent scroll — Korean rechecks | 80.2% (194/242) | **12.1% (29/240)** |
+| Realistic 12-line translucent scroll — Peak WS (MiB) | 335.6 | **289.7–292.6** (-43 MiB) |
+| Realistic 12-line translucent scroll — Exact body / full | 132/240 (55.0%) / 128/240 | **189/240 (78.8%) / 185/240** (205/240 semantic, 100% deterministic) |
+| Realistic MixedJamo (16 hard cases) — Exact body / full | 4/16 (25.0%) / 3/16 | **13/16 (81.2%) / 12/16 (75.0%)** |
+| Original 104 synthetic — Cold first frame / Peak WS | 698.9 ms / 230.3 MiB | **467.8 ms / 198.1 MiB** |
+| Original 104 synthetic — Bodies (56 / 32 / 16) | 56/56, 32/32, 15/16 (103/104) | **56/56, 31/32, 16/16 (103/104)** |
+| Original 4-line scrolling — P50 / CPU ms/frame | 60.7 ms / 94.9 ms | **47.4 ms / 74.8 ms** |
 
 ### December 21: Fix 3 review
 

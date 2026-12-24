@@ -32,9 +32,6 @@ public sealed class HybridTranslator : ITranslator
         free = new(gate, clock, session);
     }
 
-    internal bool TryGlossary(string body, DetectedLanguage source, DetectedLanguage target, out string text) =>
-        glossary.Snapshot.TryTranslate(body, source, target, out text);
-
     internal bool TryResolveLocal(TranslationRequest request, out string text) =>
         TryResolveLocal(request, out text, out _);
 

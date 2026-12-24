@@ -1,10 +1,7 @@
 using System.IO;
-using System.Runtime.InteropServices;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Pipeline;
 using OwTranslator.Ocr.Imaging;
-using RapidOcrNet;
-using SkiaSharp;
 
 namespace OwTranslator.Ocr;
 
@@ -12,16 +9,18 @@ public enum RapidOcrModelProfile { KoreanPpOcrV5, ChinesePpOcrV5, MultilingualPp
 
 public sealed class RapidOcrEngine : IOcrEngine, IDisposable
 {
+    private const string DefaultDetModelName = "ch_PP-OCRv5_mobile_det.onnx";
+
     private readonly object sync = new();
     private readonly string modelDirectory;
     private readonly RapidOcrModelProfile profile;
-    private RapidOcr? engine;
     private readonly string? generalDirectory;
     private RapidChatRecognizer? chat;
+    private RapidBoxDetector? singleDetector;
+    private RapidLineReader? singleReader;
     private OcrEngineState state;
     private string? lastFailure;
     private bool disposed;
-    private byte[]? scaledPixels;
     internal RapidScanStats? LastScan { get; private set; }
 
     public static string DefaultModelDirectory => Path.Combine(
@@ -81,7 +80,7 @@ public sealed class RapidOcrEngine : IOcrEngine, IDisposable
             lock (sync)
             {
                 if (disposed) return OcrEngineState.OcrUnavailable;
-                if (engine != null || chat != null || lastFailure != null) return state;
+                if (chat != null || singleReader != null || lastFailure != null) return state;
                 return HasRequiredModels() ? OcrEngineState.Ready : OcrEngineState.OcrUnavailable;
             }
         }
@@ -95,7 +94,7 @@ public sealed class RapidOcrEngine : IOcrEngine, IDisposable
             {
                 if (lastFailure != null) return lastFailure;
                 if (HasRequiredModels()) return null;
-                if (generalDirectory != null) return "实验 RapidOCR 双模型未安装完整，请安装中文和韩文模型。";
+                if (generalDirectory != null) return "实验 RapidOCR 双模型未安装完整，请安装检测、中文和韩文模型。";
                 return profile switch
                 {
                     RapidOcrModelProfile.MultilingualPpOcrV6Small => "实验 RapidOCR 多语言模型未安装。请运行多语言模型下载脚本。",
@@ -115,24 +114,30 @@ public sealed class RapidOcrEngine : IOcrEngine, IDisposable
             throw new ArgumentOutOfRangeException(nameof(scaleOverride));
 
         double scale = scaleOverride == 0 ? 1.5 : scaleOverride;
-        OcrResult result;
-        double scaleX, scaleY;
         lock (sync)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             cancellationToken.ThrowIfCancellationRequested();
             LastScan = null;
-            if (engine is null && chat is null)
+            if (chat is null && singleReader is null)
             {
                 try
                 {
-                    if (generalDirectory == null) engine = CreateEngine();
-                    else chat = new RapidChatRecognizer(
-                        Path.Combine(AppContext.BaseDirectory, "models", "v5", RapidOcr.DefaultDetModelPath),
-                        Path.Combine(generalDirectory, "ch_PP-OCRv5_rec_mobile.onnx"),
-                        Path.Combine(generalDirectory, "ppocrv5_dict.txt"),
-                        Path.Combine(modelDirectory, "korean_PP-OCRv5_rec_mobile.onnx"),
-                        Path.Combine(modelDirectory, "ppocrv5_korean_dict.txt"));
+                    if (generalDirectory != null)
+                    {
+                        string detPath = ResolveDetModelPath()
+                            ?? throw new FileNotFoundException("RapidOCR detection model is missing.", DefaultDetModelName);
+                        chat = new RapidChatRecognizer(
+                            detPath,
+                            Path.Combine(generalDirectory, "ch_PP-OCRv5_rec_mobile.onnx"),
+                            Path.Combine(generalDirectory, "ppocrv5_dict.txt"),
+                            Path.Combine(modelDirectory, "korean_PP-OCRv5_rec_mobile.onnx"),
+                            Path.Combine(modelDirectory, "ppocrv5_korean_dict.txt"));
+                    }
+                    else
+                    {
+                        InitializeSingleModel();
+                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -143,6 +148,7 @@ public sealed class RapidOcrEngine : IOcrEngine, IDisposable
             }
             state = OcrEngineState.Ready;
             lastFailure = null;
+
             if (chat != null)
             {
                 var size = OcrImagePreprocessor.GetScaledDimensions(frame.Width, frame.Height, scale);
@@ -153,111 +159,89 @@ public sealed class RapidOcrEngine : IOcrEngine, IDisposable
                     return Task.FromResult(reused);
                 }
             }
-            var image = OcrImagePreprocessor.ResizeInto(frame, scale, scaledPixels);
-            scaledPixels = image.BgraData;
-            using var bitmap = new SKBitmap(new SKImageInfo(image.Width, image.Height,
-                SKColorType.Bgra8888, SKAlphaType.Opaque));
-            IntPtr destination = bitmap.GetPixels();
-            int rowBytes = image.Width * 4;
-            for (int y = 0; y < image.Height; y++)
-                Marshal.Copy(image.BgraData, y * image.Stride, IntPtr.Add(destination, y * bitmap.RowBytes), rowBytes);
 
             cancellationToken.ThrowIfCancellationRequested();
-            scaleX = image.Width / (double)frame.Width;
-            scaleY = image.Height / (double)frame.Height;
-            RapidOcrOptions options = profile == RapidOcrModelProfile.MultilingualPpOcrV6Small
-                ? RapidOcrOptions.PPOCRv6 with { DoAngle = false }
-                : RapidOcrOptions.Default with { DoAngle = false };
             try
             {
                 if (chat != null)
                 {
-                    var recognized = chat.Read(bitmap, frame, cancellationToken);
+                    var recognized = chat.Read(frame, cancellationToken);
                     LastScan = chat.Stats;
                     cancellationToken.ThrowIfCancellationRequested();
                     return Task.FromResult(recognized);
                 }
-                result = engine!.Detect(bitmap, options);
+
+                var boxes = singleDetector!.Detect(frame);
+                var lines = new List<OcrLine>(boxes.Count);
+                foreach (var box in boxes)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var decoded = singleReader!.Read(frame, box);
+                    if (decoded.Score >= RapidChatRecognizer.DefaultTextScore && decoded.Text.Length > 0)
+                        lines.Add(new OcrLine(decoded.Text, box));
+                }
+                return Task.FromResult<IReadOnlyList<OcrLine>>(lines.ToArray());
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 throw new OcrFrameDroppedException($"实验 RapidOCR 识别本帧失败（{ex.GetType().Name}）。");
             }
         }
-        cancellationToken.ThrowIfCancellationRequested();
-
-        IReadOnlyList<OcrLine> lines = result.TextBlocks.Select(block =>
-        {
-            var points = block.BoxPoints;
-            double left = points.Min(point => point.X) / scaleX;
-            double top = points.Min(point => point.Y) / scaleY;
-            double right = points.Max(point => point.X) / scaleX;
-            double bottom = points.Max(point => point.Y) / scaleY;
-            return new OcrLine(block.Text, new RectD(left, top, right, bottom));
-        }).ToArray();
-        return Task.FromResult(lines);
     }
 
-    private RapidOcr CreateEngine()
+    private void InitializeSingleModel()
     {
         if (!HasRequiredModels())
             throw new FileNotFoundException("RapidOCR models are missing.");
-        string bundledModels = Path.Combine(AppContext.BaseDirectory, "models", "v5");
-        var result = new RapidOcr();
-        try
+        string detPath = profile == RapidOcrModelProfile.MultilingualPpOcrV6Small
+            ? Path.Combine(modelDirectory, "PP-OCRv6_det_small.onnx")
+            : ResolveDetModelPath() ?? throw new FileNotFoundException("RapidOCR detection model is missing.");
+        (string recPath, string keysPath) = profile switch
         {
-            if (profile == RapidOcrModelProfile.MultilingualPpOcrV6Small)
-            {
-                var modelSet = RapidOcrModelSet.PPOCRv6Small with
-                {
-                    DetModelPath = Path.Combine(modelDirectory, "PP-OCRv6_det_small.onnx"),
-                    ClsModelPath = Path.Combine(bundledModels, "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx"),
-                    RecModelPath = Path.Combine(modelDirectory, "PP-OCRv6_rec_small.onnx"),
-                    KeysPath = Path.Combine(modelDirectory, "ppocrv6_dict.txt")
-                };
-                result.InitModels(modelSet);
-                return result;
-            }
-            if (profile == RapidOcrModelProfile.ChinesePpOcrV5)
-            {
-                result.InitModels(
-                    detPath: Path.Combine(bundledModels, "ch_PP-OCRv5_mobile_det.onnx"),
-                    clsPath: Path.Combine(bundledModels, "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx"),
-                    recPath: Path.Combine(modelDirectory, "ch_PP-OCRv5_rec_mobile.onnx"),
-                    keysPath: Path.Combine(modelDirectory, "ppocrv5_dict.txt"));
-                return result;
-            }
-            result.InitModels(
-                detPath: Path.Combine(bundledModels, "ch_PP-OCRv5_mobile_det.onnx"),
-                clsPath: Path.Combine(bundledModels, "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx"),
-                recPath: Path.Combine(modelDirectory, "korean_PP-OCRv5_rec_mobile.onnx"),
-                keysPath: Path.Combine(modelDirectory, "ppocrv5_korean_dict.txt"));
-            return result;
-        }
+            RapidOcrModelProfile.MultilingualPpOcrV6Small =>
+                (Path.Combine(modelDirectory, "PP-OCRv6_rec_small.onnx"), Path.Combine(modelDirectory, "ppocrv6_dict.txt")),
+            RapidOcrModelProfile.ChinesePpOcrV5 =>
+                (Path.Combine(modelDirectory, "ch_PP-OCRv5_rec_mobile.onnx"), Path.Combine(modelDirectory, "ppocrv5_dict.txt")),
+            _ =>
+                (Path.Combine(modelDirectory, "korean_PP-OCRv5_rec_mobile.onnx"), Path.Combine(modelDirectory, "ppocrv5_korean_dict.txt"))
+        };
+        using var detOptions = RapidChatRecognizer.CreateSessionOptions(threads: 2, fixedInputShape: true);
+        using var recOptions = RapidChatRecognizer.CreateSessionOptions(threads: 2, fixedInputShape: false);
+        singleDetector = new RapidBoxDetector(detPath, detOptions);
+        try { singleReader = new RapidLineReader(recPath, keysPath, recOptions); }
         catch
         {
-            try { result.Dispose(); }
-            catch { /* Preserve the model initialization failure if partial initialization cannot dispose. */ }
+            singleDetector.Dispose();
+            singleDetector = null;
             throw;
         }
     }
 
+    private string? ResolveDetModelPath()
+    {
+        string[] candidates =
+        [
+            Path.Combine(AppContext.BaseDirectory, "models", "v5", DefaultDetModelName),
+            generalDirectory != null ? Path.Combine(generalDirectory, DefaultDetModelName) : "",
+            Path.Combine(modelDirectory, DefaultDetModelName),
+            Path.Combine(ChineseDefaultModelDirectory, DefaultDetModelName),
+            Path.Combine(DefaultModelDirectory, DefaultDetModelName)
+        ];
+        foreach (string path in candidates)
+            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path)) return path;
+        return null;
+    }
+
     private bool HasRequiredModels()
     {
-        string bundledModels = Path.Combine(AppContext.BaseDirectory, "models", "v5");
         if (profile == RapidOcrModelProfile.MultilingualPpOcrV6Small)
             return File.Exists(Path.Combine(modelDirectory, "PP-OCRv6_det_small.onnx")) &&
                 File.Exists(Path.Combine(modelDirectory, "PP-OCRv6_rec_small.onnx")) &&
                 File.Exists(Path.Combine(modelDirectory, "ppocrv6_dict.txt"));
+        if (ResolveDetModelPath() is null) return false;
         if (profile == RapidOcrModelProfile.ChinesePpOcrV5)
-            return File.Exists(Path.Combine(bundledModels, "ch_PP-OCRv5_mobile_det.onnx")) &&
-                File.Exists(Path.Combine(bundledModels, "ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx")) &&
-                File.Exists(Path.Combine(modelDirectory, "ch_PP-OCRv5_rec_mobile.onnx")) &&
-                File.Exists(Path.Combine(modelDirectory, "ppocrv5_dict.txt"));
-        return File.Exists(Path.Combine(bundledModels, RapidOcr.DefaultDetModelPath)) &&
-            (generalDirectory == null ? File.Exists(Path.Combine(bundledModels, RapidOcr.DefaultClsModelPath)) :
-                HasGeneralModel(generalDirectory)) &&
-            HasKoreanModel(modelDirectory);
+            return HasGeneralModel(modelDirectory);
+        return (generalDirectory == null || HasGeneralModel(generalDirectory)) && HasKoreanModel(modelDirectory);
     }
 
     public void Dispose()
@@ -266,11 +250,12 @@ public sealed class RapidOcrEngine : IOcrEngine, IDisposable
         {
             if (disposed) return;
             disposed = true;
-            engine?.Dispose();
+            singleReader?.Dispose();
+            singleDetector?.Dispose();
             chat?.Dispose();
+            singleReader = null;
+            singleDetector = null;
             chat = null;
-            engine = null;
-            scaledPixels = null;
             state = OcrEngineState.OcrUnavailable;
         }
     }

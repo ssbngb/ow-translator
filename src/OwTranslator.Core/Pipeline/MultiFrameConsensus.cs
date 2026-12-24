@@ -208,12 +208,8 @@ public sealed class MultiFrameConsensus
                 if (match < 0) continue;
                 AddBetweenAnchors(match, i);
                 Candidate candidate = pending[match];
-                // A conflicting script is never confirmation. Keep the original
-                // for one more scan, with its original observation timestamp.
-                if (candidate.Evidence.Status != row.Status ||
-                    candidate.Confirmed == null && candidate.Evidence.Body != row.Body &&
-                    (OcrRowMatch.SameHangulJamoSkeleton(candidate.Evidence.Body, row.Body) ||
-                     OcrRowMatch.IsKoreanStrokeJitter(candidate.Evidence, row)) &&
+                if (candidate.Confirmed == null && candidate.Evidence.Body != row.Body &&
+                    OcrRowMatch.SameHangulJamoSkeleton(candidate.Evidence.Body, row.Body) &&
                     candidate.Alternate != row.Body)
                 {
                     next.Add(candidate with { Alternate = row.Body, RetryReadyAtMs = frame.CapturedAtMs });
@@ -331,10 +327,6 @@ public sealed class MultiFrameConsensus
 
     private static ParsedMessage Confirm(ParsedMessage row, ParsedMessage earlier)
     {
-        if (earlier.Body.Length == row.Body.Length + 1 && earlier.Body.AsSpan(1).SequenceEqual(row.Body) &&
-            earlier.SenderName == row.SenderName && earlier.Channel == row.Channel &&
-            OcrRowMatch.IsKoreanStrokeJitter(earlier, row))
-            row = row with { Body = earlier.Body, SourceLang = earlier.SourceLang, PrimaryLanguage = earlier.PrimaryLanguage };
         string? sender = SelectConfirmedSender(row.SenderName, earlier.SenderName);
         var channel = row.Channel == earlier.Channel
             ? row.Channel
@@ -396,23 +388,12 @@ public sealed class MultiFrameConsensus
 
     private int FindEvidence(ParsedMessage row, int start, IReadOnlyList<ParsedMessage> visible)
     {
-        int sameSlotMatch = -1, nearMatch = -1, senderJitterMatch = -1, scriptConflict = -1;
+        int sameSlotMatch = -1, nearMatch = -1, senderJitterMatch = -1;
         var key = new EvidenceKey(row.Body);
         for (int i = start; i < pending.Count; i++)
         {
             ParsedMessage earlier = pending[i].Evidence;
-            if (earlier.Status != row.Status)
-            {
-                if (pending[i] is { Confirmed: null, Alternate: null } &&
-                    earlier is { Status: MessageStatus.Pending, SourceLang: DetectedLanguage.Korean, SenderName: not null, Body.Length: 2 } &&
-                    !earlier.Body.AsSpan().ContainsAnyExceptInRange('ㄱ', 'ㅎ') &&
-                    row is { Status: MessageStatus.SkippedLocal, SourceLang: DetectedLanguage.Chinese, Body.Length: <= 3 } &&
-                    earlier.Channel == row.Channel && earlier.SenderName == row.SenderName &&
-                    OcrRowMatch.SamePlayerSlot(earlier, row) &&
-                    Math.Abs(earlier.PlayerRowAnchor.Right - row.PlayerRowAnchor.Right) < earlier.PlayerRowAnchor.Height * .4)
-                    scriptConflict = i;
-                continue;
-            }
+            if (earlier.Status != row.Status) continue;
             var confirmed = pending[i].Confirmed;
             bool sameSender = SameNormalizedSender(earlier.SenderName, row.SenderName) ||
                 confirmed != null && SameNormalizedSender(confirmed.SenderName, row.SenderName);
@@ -433,8 +414,7 @@ public sealed class MultiFrameConsensus
             }
             if (OcrRowMatch.Exact(earlier, row) || confirmed != null && OcrRowMatch.Exact(confirmed, row)) return i;
             if (earlier.Channel == row.Channel && confirmed == null && nearMatch < 0 &&
-                OcrRowMatch.SamePlayerSlot(earlier, row) && (OcrRowMatch.SameHangulJamoSkeleton(earlier.Body, row.Body) ||
-                    OcrRowMatch.IsKoreanStrokeJitter(earlier, row)))
+                OcrRowMatch.SamePlayerSlot(earlier, row) && OcrRowMatch.SameHangulJamoSkeleton(earlier.Body, row.Body))
                 nearMatch = i;
             if (sameSlotMatch < 0 && channelCompat && (OcrRowMatch.SamePlayerSlot(earlier, row) ||
                 confirmed != null && OcrRowMatch.SamePlayerSlot(confirmed, row) ||
@@ -447,7 +427,6 @@ public sealed class MultiFrameConsensus
             if (earlier.Channel == row.Channel && confirmed == null && nearMatch < 0 &&
                 pending[i].Key.Near(key)) nearMatch = i;
         }
-        return sameSlotMatch >= 0 ? sameSlotMatch : nearMatch >= 0 ? nearMatch :
-            senderJitterMatch >= 0 ? senderJitterMatch : scriptConflict;
+        return sameSlotMatch >= 0 ? sameSlotMatch : nearMatch >= 0 ? nearMatch : senderJitterMatch;
     }
 }

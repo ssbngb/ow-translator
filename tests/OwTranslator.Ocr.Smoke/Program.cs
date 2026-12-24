@@ -27,6 +27,11 @@ internal static class Program
             try { return RapidOcrReplay.Field(samples, output, int.Parse(passes)); }
             catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
         }
+        if (args is ["--rapidocr-realistic-replay", var realisticKo, var realisticZh])
+        {
+            try { return RapidOcrReplay.RunRealistic(Path.GetFullPath(realisticKo), Path.GetFullPath(realisticZh)); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
         if (args is ["--rapidocr-dual-replay", var korean, var chinese])
         {
             try { return RapidOcrReplay.RunDual(Path.GetFullPath(korean), Path.GetFullPath(chinese)); }

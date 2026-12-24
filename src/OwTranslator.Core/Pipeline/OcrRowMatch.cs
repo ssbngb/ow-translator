@@ -37,7 +37,7 @@ internal sealed class MatchRow(ParsedMessage row)
         if (!SameSender(other))
             return string.Equals(BodyEdit.Text, other.BodyEdit.Text, StringComparison.OrdinalIgnoreCase) &&
                 SenderEdit.IsOneEditFrom(other.SenderEdit, sender: true);
-        return IsBodyVariantOf(other, stationary) || stationary && OcrRowMatch.IsKoreanStrokeJitter(Value, other.Value);
+        return IsBodyVariantOf(other, stationary);
     }
 
     internal bool IsSameBodySenderVariantOf(MatchRow other, bool stationary = true) =>
@@ -288,35 +288,6 @@ internal static class OcrRowMatch
     private static bool AreSimilarGlyphs(Rune a, Rune b) =>
         a.Value is '0' or 'O' or 'o' && b.Value is '0' or 'O' or 'o' ||
         a.Value is '1' or 'I' or 'l' && b.Value is '1' or 'I' or 'l';
-
-    // Restrict short edits to almost identical boxes. In a scrolled list a second
-    // row with a similar spelling still represents a separate occurrence.
-    internal static bool IsKoreanStrokeJitter(ParsedMessage first, ParsedMessage second)
-    {
-        var box = first.PlayerRowAnchor;
-        if (!SamePlayerSlot(first, second) || Math.Abs(box.Right - second.PlayerRowAnchor.Right) > box.Height * .25)
-            return false;
-        var a = first.Body.AsSpan().TrimEnd('.');
-        var b = second.Body.AsSpan().TrimEnd('.');
-        if (a.Length == 2 && b.Length == 2 && a[0] == b[0] && a[0] is >= '가' and <= '힣' &&
-            a[1] is >= '가' and <= '힣' && b[1] is >= '가' and <= '힣')
-        {
-            // Same initial/final consonants; a single extra bar in ㅓ/ㅔ or ㅔ/ㅖ.
-            int x = a[1] - '가', y = b[1] - '가';
-            return x / 588 == y / 588 && x % 28 == y % 28 &&
-                (x / 28 % 21, y / 28 % 21) is (4, 5) or (5, 4) or (5, 7) or (7, 5);
-        }
-        if (a.Length < b.Length)
-        {
-            var shorter = a;
-            a = b;
-            b = shorter;
-        }
-        if (a.Length is < 3 or > 6 || a[0] is < '가' or > '힣' || !char.IsAsciiLetter(a[1]) ||
-            !a[2..].ContainsAnyInRange('가', '힣')) return false;
-        return a[1..].SequenceEqual(b) || a.Length == b.Length && a[1..].SequenceEqual(b[1..]) &&
-            a[0] != b[0] && (a[0] - '가') / 28 == (b[0] - '가') / 28;
-    }
 
     internal static bool SameHangulJamoSkeleton(string first, string second)
     {
