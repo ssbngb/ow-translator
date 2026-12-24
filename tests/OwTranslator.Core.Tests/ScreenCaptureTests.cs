@@ -227,6 +227,84 @@ public class ScreenCaptureTests
         finally { DestroyWindow(zeroExStyleWindow); }
     }
 
+    [Fact]
+    public void ForeignWindowUsesDwmExtendedFrameBoundsWhileOwnWindowsKeepFullWindowRect()
+    {
+        var capture = new PhysicalRect(-248, 43, 4, 2);
+        var windowRectWithShadow = new PhysicalRect(-246, 40, 100, 90); // 7px invisible left shadow overlaps [-248..-244)
+        var visibleFrame = new PhysicalRect(-239, 40, 86, 83);         // actual visible edge starts at -239 (clear!)
+
+        var foreignBounds = Win32WindowMonitor.ResolveWindowBounds(windowRectWithShadow, visibleFrame, useExtendedFrameBounds: true);
+        Assert.Equal(visibleFrame, foreignBounds);
+        Assert.False(foreignBounds.Intersects(capture));
+
+        var ownBounds = Win32WindowMonitor.ResolveWindowBounds(windowRectWithShadow, visibleFrame, useExtendedFrameBounds: false);
+        Assert.Equal(windowRectWithShadow, ownBounds);
+        Assert.True(ownBounds.Intersects(capture));
+
+        Assert.Equal(windowRectWithShadow, Win32WindowMonitor.ResolveWindowBounds(windowRectWithShadow, null, useExtendedFrameBounds: true));
+        Assert.Equal(windowRectWithShadow, Win32WindowMonitor.ResolveWindowBounds(windowRectWithShadow, new PhysicalRect(0, 0, 0, 10), useExtendedFrameBounds: true));
+    }
+
+    [Fact]
+    public void RealWindowBoundsAndProcessDescriptionNeverExposeWindowTitle()
+    {
+        nint hwnd = CreateWindowExW(0, "STATIC", "SECRET_PRIVATE_TITLE",
+            0x10CF0000 /* WS_OVERLAPPEDWINDOW | WS_VISIBLE */, 40, 40, 200, 120, 0, 0, 0, 0);
+        Assert.NotEqual(0, hwnd);
+        try
+        {
+            Assert.True(Win32WindowMonitor.TryGetWindowBounds(hwnd, useExtendedFrameBounds: false, out var raw));
+            Assert.True(Win32WindowMonitor.TryGetWindowBounds(hwnd, useExtendedFrameBounds: true, out var visible));
+            Assert.True(visible.Width > 0 && visible.Height > 0);
+            Assert.True(visible.Width <= raw.Width && visible.Height <= raw.Height);
+
+            string? description = Win32WindowMonitor.DescribeWindowProcess(hwnd);
+            Assert.Equal("本软件窗口", description);
+            Assert.DoesNotContain("SECRET_PRIVATE_TITLE", description ?? "");
+        }
+        finally { DestroyWindow(hwnd); }
+    }
+
+    [Fact]
+    public void OccludedCaptureReportsProcessNameOnlyOnOcclusionPath()
+    {
+        int resolverCalls = 0;
+        string? Resolve(nint hwnd)
+        {
+            resolverCalls++;
+            return hwnd == 42 ? "Discord.exe" : null;
+        }
+
+        var clearDesktop = new Desktop(Clear, Clear);
+        var clearCapturer = new BitBltScreenCapturer(new WindowOcclusionChecker(clearDesktop, Resolve), clearDesktop);
+        var clearResult = clearCapturer.Capture(Game, 0, 0);
+        Assert.Equal(CaptureStatus.Captured, clearResult.Status);
+        Assert.Null(clearResult.OccludingProcess);
+        Assert.Equal(0, resolverCalls);
+
+        var covers = new PhysicalRect(-248, 43, 1, 1);
+        var foreignOccluded = Clear with { Windows = [new(42, covers, false)] };
+        var preDesktop = new Desktop(foreignOccluded);
+        var preResult = new BitBltScreenCapturer(new WindowOcclusionChecker(preDesktop, Resolve), preDesktop).Capture(Game, 0, 0);
+        Assert.Equal(CaptureStatus.Occluded, preResult.Status);
+        Assert.Equal("Discord.exe", preResult.OccludingProcess);
+        Assert.Equal(1, resolverCalls);
+
+        var postDesktop = new Desktop(Clear, foreignOccluded);
+        var postResult = new BitBltScreenCapturer(new WindowOcclusionChecker(postDesktop, Resolve), postDesktop).Capture(Game, 0, 0);
+        Assert.Equal(CaptureStatus.Occluded, postResult.Status);
+        Assert.Equal("Discord.exe", postResult.OccludingProcess);
+        Assert.Equal(2, resolverCalls);
+
+        var overlayOccluded = Clear with { Windows = [new(12, covers, true)] };
+        var overlayDesktop = new Desktop(overlayOccluded);
+        var overlayResult = new BitBltScreenCapturer(new WindowOcclusionChecker(overlayDesktop, Resolve), overlayDesktop).Capture(Game, 0, 0);
+        Assert.Equal(CaptureStatus.Occluded, overlayResult.Status);
+        Assert.Equal("译文悬浮窗", overlayResult.OccludingProcess);
+        Assert.Equal(2, resolverCalls);
+    }
+
     [DllImport("kernel32.dll")] private static extern nint GetCurrentProcess();
     [DllImport("user32.dll")] private static extern uint GetGuiResources(nint hProcess, uint uiFlags);
     [DllImport("user32.dll")] private static extern nint GetTopWindow(nint hWnd);

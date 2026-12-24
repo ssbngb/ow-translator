@@ -1,26 +1,29 @@
 namespace OwTranslator.Ocr.Capture;
 
 public sealed record WindowCaptureInspection(CaptureStatus Status, PhysicalRect Region, PhysicalRect Desktop,
-    nint ForegroundWindow);
+    nint ForegroundWindow, string? OccludingProcess = null);
 
 public interface IWindowOcclusionChecker
 {
     WindowCaptureInspection Inspect(CaptureSelection selection);
 }
 
-public sealed class WindowOcclusionChecker(IWindowMonitor monitor) : IWindowOcclusionChecker
+public sealed class WindowOcclusionChecker(IWindowMonitor monitor,
+    Func<nint, string?>? describeOccludingWindow = null) : IWindowOcclusionChecker
 {
     public WindowCaptureInspection Inspect(CaptureSelection selection)
     {
         DesktopCaptureState state;
         try { state = monitor.ReadState(selection); }
         catch (WindowStackChangedException) { return new(CaptureStatus.ChangedDuringCapture, default, default, 0); }
-        var status = Check(selection, state, out var rect);
-        return new(status, rect, state.Desktop, state.ForegroundWindow);
+        var status = Check(selection, state, out var rect, out var occludingProcess);
+        return new(status, rect, state.Desktop, state.ForegroundWindow, occludingProcess);
     }
 
-    private static CaptureStatus Check(CaptureSelection selection, DesktopCaptureState state, out PhysicalRect rect)
+    private CaptureStatus Check(CaptureSelection selection, DesktopCaptureState state,
+        out PhysicalRect rect, out string? occludingProcess)
     {
+        occludingProcess = null;
         var anchor = selection.Anchor;
         rect = new(anchor.X, anchor.Y, anchor.Width, anchor.Height);
         if (!selection.DemoMode)
@@ -44,8 +47,16 @@ public sealed class WindowOcclusionChecker(IWindowMonitor monitor) : IWindowOccl
         {
             if (!window.Bounds.Intersects(rect)) continue;
             if (window.Handle == selection.ReplyBarWindow) return CaptureStatus.ReplyBarIntersects;
-            if (window.Handle == selection.TranslationOverlayWindow || (!selection.DemoMode && !window.Transparent))
+            if (window.Handle == selection.TranslationOverlayWindow)
+            {
+                occludingProcess = "译文悬浮窗";
                 return CaptureStatus.Occluded;
+            }
+            if (!selection.DemoMode && !window.Transparent)
+            {
+                occludingProcess = describeOccludingWindow?.Invoke(window.Handle);
+                return CaptureStatus.Occluded;
+            }
         }
         return CaptureStatus.Captured;
     }

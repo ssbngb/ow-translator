@@ -799,6 +799,7 @@ public sealed class AppRuntimeHostTests : IDisposable
         internal int Calls;
         internal volatile byte Blue = 248;
         internal volatile CaptureStatus Status = CaptureStatus.Captured;
+        internal volatile string? OccludingProcess;
         internal bool FailMetadata;
         internal bool TwoRows;
         internal Func<ScreenCaptureResult>? FirstCapture;
@@ -807,7 +808,7 @@ public sealed class AppRuntimeHostTests : IDisposable
         public ScreenCaptureResult Capture(CaptureSelection selection, long generation, long epoch)
         {
             if (Interlocked.Increment(ref Calls) == 1 && FirstCapture != null) return FirstCapture();
-            if (Status != CaptureStatus.Captured) return new(Status);
+            if (Status != CaptureStatus.Captured) return new(Status, OccludingProcess: OccludingProcess);
             if (TwoRows)
             {
                 byte[] pixels = new byte[20 * 10 * 4];
@@ -1088,5 +1089,25 @@ public sealed class AppRuntimeHostTests : IDisposable
         Assert.Null(host.Status.PauseReason);
         Assert.Equal(MonitoringState.Monitoring, host.Status.MonitoringState);
         await Until(() => capture.Calls > 1 && host.Status.MonitoringState == MonitoringState.Monitoring);
+    }
+
+    [Fact]
+    public async Task OccludedCaptureSurfacesOccludingProcessAndClearsWhenUnblocked()
+    {
+        capture.Status = CaptureStatus.Occluded;
+        capture.OccludingProcess = "本软件窗口";
+        host.StartMonitoring();
+        await Until(() => host.Status.PauseReason == CaptureStatus.Occluded);
+        Assert.Equal(MonitoringState.Blocked, host.Status.MonitoringState);
+        Assert.Equal("本软件窗口", host.Status.OccludingProcess);
+
+        capture.OccludingProcess = "Discord.exe";
+        await Until(() => host.Status.OccludingProcess == "Discord.exe");
+
+        capture.Status = CaptureStatus.Captured;
+        capture.OccludingProcess = null;
+        await Until(() => host.Status.MonitoringState == MonitoringState.Monitoring);
+        Assert.Null(host.Status.PauseReason);
+        Assert.Null(host.Status.OccludingProcess);
     }
 }

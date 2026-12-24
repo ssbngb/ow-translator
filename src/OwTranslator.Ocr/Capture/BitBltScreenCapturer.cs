@@ -22,7 +22,7 @@ public sealed class BitBltScreenCapturer : IScreenCapturer, IDisposable
             Interlocked.CompareExchange(ref unused, pixels, null);
     }
 
-    public BitBltScreenCapturer() : this(new WindowOcclusionChecker(new Win32WindowMonitor()), new Win32CaptureDesktop()) { }
+    public BitBltScreenCapturer() : this(new WindowOcclusionChecker(new Win32WindowMonitor(), Win32WindowMonitor.DescribeWindowProcess), new Win32CaptureDesktop()) { }
     public BitBltScreenCapturer(IWindowMonitor monitor, TimeProvider clock)
         : this(new WindowOcclusionChecker(monitor), new Win32CaptureDesktop(), clock) { }
     public BitBltScreenCapturer(IWindowOcclusionChecker checker, ICaptureDesktop desktop, TimeProvider? clock = null)
@@ -50,7 +50,7 @@ public sealed class BitBltScreenCapturer : IScreenCapturer, IDisposable
         try
         {
             var before = checker.Inspect(selection);
-            if (before.Status != CaptureStatus.Captured) return new(before.Status);
+            if (before.Status != CaptureStatus.Captured) return new(before.Status, OccludingProcess: before.OccludingProcess);
             var rect = before.Region;
             long generation = DisplayGeneration;
             if (selection.DisplayGeneration != generation) return new(CaptureStatus.DisplayChanged);
@@ -67,7 +67,7 @@ public sealed class BitBltScreenCapturer : IScreenCapturer, IDisposable
             if (after.Status != CaptureStatus.Captured)
             {
                 ReturnRaw(pixels);
-                return new(after.Status);
+                return new(after.Status, OccludingProcess: after.OccludingProcess);
             }
             if (rect != after.Region || before.Desktop != after.Desktop ||
                 (!selection.DemoMode && before.ForegroundWindow != after.ForegroundWindow))

@@ -14,8 +14,8 @@ public sealed class Win32WindowMonitor : IWindowMonitor
         var desktop = new PhysicalRect(GetSystemMetrics(76), GetSystemMetrics(77),
             GetSystemMetrics(78), GetSystemMetrics(79)); // SM_*VIRTUALSCREEN
         var windows = new List<CaptureWindow>();
-        AddVisibleWindow(windows, selection.ReplyBarWindow);
-        AddVisibleWindow(windows, selection.TranslationOverlayWindow);
+        AddVisibleWindow(windows, selection.ReplyBarWindow, useExtendedFrameBounds: false);
+        AddVisibleWindow(windows, selection.TranslationOverlayWindow, useExtendedFrameBounds: false);
         nint game = selection.GameWindow;
         uint pid = 0;
         PhysicalRect client = default;
@@ -38,7 +38,7 @@ public sealed class Win32WindowMonitor : IWindowMonitor
                     if (!visited.Add(hwnd) || visited.Count > 4096)
                         throw new WindowStackChangedException();
                     if (hwnd != selection.ReplyBarWindow && hwnd != selection.TranslationOverlayWindow)
-                        AddVisibleWindow(windows, hwnd);
+                        AddVisibleWindow(windows, hwnd, useExtendedFrameBounds: true);
                 }
             }
         }
@@ -46,20 +46,33 @@ public sealed class Win32WindowMonitor : IWindowMonitor
         return new(GetForegroundWindow(), pid, identified, minimized, client, desktop, windows, visible, monitors);
     }
 
-    private static bool IsOverwatchProcess(uint pid)
+    private static bool IsOverwatchProcess(uint pid) =>
+        string.Equals(TryGetProcessFileName(pid), "Overwatch.exe", StringComparison.OrdinalIgnoreCase);
+
+    public static string? DescribeWindowProcess(nint hwnd)
+    {
+        if (hwnd == 0) return null;
+        GetWindowThreadProcessId(hwnd, out uint pid);
+        if (pid == 0) return null;
+        if (pid == (uint)Environment.ProcessId) return "本软件窗口";
+        return TryGetProcessFileName(pid);
+    }
+
+    private static string? TryGetProcessFileName(uint pid)
     {
         using var process = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
-        if (process.IsInvalid) return false;
+        if (process.IsInvalid) return null;
         int size = 512;
         var path = new StringBuilder(size);
         if (!QueryFullProcessImageName(process, 0, path, ref size))
         {
-            if (Marshal.GetLastPInvokeError() != 122 /* ERROR_INSUFFICIENT_BUFFER */) return false;
+            if (Marshal.GetLastPInvokeError() != 122 /* ERROR_INSUFFICIENT_BUFFER */) return null;
             size = 32768;
             path.EnsureCapacity(size);
-            if (!QueryFullProcessImageName(process, 0, path, ref size)) return false;
+            if (!QueryFullProcessImageName(process, 0, path, ref size)) return null;
         }
-        return string.Equals(Path.GetFileName(path.ToString()), "Overwatch.exe", StringComparison.OrdinalIgnoreCase);
+        string name = Path.GetFileName(path.ToString());
+        return string.IsNullOrWhiteSpace(name) ? null : name;
     }
 
     public static List<PhysicalRect> ReadMonitors()
@@ -74,11 +87,32 @@ public sealed class Win32WindowMonitor : IWindowMonitor
         return monitors;
     }
 
-    private static void AddVisibleWindow(List<CaptureWindow> windows, nint hwnd)
+    internal static PhysicalRect ResolveWindowBounds(PhysicalRect windowRect, PhysicalRect? extendedFrameBounds,
+        bool useExtendedFrameBounds) =>
+        useExtendedFrameBounds && extendedFrameBounds is { Width: > 0, Height: > 0 } visible
+            ? visible : windowRect;
+
+    internal static bool TryGetWindowBounds(nint hwnd, bool useExtendedFrameBounds, out PhysicalRect bounds)
+    {
+        bounds = default;
+        if (!GetWindowRect(hwnd, out var raw)) return false;
+        var windowRect = new PhysicalRect(raw.Left, raw.Top, raw.Right - raw.Left, raw.Bottom - raw.Top);
+        PhysicalRect? extended = null;
+        if (useExtendedFrameBounds &&
+            DwmGetWindowAttribute(hwnd, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out NativeRect frame,
+                Marshal.SizeOf<NativeRect>()) == 0)
+        {
+            extended = new(frame.Left, frame.Top, frame.Right - frame.Left, frame.Bottom - frame.Top);
+        }
+        bounds = ResolveWindowBounds(windowRect, extended, useExtendedFrameBounds);
+        return true;
+    }
+
+    private static void AddVisibleWindow(List<CaptureWindow> windows, nint hwnd, bool useExtendedFrameBounds)
     {
         if (hwnd == 0 || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
         if (IsCloaked(hwnd)) return;
-        if (!GetWindowRect(hwnd, out var bounds)) throw WindowError(hwnd);
+        if (!TryGetWindowBounds(hwnd, useExtendedFrameBounds, out var bounds)) throw WindowError(hwnd);
         // GetWindowLongW does not clear LastError when returning 0 for a valid window with no extended styles.
         Marshal.SetLastPInvokeError(0);
         int style = GetWindowLong(hwnd, -20 /* GWL_EXSTYLE */);
@@ -87,8 +121,7 @@ public sealed class Win32WindowMonitor : IWindowMonitor
         uint flags = 0;
         bool queried = (style & CaptureWindow.LayeredStyle) != 0 &&
             GetLayeredWindowAttributes(hwnd, out _, out alpha, out flags);
-        windows.Add(CaptureWindow.FromLayerAttributes(hwnd,
-            new(bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top), style, queried, flags, alpha));
+        windows.Add(CaptureWindow.FromLayerAttributes(hwnd, bounds, style, queried, flags, alpha));
     }
 
     private static Win32Exception LastError() => new(Marshal.GetLastPInvokeError());
@@ -139,6 +172,7 @@ public sealed class Win32WindowMonitor : IWindowMonitor
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)] private static extern int GetWindowLong(nint hwnd, int index);
     [DllImport("user32.dll")] private static extern bool GetLayeredWindowAttributes(nint hwnd, out uint key, out byte alpha, out uint flags);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, uint attribute, out int value, int size);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, uint attribute, out NativeRect value, int size);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder path, ref int size);

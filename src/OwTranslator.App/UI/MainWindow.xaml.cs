@@ -588,7 +588,7 @@ public partial class MainWindow : Window
                 CaptureStatus.InvalidSelection => "当前选区超出边界或尺寸限制，请重新框选。",
                 CaptureStatus.ReplyBarIntersects => "回话条弹出期间已自动暂停抓屏。",
                 CaptureStatus.ExternalForeground => "当前前台非游戏窗口，已低开销挂起（CPU < 0.5%）。",
-                CaptureStatus.Occluded => "检测到其他窗口遮挡聊天区，本轮已自动跳过。",
+                CaptureStatus.Occluded => FormatOccludedDetail(status.OccludingProcess),
                 CaptureStatus.DesktopUnavailable => "桌面抓屏暂时不可用，恢复后会自动重试。",
                 _ => $"暂缓原因：{reason}"
             };
@@ -604,6 +604,14 @@ public partial class MainWindow : Window
             MonitoringState.Paused => $"按 {KeyLabel(HotkeyAction.Pause)} 即可恢复监控，已有聊天历史不会重复翻译。",
             _ => "框选聊天区域后点击下方「启动监控」，即可自动翻译队友发言。"
         };
+    }
+
+    internal static string FormatOccludedDetail(string? occludingProcess)
+    {
+        string? name = occludingProcess?.Trim();
+        if (string.IsNullOrEmpty(name)) return "检测到其他窗口遮挡聊天区，本轮已自动跳过。";
+        if (name == "本软件窗口") return "检测到本软件窗口遮挡聊天区，请将其移离游戏聊天区域。";
+        return $"检测到其他窗口（{name}）遮挡聊天区，本轮已自动跳过。";
     }
 
     private static string FormatProvider(ProviderStatus status)

@@ -76,6 +76,19 @@ public sealed class WindowInteractionTests
     }
 
     [Fact]
+    public void OccludedStatusDetailIdentifiesProcessWithoutLeakingUnknownFallback()
+    {
+        Assert.Equal("检测到本软件窗口遮挡聊天区，请将其移离游戏聊天区域。",
+            MainWindow.FormatOccludedDetail("本软件窗口"));
+        Assert.Equal("检测到其他窗口（Discord.exe）遮挡聊天区，本轮已自动跳过。",
+            MainWindow.FormatOccludedDetail("Discord.exe"));
+        Assert.Equal("检测到其他窗口遮挡聊天区，本轮已自动跳过。",
+            MainWindow.FormatOccludedDetail(null));
+        Assert.Equal("检测到其他窗口遮挡聊天区，本轮已自动跳过。",
+            MainWindow.FormatOccludedDetail("   "));
+    }
+
+    [Fact]
     public async Task DashboardEditsAndOverlayUpdatesUseTheWpfControls()
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

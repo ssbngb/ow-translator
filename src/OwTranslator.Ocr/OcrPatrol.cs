@@ -8,6 +8,7 @@ namespace OwTranslator.Ocr;
 public sealed record OcrPatrolResult(CaptureStatus? CaptureStatus, IReadOnlyList<PipelineCommit> Commits)
 {
     public Exception? Failure { get; init; }
+    public string? OccludingProcess { get; init; }
 }
 
 /// <summary>Runs one patrol tick. The caller can surface geometry/foreground failures during calibration.</summary>
@@ -32,7 +33,10 @@ public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capt
         if (capture.Status != CaptureStatus.Captured || capture.Frame == null)
         {
             pipeline.Trace?.Write("captureError", new { code = capture.Status });
-            return new(pipeline.TryInvalidateCaptureGeneration(permit) ? capture.Status : null, []);
+            return new(pipeline.TryInvalidateCaptureGeneration(permit) ? capture.Status : null, [])
+            {
+                OccludingProcess = capture.OccludingProcess
+            };
         }
         var frame = capture.Frame;
         if (!pipeline.TryBeginOcr(permit, frame, TextPresenceHeuristic.HasBrightTextBand, engine.State))

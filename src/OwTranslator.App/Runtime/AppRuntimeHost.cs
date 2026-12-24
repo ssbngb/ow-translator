@@ -60,6 +60,7 @@ public sealed class AppRuntimeHost : IDisposable
         long DisplayGeneration, int MaxDimension);
     private CaptureGeometry? checkedGeometry;
     private CaptureStatus? recalibrationReason, transientBlock, captureBlock;
+    private string? captureBlockProcess;
     private MonitoringState observationState = MonitoringState.Monitoring;
     private ForegroundState foreground = ForegroundState.ExternalForeground;
     private string? suggestedName;
@@ -588,10 +589,14 @@ public sealed class AppRuntimeHost : IDisposable
                 else if (status == CaptureStatus.DesktopUnavailable) DeferDesktopCapture();
                 else if (status is CaptureStatus.Occluded or CaptureStatus.ReplyBarIntersects or
                     CaptureStatus.ChangedDuringCapture or CaptureStatus.GameHidden or CaptureStatus.GameMinimized or CaptureStatus.ExternalForeground)
+                {
                     captureBlock = status;
+                    captureBlockProcess = status == CaptureStatus.Occluded ? result.OccludingProcess : null;
+                }
                 else if (status == CaptureStatus.Captured)
                 {
                     captureBlock = null;
+                    captureBlockProcess = null;
                     desktopFailureAt = null;
                 }
             }
@@ -681,6 +686,7 @@ public sealed class AppRuntimeHost : IDisposable
     {
         if (captureBlock != CaptureStatus.DesktopUnavailable) pipeline.InvalidateCaptureGeneration();
         captureBlock = CaptureStatus.DesktopUnavailable;
+        captureBlockProcess = null;
         desktopFailureAt = clock.GetTimestamp();
     }
 
@@ -857,6 +863,7 @@ public sealed class AppRuntimeHost : IDisposable
         ClearSuggestion();
         observedRect = null;
         captureBlock = null;
+        captureBlockProcess = null;
         if (lastLanguage != DetectedLanguage.English) SetSpeaker(DetectedLanguage.English);
         PublishVisible();
         projections.Post("history", () => HistoryChanged?.Invoke());
@@ -1043,7 +1050,8 @@ public sealed class AppRuntimeHost : IDisposable
             health, pipeline.CaptureGeneration, pipeline.TimelineEpoch, worker.LastFailure, observedRect)
         {
             WindowsOcrWarningBadge = winOcrCoverage?.DashboardBadge,
-            WindowsOcrWarning = winOcrCoverage?.DashboardSummary
+            WindowsOcrWarning = winOcrCoverage?.DashboardSummary,
+            OccludingProcess = !paused && transientBlock == null && captureBlock == CaptureStatus.Occluded ? captureBlockProcess : null
         };
     }
 

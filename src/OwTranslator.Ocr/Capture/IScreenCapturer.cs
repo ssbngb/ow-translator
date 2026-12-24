@@ -31,7 +31,7 @@ public enum CaptureStatus
     ExternalForeground, ReplyBarIntersects, Occluded, ChangedDuringCapture, DesktopUnavailable
 }
 
-public sealed record ScreenCaptureResult(CaptureStatus Status, CaptureFrame? Frame = null);
+public sealed record ScreenCaptureResult(CaptureStatus Status, CaptureFrame? Frame = null, string? OccludingProcess = null);
 
 public interface IScreenCapturer
 {
