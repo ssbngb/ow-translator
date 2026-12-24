@@ -176,7 +176,7 @@ internal sealed class RapidBoxDetector : IDisposable
 
                 double maxH = Math.Max(existing.Height, candidate.Height);
                 double gap = Math.Max(candidate.Left - existing.Right, existing.Left - candidate.Right);
-                if (gap <= maxH * 2.0)
+                if (gap <= maxH * 2.0 && AreChannelsCompatibleForHorizontalMerge(frame, existing, candidate))
                 {
                     target = i;
                     break;
@@ -197,10 +197,10 @@ internal sealed class RapidBoxDetector : IDisposable
             }
         }
 
-        // Extend each chat row rightwards if trailing same-channel-color foreground ink
-        // (such as short 2-3 char Korean jamo after `]: `) was dropped by DBNet.
+        // Trim isolated OW2 leading channel icons (👥/🎧/♦) and extend trailing same-channel ink
+        // (such as short 2-3 char Korean jamo after `]: `) dropped by DBNet.
         for (int i = 0; i < merged.Count; i++)
-            merged[i] = ExtendTrailingChannelInk(merged[i], frame);
+            merged[i] = ExtendTrailingChannelInk(TrimLeadingChannelIcon(merged[i], frame), frame);
 
         merged.Sort(static (a, b) =>
         {
@@ -208,6 +208,109 @@ internal sealed class RapidBoxDetector : IDisposable
             return cmp != 0 ? cmp : a.Left.CompareTo(b.Left);
         });
         return merged;
+    }
+
+    private static bool AreChannelsCompatibleForHorizontalMerge(CaptureFrame frame, RectD a, RectD b)
+    {
+        var chA = RapidImageOps.DominantChatChannel(frame, a, out _);
+        var chB = RapidImageOps.DominantChatChannel(frame, b, out _);
+        if (chA == ChatChannel.Unknown && chB == ChatChannel.Unknown) return true;
+        if (chA != ChatChannel.Unknown && chB != ChatChannel.Unknown) return chA == chB;
+
+        var known = chA != ChatChannel.Unknown ? chA : chB;
+        var other = chA != ChatChannel.Unknown ? b : a;
+        var (left, top, right, bottom) = other.ToDiscretePixelBounds(frame.Width, frame.Height);
+        if (right <= left || bottom <= top) return false;
+
+        int sameChannel = 0, otherBright = 0;
+        var data = frame.BgraData;
+        for (int y = top; y < bottom; y++)
+        {
+            int row = y * frame.Stride;
+            for (int x = left; x < right; x++)
+            {
+                int p = row + x * 4;
+                int bVal = data[p], gVal = data[p + 1], rVal = data[p + 2];
+                if (RapidImageOps.ClassifyChatInk(rVal, gVal, bVal, minHigh: 105, minChroma: 30) == known)
+                    sameChannel++;
+                else if (Math.Max(rVal, Math.Max(gVal, bVal)) >= 150)
+                    otherBright++;
+            }
+        }
+        return sameChannel >= 4 && otherBright < sameChannel * 3;
+    }
+
+    private static RectD TrimLeadingChannelIcon(RectD box, CaptureFrame frame)
+    {
+        double h = box.Height;
+        if (h < 10 || box.Width < h * 2.5) return box;
+
+        var channel = RapidImageOps.DominantChatChannel(frame, box, out int inkPixels);
+        if (channel == ChatChannel.Unknown || inkPixels < 12) return box;
+
+        int y0 = Math.Clamp((int)Math.Floor(box.Top + h * 0.08), 0, frame.Height - 1);
+        int y1 = Math.Clamp((int)Math.Ceiling(box.Bottom - h * 0.08), y0 + 1, frame.Height);
+        int startX = Math.Clamp((int)Math.Floor(box.Left), 0, frame.Width - 1);
+        int boxRight = Math.Clamp((int)Math.Ceiling(box.Right), startX + 1, frame.Width);
+        int scanEnd = Math.Min(boxRight, startX + (int)Math.Ceiling(h * 3.2));
+        int minColHits = h >= 16 ? 2 : 1;
+        var data = frame.BgraData;
+
+        bool HasChannelInk(int x)
+        {
+            int hits = 0;
+            for (int y = y0; y < y1; y++)
+            {
+                int p = y * frame.Stride + x * 4;
+                if (RapidImageOps.ClassifyChatInk(data[p + 2], data[p + 1], data[p], minHigh: 135, minChroma: 45) == channel &&
+                    ++hits >= minColHits)
+                    return true;
+            }
+            return false;
+        }
+
+        int iconStart = -1;
+        for (int x = startX; x < scanEnd; x++)
+        {
+            if (HasChannelInk(x)) { iconStart = x; break; }
+        }
+        if (iconStart < 0) return box;
+
+        // Walk the leading icon cluster (allowing at most 2px internal hollow gap inside headset/badge icons).
+        int iconEnd = iconStart;
+        int internalGap = 0;
+        int maxIconWidth = (int)Math.Ceiling(h * 1.25);
+        for (int x = iconStart + 1; x < scanEnd; x++)
+        {
+            if (HasChannelInk(x))
+            {
+                if (x - iconStart + 1 > maxIconWidth) return box;
+                iconEnd = x;
+                internalGap = 0;
+            }
+            else if (++internalGap > 2)
+            {
+                break;
+            }
+        }
+
+        int iconWidth = iconEnd - iconStart + 1;
+        if (iconWidth < Math.Max(4, h * 0.22) || iconWidth > h * 1.25) return box;
+
+        // Measure the clean gap after the icon before the actual chat text begins.
+        int textStart = -1;
+        for (int x = iconEnd + 1; x < scanEnd; x++)
+        {
+            if (HasChannelInk(x)) { textStart = x; break; }
+        }
+        if (textStart < 0) return box;
+
+        int gapWidth = textStart - iconEnd - 1;
+        if (gapWidth < Math.Max(6, h * 0.40) || box.Right - textStart < h * 1.3)
+            return box;
+
+        double newLeft = Math.Max(box.Left, textStart - Math.Max(2.5, h * 0.12));
+        return newLeft > box.Left ? box with { Left = newLeft } : box;
     }
 
     private static RectD ExtendTrailingChannelInk(RectD box, CaptureFrame frame)

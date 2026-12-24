@@ -27,6 +27,11 @@ internal static class Program
             try { return RunRapidWorkerSmokeAsync(Path.GetFullPath(workerAppExe), Path.GetFullPath(packZipPath)).GetAwaiter().GetResult(); }
             catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
         }
+        if (args.Length >= 3 && args[0] == "--rapidocr-inspect")
+        {
+            try { return RunRapidInspect(Path.GetFullPath(args[1]), args[2..]); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
         if (args is ["--rapidocr-field", var samples, var output, var passes])
         {
             try { return RapidOcrReplay.Field(samples, output, int.Parse(passes)); }
@@ -86,6 +91,43 @@ internal static class Program
             catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
         }
         return RunSmoke(args);
+    }
+
+    private static int RunRapidInspect(string modelDir, string[] pngPaths)
+    {
+        using var engine = new RapidOcrEngine(modelDir, modelDir);
+        long ts = 1000;
+        foreach (string rawPath in pngPaths)
+        {
+            string path = Path.GetFullPath(rawPath);
+            using var stream = File.OpenRead(path);
+            var source = BitmapDecoder.Create(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];
+            var bitmap = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+            int stride = bitmap.PixelWidth * 4;
+            var pixels = new byte[stride * bitmap.PixelHeight];
+            bitmap.CopyPixels(pixels, stride, 0);
+            var frame = new CaptureFrame(bitmap.PixelWidth, bitmap.PixelHeight, stride, pixels, ts, 1, 0);
+            ts += 500;
+            var sw = Stopwatch.StartNew();
+            var lines = engine.RecognizeAsync(frame).GetAwaiter().GetResult();
+            sw.Stop();
+            var scan = engine.LastScan;
+            Console.WriteLine($"=== {Path.GetFileName(path)} ({frame.Width}x{frame.Height}) {sw.ElapsedMilliseconds}ms boxes={scan?.Boxes} reused={scan?.Reused} ko={scan?.Korean} ===");
+            var colored = lines.Select(l => ChannelColorSampler.Apply(frame, l)).ToArray();
+            foreach (var l in colored)
+                Console.WriteLine($"  [{l.BBox.Left,5:F1},{l.BBox.Top,5:F1},{l.BBox.Right,5:F1},{l.BBox.Bottom,5:F1}] ch={l.Channel,-7} text='{l.Text}'");
+            var merged = OwTranslator.Core.Parsing.LineMerger.Merge(colored);
+            Console.WriteLine("  -- Parsed --");
+            foreach (var m in merged)
+            {
+                var p = OwTranslator.Core.Parsing.OwChatParser.Parse(m, new FilterSettings());
+                if (p == null)
+                    Console.WriteLine($"    FILTERED kind={m.Prefix.Kind,-10} text='{m.Line.Text}'");
+                else
+                    Console.WriteLine($"    KEPT     kind={m.Prefix.Kind,-10} ch={p.Channel,-7} status={p.Status,-12} sender='{p.SenderName}' body='{p.Body}'");
+            }
+        }
+        return 0;
     }
 
     private static async Task<int> RunRapidWorkerSmokeAsync(string appExe, string packZip)

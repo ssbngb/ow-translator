@@ -106,7 +106,25 @@ internal sealed class RapidChatRecognizer : IDisposable
                 Interlocked.Increment(ref retries);
                 var bodyCrop = BuildBodyCrop(frame, bounds, bodyFrac);
                 var koreanBody = ReadKoreanBody(frame, bounds, bodyCrop);
-                best = CombinePrefixAndKoreanBody(first, prefix, body, BodyScoreOf(first), koreanBody);
+                float prefixScore = PrefixScoreOf(first);
+                var combined = CombinePrefixAndKoreanBody(first, prefix, body, BodyScoreOf(first), koreanBody);
+                string resolvedBody = combined.Text.StartsWith(prefix, StringComparison.Ordinal)
+                    ? combined.Text[prefix.Length..]
+                    : body;
+                bool bodyHasHangul = ContainsHangul(resolvedBody);
+                if (!ContainsHangul(prefix) && !IsPureAsciiPrefix(prefix) && (bodyHasHangul || prefixScore < 0.92f))
+                {
+                    Interlocked.Increment(ref retries);
+                    var prefixCrop = BuildPrefixCrop(frame, bounds, bodyCrop.Left);
+                    var koreanPrefix = ReadKoreanPrefix(frame, bounds, prefixCrop);
+                    string resolvedPrefix = SelectSenderPrefix(prefix, prefixScore, koreanPrefix, bodyHasHangul);
+                    if (!string.Equals(resolvedPrefix, prefix, StringComparison.Ordinal))
+                    {
+                        combined = (resolvedPrefix + resolvedBody,
+                            Math.Min(Math.Max(combined.Score, koreanBody.Score), koreanPrefix.Score));
+                    }
+                }
+                best = combined;
             }
             else if (first.TryFindBracketWithoutColon(out string bracketPrefix, out string remainder,
                 out float prefixScore, out float remScore, out double afterBracketFrac) &&
@@ -159,8 +177,61 @@ internal sealed class RapidChatRecognizer : IDisposable
         return cache.Save(frame, keptLines.ToArray(), keptTimes.ToArray());
     }
 
+    private static float PrefixScoreOf(RapidDecodedLine line) =>
+        line.TryFindPrefixColon(out _, out _, out float prefixScore, out _, out _) ? prefixScore : line.Score;
+
     private static float BodyScoreOf(RapidDecodedLine line) =>
         line.TryFindPrefixColon(out _, out _, out _, out float bodyScore, out _) ? bodyScore : line.Score;
+
+    private static RectD BuildPrefixCrop(CaptureFrame frame, RectD lineBounds, double bodyLeft)
+    {
+        double h = lineBounds.Height;
+        double inset = h > 14 ? h / 14.0 : 0;
+        double right = Math.Clamp(bodyLeft + Math.Max(2.0, h * 0.12), lineBounds.Left + 4, lineBounds.Right);
+        return new RectD(lineBounds.Left, lineBounds.Top + inset, right,
+            Math.Max(lineBounds.Top + inset + 4, lineBounds.Bottom - inset));
+    }
+
+    private (string Text, float Score) ReadKoreanPrefix(CaptureFrame frame, RectD lineBounds, RectD prefixCrop)
+    {
+        var raw = korean.Read(frame, prefixCrop);
+        if (raw.Score >= 0.88f && ContainsHangul(raw.Text))
+            return (raw.Text, raw.Score);
+
+        var channel = RapidImageOps.DominantChatChannel(frame, lineBounds, out _);
+        if (channel != ChatChannel.Unknown &&
+            RapidImageOps.TryBuildChannelMatteCrop(frame, prefixCrop, channel) is { } matte)
+        {
+            var matted = korean.Read(matte, new RectD(0, 0, matte.Width, matte.Height));
+            if (matted.Text.Length > 0 &&
+                ((ContainsHangul(matted.Text) && !ContainsHangul(raw.Text) && matted.Score >= 0.78f) ||
+                 matted.Score > raw.Score + 0.04f))
+                return (matted.Text, matted.Score);
+        }
+        return (raw.Text, raw.Score);
+    }
+
+    internal static string SelectSenderPrefix(string generalPrefix, float generalPrefixScore,
+        (string Text, float Score) koreanPrefix, bool bodyHasHangul)
+    {
+        if (string.IsNullOrWhiteSpace(koreanPrefix.Text)) return generalPrefix;
+        float minRequired = bodyHasHangul
+            ? (generalPrefixScore >= 0.95f ? 0.85f : 0.78f)
+            : 0.88f;
+        if (koreanPrefix.Score < minRequired) return generalPrefix;
+
+        var span = koreanPrefix.Text.AsSpan().Trim();
+        int open = span.IndexOfAny('[', '［', '【');
+        int close = open >= 0 ? span[(open + 1)..].IndexOfAny(']', '］', '】') : -1;
+        if (open < 0 || close <= 0) return generalPrefix;
+
+        var koName = span.Slice(open + 1, close).Trim();
+        if (koName.IsEmpty || !ContainsHangul(koName)) return generalPrefix;
+
+        var trimmedGeneral = generalPrefix.AsSpan().TrimEnd();
+        char colon = trimmedGeneral.EndsWith("：") ? '：' : ':';
+        return $"[{koName}]{colon}";
+    }
 
     private (string Text, float Score) ReadKoreanBody(CaptureFrame frame, RectD lineBounds, RectD bodyCrop)
     {
@@ -269,7 +340,7 @@ internal sealed class RapidChatRecognizer : IDisposable
     {
         if (!general.TryFindPrefixColon(out prefix, out body, out float prefixScore, out float bodyScore, out bodyStartFraction))
             return false;
-        if (prefixScore < 0.80f) return false;
+        if (prefixScore < 0.55f) return false;
         if (body.Length == 0 || bodyScore < 0.95f) return true;
         // Short bodies (<= 4 chars) can be Korean jamo/numbers hallucinated cleanly as Han/digits/symbols (e.g. "1日", "20", "2奇").
         if (body.Length <= 4)
@@ -361,8 +432,75 @@ internal sealed class RapidChatRecognizer : IDisposable
     private static bool ContainsHangul(ReadOnlySpan<char> text) =>
         text.ContainsAnyInRange('가', '힣') || text.ContainsAnyInRange('ㄱ', 'ㅎ') || text.ContainsAnyInRange('ㅏ', 'ㅣ');
 
+    private static bool ContainsHan(ReadOnlySpan<char> text) =>
+        text.ContainsAnyInRange('一', '鿿');
+
+    private static bool IsPureAsciiPrefix(string prefix)
+    {
+        foreach (char c in prefix)
+            if (c > 0x7F && c is not ('：' or '［' or '］' or '【' or '】'))
+                return false;
+        return true;
+    }
+
     private static bool IsStandardChineseOrJapaneseChar(char c) =>
         c is (>= '一' and <= '鿿') or (>= '\u3040' and <= '\u30FF');
+
+    private static bool HasChineseSystemOrQuickChatSuffix(string text)
+    {
+        if (!ContainsHan(text)) return false;
+        // Player chat lines "[Sender]: body" are handled by prefix/body splicing, not system-suffix protection.
+        if (TrySplitBracketPrefix(text, out _, out _)) return false;
+
+        ReadOnlySpan<char> span = text.AsSpan();
+        if (span.Contains("离开了语音", StringComparison.Ordinal) ||
+            span.Contains("加入了语音", StringComparison.Ordinal) ||
+            span.Contains("退出了语音", StringComparison.Ordinal) ||
+            span.Contains("进入了语音", StringComparison.Ordinal) ||
+            span.Contains("离开了游戏", StringComparison.Ordinal) ||
+            span.Contains("加入了游戏", StringComparison.Ordinal) ||
+            span.Contains("语音频道", StringComparison.Ordinal) ||
+            span.Contains("语音聊天", StringComparison.Ordinal) ||
+            span.Contains("终极技能", StringComparison.Ordinal) ||
+            span.Contains("我需要", StringComparison.Ordinal) ||
+            span.Contains("正在赶来", StringComparison.Ordinal) ||
+            span.Contains("切换至", StringComparison.Ordinal) ||
+            span.Contains("更换了", StringComparison.Ordinal) ||
+            span.Contains("受到了赞赏", StringComparison.Ordinal))
+            return true;
+
+        // Voice-wheel callout pattern: "<Actor>（<Hero>）：<Chinese action>" (e.g. "（查莉娅）：集合！").
+        int openParen = span.IndexOfAny('(', '（');
+        if (openParen >= 0)
+        {
+            int closeParen = span[(openParen + 1)..].IndexOfAny(')', '）');
+            if (closeParen > 0)
+            {
+                var inside = span.Slice(openParen + 1, closeParen);
+                var after = span[(openParen + closeParen + 2)..];
+                if (ContainsHan(inside) && ContainsHan(after))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TrySplitBracketPrefix(string text, out ReadOnlySpan<char> prefix, out ReadOnlySpan<char> body,
+        bool allowEmptyName = false)
+    {
+        prefix = default;
+        body = default;
+        var span = text.AsSpan().TrimStart();
+        if (span.Length < (allowEmptyName ? 3 : 4) || span[0] is not ('[' or '［' or '【')) return false;
+        int close = span.IndexOfAny(']', '］', '】');
+        if (close < (allowEmptyName ? 1 : 2)) return false;
+        int pos = close + 1;
+        while (pos < span.Length && char.IsWhiteSpace(span[pos])) pos++;
+        if (pos >= span.Length || span[pos] is not (':' or '：')) return false;
+        prefix = span[..(pos + 1)];
+        body = span[(pos + 1)..].Trim();
+        return true;
+    }
 
     private static ReadOnlySpan<char> Body(string text)
     {
@@ -373,6 +511,20 @@ internal sealed class RapidChatRecognizer : IDisposable
 
     internal static (string Text, float Score) Select((string Text, float Score) first, (string Text, float Score) second)
     {
+        // Guard against Korean recognizer stripping Simplified Chinese tails on system/quick-chat lines
+        // (e.g. "니얼굴입구컷 离开了语音频道。" -> bare "니얼굴입구컷 "), which would stop SystemMessageFilter
+        // from filtering the line and let LineMerger glue the actor's nickname onto the row above.
+        if (first.Score >= DefaultTextScore && HasChineseSystemOrQuickChatSuffix(first.Text) && !ContainsHan(second.Text))
+            return first;
+
+        // Preserve Chinese characters in "[Sender]:" when Korean full-line fallback drops Han from the prefix
+        // (e.g. "[xX泰硬霸辣Xx]:..." -> "[xXXx]:..." or "[狮成税片]:..." -> "[]:...").
+        if (first.Score >= 0.65f && second.Score >= 0.80f &&
+            TrySplitBracketPrefix(first.Text, out var firstBracketPrefix, out _) && ContainsHan(firstBracketPrefix) &&
+            TrySplitBracketPrefix(second.Text, out var secondBracketPrefix, out var secondBracketBody, allowEmptyName: true) &&
+            !secondBracketBody.IsEmpty && ContainsHangul(secondBracketBody) && !ContainsHan(secondBracketPrefix))
+            return (string.Concat(firstBracketPrefix, secondBracketBody), Math.Min(first.Score, second.Score));
+
         bool firstBody = !Body(first.Text).IsEmpty, secondBody = !Body(second.Text).IsEmpty;
         var prefix = first.Text.AsSpan().TrimEnd();
         if (!firstBody && secondBody && first.Score >= .9f && second.Score >= .85f &&
