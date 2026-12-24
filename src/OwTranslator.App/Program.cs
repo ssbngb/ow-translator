@@ -11,6 +11,12 @@ internal static class Program
                 return CheckWorkerDependencies().GetAwaiter().GetResult();
             return OwTranslator.Ocr.OneOcr.OneOcrWorkerHost.RunAsync(args).GetAwaiter().GetResult();
         }
+        if (args.Contains("--rapidocr-worker", StringComparer.Ordinal))
+        {
+            if (args is ["--rapidocr-worker"] or ["--rapidocr-worker", "--self-test"])
+                return CheckRapidWorkerDependencies().GetAwaiter().GetResult();
+            return OwTranslator.Ocr.RapidOcr.RapidOcrWorkerHost.RunAsync(args).GetAwaiter().GetResult();
+        }
 
         try
         {
@@ -33,5 +39,15 @@ internal static class Program
         buffer.Position = 0;
         var decoded = await OwTranslator.Ocr.OneOcr.OneOcrPipeProtocol.ReadRequestAsync(buffer, default);
         return decoded.Id == 1 && decoded.Frame.Width == 1 ? 0 : 1;
+    }
+
+    private static async Task<int> CheckRapidWorkerDependencies()
+    {
+        using var buffer = new System.IO.MemoryStream();
+        OwTranslator.Core.Models.CaptureFrame frame = new(1, 1, 4, [0, 0, 0, 255], 123, 2, 1);
+        await OwTranslator.Ocr.RapidOcr.RapidOcrPipeProtocol.WriteRequestAsync(buffer, 1, frame, 1.5f, default);
+        buffer.Position = 0;
+        var decoded = await OwTranslator.Ocr.RapidOcr.RapidOcrPipeProtocol.ReadRequestAsync(buffer, default);
+        return decoded.Id == 1 && decoded.Frame.CapturedAtMs == 123 && decoded.Frame.CaptureGeneration == 2 ? 0 : 1;
     }
 }
