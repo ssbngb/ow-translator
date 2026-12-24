@@ -90,7 +90,8 @@ public sealed class TimelineAligner
         int last = Array.FindLastIndex(mapping, i => i >= 0);
         // One new player above a lone anchor is genuinely ambiguous, e.g. [A] -> [B,A].
         // Expanding two or more rows above that same anchor is historical browsing.
-        if (matches == 1 && last == 1 && current[0].Value.SenderName != null)
+        if (matches == 1 && last == 1 && current[0].Value.SenderName != null &&
+            !TrackPreviousNeighbor(mapping[1], current[0], current[1]))
         {
             mapping[1] = -1;
             last = -1;
@@ -128,10 +129,43 @@ public sealed class TimelineAligner
         return decisions;
     }
 
+    // [A,B] -> [damaged A,B] is not [B] -> [new A,new B]. Require the same
+    // adjacent speakers and a shared displacement. A surplus B below is still new.
+    private bool TrackPreviousNeighbor(int index, MatchRow above, MatchRow anchor)
+    {
+        if (index < 1) return false;
+        var previous = history[index - 1].Observation;
+        var matched = history[index].Observation;
+        if (!previous.SameSender(above) || !CompatibleColor(previous, above) ||
+            !ExactHistoryText(matched, anchor) || !CanIgnoreHistoryColor(matched, anchor) ||
+            !CompatibleColor(history[index].Row, anchor)) return false;
+        double offset = anchor.Value.PlayerRowAnchor.Top - matched.Value.PlayerRowAnchor.Top;
+        if (!OcrRowMatch.SameHistorySlot(previous.Value, above.Value, offset) ||
+            !IsDamagedNeighbor(history[index - 1].Row.Body, above.Body)) return false;
+        // Advance both positions together, without learning the damaged text.
+        history[index - 1].Observation = new(previous.Value with { PlayerRowAnchor = above.Value.PlayerRowAnchor });
+        return true;
+    }
+
+    private static bool IsDamagedNeighbor(string full, string observed)
+    {
+        static bool Laughter(string text) => text.AsSpan().TrimEnd('=') is { Length: >= 2 } run &&
+            !run.ContainsAnyExcept('ㅋ');
+        if (Laughter(full) && Laughter(observed)) return true;
+        if (!full.AsSpan().ContainsAnyInRange('가', '힣')) return false;
+        if (observed is "o" or "oo" && full.Length >= 5) return true;
+        var stem = observed.AsSpan();
+        while (!stem.IsEmpty && !char.IsLetterOrDigit(stem[^1])) stem = stem[..^1];
+        if (stem.Length >= 2 && full.AsSpan().StartsWith(stem) &&
+            full.AsSpan(stem.Length).TrimStart() is { Length: > 0 } tail && !tail.ContainsAnyExceptInRange('ㄱ', 'ㅎ'))
+            return true;
+        return OcrRowMatch.IsHangulEchoMatch(full, observed);
+    }
+
     private ChatMessage CreateMessage(long seq, ParsedMessage confirmed, long observedAt)
     {
         // The match row retains its parsed status so it can align in either direction.
-        var status = !confirmed.ClosingBracketResidualAnchor.IsEmpty && !confirmed.MayTranslateRemotely
+        var status = !confirmed.ClosingBracketResidualAnchor.IsEmpty && !confirmed.MayTranslateRemotely && !confirmed.AllowLocalGlossary
             ? MessageStatus.SkippedLocal : confirmed.Status;
         return new ChatMessage(seq, confirmed.SenderName, confirmed.Body, confirmed.Channel,
             confirmed.SourceLang, observedAt, epoch, status, null)

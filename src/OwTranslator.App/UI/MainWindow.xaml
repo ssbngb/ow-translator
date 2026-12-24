@@ -686,7 +686,11 @@
                                             <ComboBoxItem Content="自动（Win11 OneOCR 优先）" Tag="Auto" />
                                             <ComboBoxItem Content="强制 OneOCR（隔离进程）" Tag="OneOcr" />
                                             <ComboBoxItem Content="强制 Windows OCR" Tag="WindowsOcr" />
+                                            <ComboBoxItem Content="实验 RapidOCR" Tag="RapidOcr"
+                                                          ToolTip="安装中、韩双模型后自动识别中英日韩。仅安装韩文模型时使用韩文模式。" />
                                         </ComboBox>
+                                        <TextBlock Text="实验模式需先运行脚本下载模型。scripts/download-rapidocr-korean-model.ps1 -InstallForApp"
+                                                   Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,5,0,0" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Bottom">
                                         <Button x:Name="RedetectOneOcrBtn" Style="{StaticResource SecondaryButton}" Content="重新检测 OneOCR" Click="RedetectOneOcrButton_Click" />

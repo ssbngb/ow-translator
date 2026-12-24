@@ -57,13 +57,13 @@ internal sealed class FieldRecording(string directory, TimeProvider clock, Func<
     internal sealed record Line(string Text, RectD BBox, ChatChannel Channel, double ChannelConfidence,
         RectD? InkBox, bool InconclusiveColorSample, OcrNativeGeometry? NativeGeometry);
     internal sealed record RecordedRow(ParsedMessage Message, RectD PlayerRowAnchor,
-        RectD ClosingBracketResidualAnchor, bool HasWrappedBody, bool IsAiContextEligible)
+        RectD ClosingBracketResidualAnchor, bool HasWrappedBody, bool IsAiContextEligible, bool AllowLocalGlossary = false)
     {
         internal static RecordedRow From(ParsedMessage row) =>
-            new(row, row.PlayerRowAnchor, row.ClosingBracketResidualAnchor, row.HasWrappedBody, row.IsAiContextEligible);
+            new(row, row.PlayerRowAnchor, row.ClosingBracketResidualAnchor, row.HasWrappedBody, row.IsAiContextEligible, row.AllowLocalGlossary);
         internal ParsedMessage Restore() => Message with { PlayerRowAnchor = PlayerRowAnchor,
             ClosingBracketResidualAnchor = ClosingBracketResidualAnchor, HasWrappedBody = HasWrappedBody,
-            IsAiContextEligible = IsAiContextEligible };
+            IsAiContextEligible = IsAiContextEligible, AllowLocalGlossary = AllowLocalGlossary };
     }
     internal sealed record Snapshot(string Directory, bool Enabled, bool Waiting, bool Saving, bool Started,
         long ElapsedMs, int Images, long Bytes, bool ImageLimit, int Dropped, int SkippedImages, int ImageErrors,

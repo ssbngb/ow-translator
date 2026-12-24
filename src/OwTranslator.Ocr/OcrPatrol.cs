@@ -60,7 +60,8 @@ public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capt
                 .ConfigureAwait(false);
             long elapsedMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(ocrStart).TotalMilliseconds;
             pipeline.Health.RecordOcrFrame(elapsedMs);
-            pipeline.Trace?.Write("recognized", new { frame.CapturedAtMs, elapsedMs, lines.Count });
+            pipeline.Trace?.Write("recognized", new { frame.CapturedAtMs, elapsedMs, lines.Count,
+                rapid = (engine as RapidOcrEngine)?.LastScan });
         }
         catch (OcrFrameDroppedException)
         {

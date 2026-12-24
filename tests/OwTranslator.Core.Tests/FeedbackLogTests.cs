@@ -179,17 +179,21 @@ public sealed class FeedbackLogTests : IDisposable
     }
 
     [Fact]
-    public async Task BasicSummaryRecordsPeakWorkingSet()
+    public async Task BasicSummarySeparatesFrameReuseFromDetectedBoxes()
     {
         var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
             feedback: new FeedbackLog(false, false, "test"));
         log.Checkpoint(1, 1, new());
         log.Write("performance", new { workingSet = 123L * 1048576 });
         log.Write("performance", new { workingSet = 95L * 1048576 });
+        foreach (string path in new[] { "blank", "identical", "detected" })
+            log.Write("recognized", new { elapsedMs = 8,
+                rapid = new OwTranslator.Ocr.RapidScanStats(path, 4, 3, 1) });
         log.Stop();
         using var zip = ZipFile.OpenRead(await log.ExportAsync(folder));
         string summary = Read(zip, "summary.txt");
         Assert.Contains("采样峰值 123", summary);
+        Assert.Contains("整帧复用 1 帧  空白跳过 1 帧  文字框复用 3/4  韩文复核 1 次", summary);
     }
 
     [Fact]

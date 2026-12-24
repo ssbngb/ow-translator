@@ -4,7 +4,7 @@ using System.Globalization;
 namespace OwTranslator.Core.Models;
 
 public enum TranslationMode { Free, Ai, LocalOnly }
-public enum OcrEngineMode { Auto, OneOcr, WindowsOcr }
+public enum OcrEngineMode { Auto, OneOcr, WindowsOcr, RapidOcr }
 public enum OverlayPosition { Above, Below, Right, Left }
 public enum ForegroundState { GameForeground, ReplyBarForeground, ExternalForeground }
 public enum ProxyMode { Direct, System, Http, Socks5 }

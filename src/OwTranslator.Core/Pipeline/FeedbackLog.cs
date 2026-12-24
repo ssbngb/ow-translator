@@ -205,6 +205,7 @@ internal sealed class FeedbackSummary
     private int scans, committed, translated, failed, selfEchoes, attempts, retries, maxQueue;
     private long totalMs, maxQueueMs, maxOcrMs, maxRequestMs;
     private long peakWorkingSet;
+    private int rapidFrames, identical, blank, boxes, reused, korean;
     private readonly List<string> markers = [];
     private readonly Queue<string> findings = [];
     private readonly Dictionary<(string?, string?, string?), long> previous = [];
@@ -272,7 +273,23 @@ internal sealed class FeedbackSummary
                 break;
             case "enqueue": maxQueue = Math.Max(maxQueue, data.GetProperty("count").GetInt32()); break;
             case "dispatch": maxQueueMs = Math.Max(maxQueueMs, data.GetProperty("queueMs").GetInt64()); break;
-            case "recognized": maxOcrMs = Math.Max(maxOcrMs, data.GetProperty("elapsedMs").GetInt64()); break;
+            case "recognized":
+                maxOcrMs = Math.Max(maxOcrMs, data.GetProperty("elapsedMs").GetInt64());
+                if (data.TryGetProperty("rapid", out var rapid) && rapid.ValueKind == JsonValueKind.Object)
+                {
+                    rapidFrames++;
+                    switch (rapid.GetProperty("path").GetString())
+                    {
+                        case "identical": identical++; break;
+                        case "blank": blank++; break;
+                        case "detected":
+                            boxes += rapid.GetProperty("boxes").GetInt32();
+                            reused += rapid.GetProperty("reused").GetInt32();
+                            korean += rapid.GetProperty("korean").GetInt32();
+                            break;
+                    }
+                }
+                break;
             case "provider":
                 if (data.TryGetProperty("elapsedMs", out var elapsed)) maxRequestMs = Math.Max(maxRequestMs, elapsed.GetInt64());
                 if (Text("code") == "http_start") attempts++;
@@ -300,6 +317,8 @@ internal sealed class FeedbackSummary
         writer.WriteLine(settings);
         writer.WriteLine($"OCR 引擎 {engine ?? "暂无"}  扫描 {scans} 次  玩家消息提交 {committed} 条");
         if (peakWorkingSet > 0) writer.WriteLine($"进程工作集采样峰值 {peakWorkingSet / 1048576.0:F1} MiB");
+        if (rapidFrames > 0)
+            writer.WriteLine($"RapidOCR 完成 {rapidFrames} 帧  整帧复用 {identical} 帧  空白跳过 {blank} 帧  文字框复用 {reused}/{boxes}  韩文复核 {korean} 次");
         writer.WriteLine($"翻译成功 {translated} 条  失败或过期 {failed} 条  平均端到端耗时 {(translated > 0 ? totalMs / translated : 0)} ms");
         if (selfEchoes > 0) writer.WriteLine($"已屏蔽自己的回话 {selfEchoes} 条（未请求翻译）");
         writer.WriteLine($"AI 请求 {attempts} 次  无上下文重试 {retries} 次  最大排队 {maxQueue} 条");

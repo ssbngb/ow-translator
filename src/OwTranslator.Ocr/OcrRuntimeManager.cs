@@ -5,12 +5,13 @@ using OwTranslator.Ocr.WinOcr;
 namespace OwTranslator.Ocr;
 
 public sealed class OcrRuntimeManager(IOcrEngine? oneOcr, IOcrEngine? windowsOcr,
-    OcrEngineMode mode = OcrEngineMode.Auto) : IOcrEngine
+    OcrEngineMode mode = OcrEngineMode.Auto, IOcrEngine? rapidOcr = null) : IOcrEngine
 {
     private readonly object sync = new();
     private readonly HashSet<IOcrEngine> busy = new(ReferenceEqualityComparer.Instance);
     private OcrEngineMode selectedMode = mode;
     private long selectionGeneration;
+    private readonly IOcrEngine? rapidOcr = rapidOcr;
 
     public void ReplaceOneOcr(IOcrEngine replacement)
     {
@@ -44,6 +45,7 @@ public sealed class OcrRuntimeManager(IOcrEngine? oneOcr, IOcrEngine? windowsOcr
     {
         OcrEngineMode.OneOcr => oneOcr,
         OcrEngineMode.WindowsOcr => windowsOcr,
+        OcrEngineMode.RapidOcr => rapidOcr,
         _ => oneOcr?.State is OcrEngineState.Ready or OcrEngineState.Recovering ? oneOcr : windowsOcr
     };
 

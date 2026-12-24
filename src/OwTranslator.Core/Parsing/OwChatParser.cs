@@ -15,11 +15,25 @@ public static class OwChatParser
         var prefix = line.Prefix;
         if (prefix.Body.Length == 0) return null;
 
+        bool playerChannel = row.Channel is ChatChannel.Team or ChatChannel.All
+            or ChatChannel.Group or ChatChannel.Whisper;
+        // A short name can disappear between intact brackets. Treat the row as
+        // recoverable, never as an identified player or an AI context source.
+        bool emptyName = playerChannel && prefix.Kind == ChatLinePrefixKind.Ambiguous && mode == ChatParseMode.Game &&
+            row.ChannelConfidence >= settings.HighChannelConfidence && !row.InconclusiveColorSample &&
+            !line.HasUncertainContinuation && !line.HasWrappedBody && !line.FirstRowBounds.IsEmpty &&
+            (prefix.Body.StartsWith("[]:", StringComparison.Ordinal) || prefix.Body.StartsWith("[]：", StringComparison.Ordinal));
+        if (emptyName)
+        {
+            string body = prefix.Body[3..].Trim();
+            if (LanguageDetector.Analyze(body).Language == DetectedLanguage.Korean &&
+                ChatLinePrefixRecognizer.Recognize(body).Kind == ChatLinePrefixKind.None)
+                prefix = new(ChatLinePrefixKind.StrongResidual, null, body);
+            else emptyName = false;
+        }
         if (prefix.Kind == ChatLinePrefixKind.Player && prefix.Body is "ㄹo?" or "ㄹO?" or "ㄹ0?")
             prefix = prefix with { Body = "ㄹㅇ?" };
         var language = LanguageDetector.Analyze(prefix.Body);
-        bool playerChannel = row.Channel is ChatChannel.Team or ChatChannel.All
-            or ChatChannel.Group or ChatChannel.Whisper;
         bool enabled = settings.IsChannelEnabled(row.Channel);
 
         bool keep = prefix.Kind switch
@@ -47,6 +61,7 @@ public static class OwChatParser
         return new(prefix.SenderName, prefix.Body, row.Channel, language.Language, status)
         {
             PrimaryLanguage = language.PrimaryLanguage,
+            AllowLocalGlossary = emptyName,
             MayTranslateRemotely = !localOnly && (prefix.Kind == ChatLinePrefixKind.Player ||
                 mode != ChatParseMode.Game && prefix.Kind == ChatLinePrefixKind.None),
             PlayerRowAnchor = prefix.Kind == ChatLinePrefixKind.Player ? line.FirstRowBounds : default,

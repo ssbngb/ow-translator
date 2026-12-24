@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/OwTranslator.Ocr/OwTranslator.Ocr.csproj" />
+    <PackageReference Include="RapidOcrNet" Version="3.0.0" />
   </ItemGroup>
 </Project>

@@ -346,6 +346,87 @@ public sealed class WindowsMediaOcrTests
     }
 
     [Fact]
+    public async Task RapidOcrRunsOnlyWhenExplicitlySelectedAndDoesNotChangeAutoFallback()
+    {
+        var one = new OtherEngine();
+        var windows = new OtherEngine();
+        var rapid = new OtherEngine();
+        var manager = new OcrRuntimeManager(one, windows, rapidOcr: rapid);
+
+        Assert.Same(one, manager.ActiveEngine);
+        manager.Mode = OcrEngineMode.RapidOcr;
+        Assert.Same(rapid, manager.ActiveEngine);
+        Assert.Equal("OK", Assert.Single(await manager.RecognizeAsync(Frame())).Text);
+
+        rapid.State = OcrEngineState.OcrUnavailable;
+        Assert.Equal(OcrEngineState.OcrUnavailable, manager.State);
+        manager.Mode = OcrEngineMode.Auto;
+        Assert.Same(one, manager.ActiveEngine);
+    }
+
+    [Fact]
+    public void NumericChatIsReviewedWithoutLosingConfidentDigits()
+    {
+        var digits = ("[Rain]:90", .98f);
+        Assert.True(RapidChatRecognizer.NeedsKorean(digits));
+        Assert.Equal("[Rain]:궁 90퍼", RapidChatRecognizer.Select(digits, ("[Rain]:궁 90퍼", .94f)).Text);
+        Assert.Equal(digits, RapidChatRecognizer.Select(digits, ("[Rain]:궁 190퍼", .99f)));
+        Assert.Equal(digits, RapidChatRecognizer.Select(digits, ("[Rain]:궁 80퍼", .99f)));
+        Assert.Equal(digits, RapidChatRecognizer.Select(digits, ("[한글]:90", .91f)));
+        Assert.Equal("[Orbit]:3人", RapidChatRecognizer.Select(("[Orbit]:3人", .97f), ("[Orbit]:3", .99f)).Text);
+    }
+
+    [Fact]
+    public void RapidCacheReusesOnlyUnchangedPixelsAfterScrolling()
+    {
+        var cache = new RapidFrameCache();
+        var first = Frame();
+        first.BgraData[12 * first.Stride + 8 * 4] = 255;
+        Assert.Null(cache.Begin(first, 30, 30));
+        var lines = cache.Save(first, [new OcrLine("90", new RectD(4, 10, 14, 15))]);
+        Assert.Same(lines, cache.Begin(first, 30, 30));
+        var next = Frame();
+        next.BgraData[6 * next.Stride + 8 * 4] = 255;
+        var moved = new RectD(4, 4, 14, 9);
+        Assert.Null(cache.Begin(next, 30, 30));
+        Assert.Equal("90", cache.FindText(next, moved));
+        next.BgraData[6 * next.Stride + 8 * 4] = 254;
+        Assert.Null(cache.FindText(next, moved));
+        Assert.Null(cache.Begin(first, 40, 40));
+        Assert.Null(cache.FindText(first, lines[0].BBox));
+        cache.Save(first, [lines[0]]);
+        var reset = new CaptureFrame(20, 20, first.Stride, first.BgraData.ToArray(), 0, 1, 0);
+        Assert.Null(cache.Begin(reset, 40, 40));
+        Assert.Null(cache.FindText(reset, lines[0].BBox));
+    }
+
+    [Fact]
+    public void RapidChatRoutesMissingBodiesAndPreservesReadableMessages()
+    {
+        const string message = "[Nova]: 왼쪽 위에 있어";
+        foreach (var partial in new[] { "[Nova]: ", "[Nova]：", "[Nova]", "" })
+        {
+            Assert.True(RapidChatRecognizer.NeedsKorean((partial, .99f)));
+            Assert.Equal(message, RapidChatRecognizer.Select((partial, .99f), (message, .91f)).Text);
+            Assert.Equal(message, RapidChatRecognizer.Select((message, .91f), (partial, .99f)).Text);
+        }
+        Assert.False(RapidChatRecognizer.NeedsKorean(("[Nova]: Ana 在右侧", .99f)));
+        Assert.True(RapidChatRecognizer.NeedsKorean(("[Nova]: 0", .72f)));
+        Assert.Equal(message, RapidChatRecognizer.Select(("[Nova]: 0", .72f), (message, .94f)).Text);
+        Assert.Equal("[Nova]:", RapidChatRecognizer.Select(("[Nova]:", .99f), ("noise", .2f)).Text);
+    }
+
+    [Fact]
+    public void RapidOcrReportsMissingExperimentalModelsAsUnavailable()
+    {
+        string missingDirectory = Path.Combine(Path.GetTempPath(), "ow-rapidocr-missing-" + Guid.NewGuid().ToString("N"));
+        using var engine = new RapidOcrEngine(missingDirectory);
+
+        Assert.Equal(OcrEngineState.OcrUnavailable, engine.State);
+        Assert.Contains("模型未安装", engine.LastFailure);
+    }
+
+    [Fact]
     public async Task SwitchingEnginesDuringReadLetsNewEngineRunAndDiscardsLateResult()
     {
         var gate = new TaskCompletionSource<IReadOnlyList<OcrLine>>(TaskCreationOptions.RunContinuationsAsynchronously);

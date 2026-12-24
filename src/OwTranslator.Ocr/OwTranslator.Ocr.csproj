@@ -7,6 +7,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="OwTranslator.Ocr.Smoke" />
     <ProjectReference Include="../OwTranslator.Core/OwTranslator.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="RapidOcrNet" Version="3.0.0" />
   </ItemGroup>
 </Project>

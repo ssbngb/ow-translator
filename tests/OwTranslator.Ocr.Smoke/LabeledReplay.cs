@@ -22,7 +22,7 @@ internal static class LabeledReplay
     private sealed record Script(string Name, string Locale, string Font, string[] Bodies);
     internal sealed record Label(string Script, string Sender, string Body, ChatChannel Channel, RectD Ink);
     internal sealed record Scene(CaptureFrame Frame, Label[] Labels);
-    private sealed record Score(Label Label, int Hits, bool Merged, double? BoxError, bool Channel, bool Parsed,
+    private sealed record Score(Label Label, int Hits, bool Merged, double? BoxError, bool Channel, bool Parsed, bool Body,
         string Actual);
 
     private static readonly Script[] Scripts =
@@ -62,7 +62,7 @@ internal static class LabeledReplay
                 throw new InvalidOperationException($"Loaded assembly differs from published file: {assembly.Location}");
             Console.WriteLine($"Loaded {assembly.GetName().Name} MVID={assembly.ManifestModule.ModuleVersionId} from {assembly.Location}");
         }
-        var scenes = Enumerable.Range(0, Scripts[0].Bodies.Length).Select(Render).ToArray();
+        var scenes = Enumerable.Range(0, Scripts[0].Bodies.Length).Select(index => Render(index)).ToArray();
         var labels = scenes.SelectMany(scene => scene.Labels).ToArray();
         if (labels.Select(label => label.Body).Distinct(StringComparer.Ordinal).Count() != labels.Length || labels.Length < 50)
             throw new InvalidDataException("The replay requires at least 50 distinct message bodies.");
@@ -76,24 +76,27 @@ internal static class LabeledReplay
         return MeasureAsync(exe, scenes).GetAwaiter().GetResult();
     }
 
-    private static Scene Render(int index)
+    private static Scene Render(int index, Script? onlyScript = null, bool validation = false, string[]? controls = null)
     {
-        const int width = 600, pitch = 45, height = 4 * pitch, stride = width * 4 + 12;
-        var labels = new Label[Scripts.Length];
+        const int width = 600, pitch = 45, stridePadding = 12;
+        int rowCount = onlyScript is null ? Scripts.Length : 1;
+        int height = Scripts.Length * pitch, stride = width * 4 + stridePadding;
+        var labels = new Label[rowCount];
         var visual = new DrawingVisual();
         using (var dc = visual.RenderOpen())
         {
             dc.DrawRectangle(new SolidColorBrush(Background), null, new Rect(0, 0, width, height));
             for (int row = 0; row < labels.Length; row++)
             {
-                int category = (row + index) % Scripts.Length;
-                var script = Scripts[category];
-                var sender = Senders[(3 * index + row) % Senders.Length];
+                int category = onlyScript is null ? (row + index) % Scripts.Length : Array.IndexOf(Scripts, onlyScript);
+                var script = onlyScript ?? Scripts[category];
+                var sender = validation ? ValidationSenders[(row + 3 * index) % ValidationSenders.Length]
+                    : Senders[(3 * index + row) % Senders.Length];
                 var palette = Palette[(category + index) % Palette.Length];
-                var body = script.Bodies[index];
+                var body = controls?[category] ?? (validation ? ValidationBodies[index][category] : script.Bodies[index]);
                 labels[row] = new(script.Name, sender, body, palette.Channel, default);
                 var text = new FormattedText($"[{sender}]: {body}", CultureInfo.GetCultureInfo(script.Locale),
-                    FlowDirection.LeftToRight, new Typeface(script.Font), 19 + 2 * ((row + index) % 4),
+                    FlowDirection.LeftToRight, new Typeface(script.Font), validation ? 16 + row * 2 : 19 + 2 * ((row + index) % 4),
                     new SolidColorBrush(palette.Color), 1);
                 int left = 10 + ((index * 7 + row * 3) % 17);
                 if (left + text.Width >= width || text.Height + 4 >= pitch)
@@ -109,6 +112,76 @@ internal static class LabeledReplay
         for (int row = 0; row < labels.Length; row++)
             labels[row] = labels[row] with { Ink = InkBounds(frame, row * pitch, (row + 1) * pitch) };
         return new(frame, labels);
+    }
+
+    internal static Scene[] CreateKoreanScenes()
+    {
+        var korean = Scripts.Single(script => script.Name == "KO");
+        return Enumerable.Range(0, korean.Bodies.Length).Select(index => Render(index, onlyScript: korean)).ToArray();
+    }
+
+    internal static Scene[] CreateMultilingualScenes() =>
+        Enumerable.Range(0, Scripts[0].Bodies.Length).Select(index => Render(index)).ToArray();
+
+    private static readonly string[] ValidationSenders = ["Iris", "Pixel", "Rain", "Sky", "Rex", "Orbit", "Leo"];
+    private static readonly string[][] ValidationBodies =
+    [
+        ["Need a shield", "천천히 가자", "右にスナイパー", "有人绕后"],
+        ["Back up now", "힐러 지켜줘", "前に出すぎ", "先别交大"],
+        ["2 on cart", "궁 90퍼", "あと少し", "还有两个人"],
+        ["Nice save!", "나이스!", "ありがとう", "打得漂亮"],
+        ["Focus D.Va", "왼쪽 위에 있어", "ヒールお願い", "左边有狙"],
+        ["Go right", "같이 들어가요", "一旦戻ろう", "等队友回来"],
+        ["They used both", "상대 궁 빠짐", "敵が来た", "对面没盾了"],
+        ["Wait 5 seconds", "잠깐만 기다려", "次で決めよう", "我们走右边"]
+    ];
+
+    internal static Scene[] CreateValidationScenes() =>
+        Enumerable.Range(0, ValidationBodies.Length).Select(index => Render(index, validation: true)).ToArray();
+
+    internal static Scene[] CreateNumberScenes() =>
+    [
+        Render(0, validation: true, controls: ["90", "궁 80퍼", "あと5秒", "还差3人"]),
+        Render(1, validation: true, controls: ["10", "3명 남았어", "残り20秒", "123"]),
+        Render(2, validation: true, controls: ["2", "90", "100", "还有30秒"]),
+        Render(3, validation: true, controls: ["30 seconds", "2층 조심", "3人", "0"])
+    ];
+
+    internal static void ExportMultilingualScenes(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        Scene[] scenes = CreateMultilingualScenes();
+        for (int index = 0; index < scenes.Length; index++)
+        {
+            Scene scene = scenes[index];
+            string stem = Path.Combine(directory, $"frame-{index:D2}");
+            BitmapSource bitmap = BitmapSource.Create(scene.Frame.Width, scene.Frame.Height, 96, 96,
+                PixelFormats.Pbgra32, null, scene.Frame.BgraData, scene.Frame.Stride);
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(bitmap));
+            using (var stream = File.Create(stem + ".png")) encoder.Save(stream);
+            File.WriteAllLines(stem + ".txt", scene.Labels.Select(label => $"[{label.Sender}]: {label.Body}"));
+        }
+    }
+
+    private sealed record Detection(string Text, double Left, double Top, double Right, double Bottom);
+    private sealed record Report(string Name, double Scale, double[] Milliseconds, Detection[][] Frames);
+
+    internal static int ScoreReport(string path)
+    {
+        var report = System.Text.Json.JsonSerializer.Deserialize<Report>(File.ReadAllBytes(path))
+            ?? throw new InvalidDataException("Empty OCR report");
+        var scenes = CreateMultilingualScenes();
+        if (report.Frames.Length != scenes.Length || report.Milliseconds.Length != scenes.Length ||
+            !double.IsFinite(report.Scale) || report.Scale <= 0)
+            throw new InvalidDataException("Invalid scale or frame count");
+        Program.Report(report.Name, report.Milliseconds, "ms");
+        var lines = report.Frames.Select(frame => frame.Select(d => new OcrLine(d.Text,
+            new RectD(d.Left / report.Scale, d.Top / report.Scale, d.Right / report.Scale,
+                d.Bottom / report.Scale))).ToArray()).ToArray();
+        EvaluateAsync(report.Name, null, scenes, Console.Out, report.Scale,
+            double.PositiveInfinity, 1, 0, 0, true, lines).GetAwaiter().GetResult();
+        return 0;
     }
 
     private static RectD InkBounds(CaptureFrame frame, int start, int end)
@@ -167,12 +240,14 @@ internal static class LabeledReplay
     }
 
     internal static async Task<int> EvaluateScalesAsync(string name, IOcrEngine engine, IReadOnlyList<Scene> scenes,
-        TextWriter output, double boxLimit, double rowLimit, double channelLimit, double parseLimit)
+        TextWriter output, double boxLimit, double rowLimit, double channelLimit, double parseLimit,
+        bool diagnosticOnly = false)
     {
         bool gatePassed = false;
         foreach (double scale in Scales)
         {
-            bool passed = await EvaluateAsync(name, engine, scenes, output, scale, boxLimit, rowLimit, channelLimit, parseLimit);
+            bool passed = await EvaluateAsync(name, engine, scenes, output, scale, boxLimit, rowLimit,
+                channelLimit, parseLimit, diagnosticOnly);
             if (scale == 1.5) gatePassed = passed;
         }
         return gatePassed ? 0 : 1;
@@ -199,20 +274,23 @@ internal static class LabeledReplay
         p95 <= boxLimit && extras == 0 && rowErrors + extras <= rowLimit * total && correctChannel >= channelLimit * total &&
         correctParse >= parseLimit * total;
 
-    private static async Task<bool> EvaluateAsync(string name, IOcrEngine engine, IReadOnlyList<Scene> scenes,
-        TextWriter output, double scale, double boxLimit, double rowLimit, double channelLimit, double parseLimit)
+    private static async Task<bool> EvaluateAsync(string name, IOcrEngine? engine, IReadOnlyList<Scene> scenes,
+        TextWriter output, double scale, double boxLimit, double rowLimit, double channelLimit, double parseLimit,
+        bool diagnosticOnly, OcrLine[][]? replay = null)
     {
         var inkErrors = new List<double>();
         var residuals = new List<(string Script, Edges Edges)>();
         var scores = new List<Score>();
         int extras = 0, dropped = 0;
-        foreach (var scene in scenes)
+        for (int index = 0; index < scenes.Count; index++)
         {
+            var scene = scenes[index];
             IReadOnlyList<OcrLine> raw = [];
             try
             {
-                raw = engine is OneOcrWorkerClient worker ? await worker.RecognizeWithGeometryAsync(scene.Frame, scale)
-                    : await engine.RecognizeAsync(scene.Frame, scale);
+                raw = replay is not null ? replay[index]
+                    : engine is OneOcrWorkerClient worker ? await worker.RecognizeWithGeometryAsync(scene.Frame, scale)
+                    : await engine!.RecognizeAsync(scene.Frame, scale);
             }
             catch (OcrFrameDroppedException ex) { dropped++; output.WriteLine($"{name} dropped frame: {ex.Message}"); }
             var lines = raw.Select(line => ChannelColorSampler.Apply(scene.Frame, line)).ToArray();
@@ -232,9 +310,10 @@ internal static class LabeledReplay
                 bool merged = hits.Any(line => scene.Labels.Count(other => Matches(line.BBox, other.Ink)) > 1);
                 bool unique = hits.Length == 1 && !merged;
                 var messages = parsed.Where(row => Matches(row.BBox, label.Ink)).ToArray();
-                bool exact = messages.Length == 1 && scene.Labels.Count(other => Matches(messages[0].BBox, other.Ink)) == 1
-                    && messages[0].Message is { } msg && msg.Channel == label.Channel &&
-                    msg.SenderName == label.Sender && msg.Body == label.Body;
+                bool body = messages.Length == 1 && scene.Labels.Count(other => Matches(messages[0].BBox, other.Ink)) == 1
+                    && messages[0].Message?.Body == label.Body;
+                bool exact = body && messages[0].Message is { } msg && msg.Channel == label.Channel &&
+                    msg.SenderName == label.Sender;
                 Edges? residual = unique ? Residual(hits[0].BBox, label.Ink) : null;
                 if (unique && hits[0].InkBox is { } measured)
                     inkErrors.Add(Residual(measured, label.Ink).MaxAbsolute);
@@ -245,7 +324,7 @@ internal static class LabeledReplay
                         $"  {name} {scale}x frame={scene.Frame.CapturedAtMs} {label.Script} {edge}"));
                 }
                 scores.Add(new(label, hits.Length, merged, residual?.MaxAbsolute,
-                    unique && hits[0].Channel == label.Channel, exact, string.Join(" | ", hits.Select(line => line.Text))));
+                    unique && hits[0].Channel == label.Channel, exact, body, string.Join(" | ", hits.Select(line => line.Text))));
             }
         }
         var boxes = scores.Select(row => row.BoxError).OfType<double>().Order().ToArray();
@@ -253,8 +332,9 @@ internal static class LabeledReplay
         int total = scores.Count, rowErrors = total - boxes.Length;
         int correctChannel = scores.Count(row => row.Channel), correctParse = scores.Count(row => row.Parsed);
         bool passed = Passes(p95, rowErrors, extras, total, correctChannel, correctParse, boxLimit, rowLimit, channelLimit, parseLimit);
-        output.WriteLine(FormattableString.Invariant(
-            $"{name} {scale}x: bbox P95={p95:F3}px (n={boxes.Length}, max={boxLimit}px), row errors={rowErrors + extras}/{total} (max {rowLimit:P0}), channel={correctChannel}/{total} (min {channelLimit:P0}), exact parse={correctParse}/{total} (min {parseLimit:P0}): {(passed ? "PASS" : "FAIL")}"));
+        output.WriteLine(diagnosticOnly
+            ? FormattableString.Invariant($"{name} {scale}x: bbox P95={p95:F3}px (n={boxes.Length}), row errors={rowErrors + extras}/{total}, channel={correctChannel}/{total}, exact parse={correctParse}/{total} (diagnostic)")
+            : FormattableString.Invariant($"{name} {scale}x: bbox P95={p95:F3}px (n={boxes.Length}, max={boxLimit}px), row errors={rowErrors + extras}/{total} (max {rowLimit:P0}), channel={correctChannel}/{total} (min {channelLimit:P0}), exact parse={correctParse}/{total} (min {parseLimit:P0}): {(passed ? "PASS" : "FAIL")}"));
         inkErrors.Sort();
         if (inkErrors.Count != 0)
             output.WriteLine(FormattableString.Invariant($"  InkBox shadow coverage={inkErrors.Count}/{total}, P95={inkErrors[(int)Math.Ceiling(.95 * inkErrors.Count) - 1]:F3}px (raw gate unchanged)"));
@@ -266,6 +346,9 @@ internal static class LabeledReplay
                 PrintResiduals(output, group.Key, group.Select(row => row.Edges).ToArray());
         }
         output.WriteLine($"  Missing={scores.Count(row => row.Hits == 0)}, split={scores.Count(row => row.Hits > 1)}, merged={scores.Count(row => row.Merged)}, extra OCR lines={extras}, dropped frames={dropped}/{scenes.Count}");
+        if (diagnosticOnly)
+            output.WriteLine($"  Parsed bodies={scores.Count(row => row.Body)}/{total}: " +
+                string.Join(", ", scores.GroupBy(row => row.Label.Script).Select(g => $"{g.Key}={g.Count(r => r.Body)}/{g.Count()}")));
         foreach (var group in scores.GroupBy(row => row.Label.Script))
             output.WriteLine($"  {group.Key}: channel={group.Count(row => row.Channel)}/{group.Count()}, exact={group.Count(row => row.Parsed)}/{group.Count()}");
         foreach (var row in scores.Where(row => !row.Parsed || !row.Channel || row.BoxError > boxLimit))

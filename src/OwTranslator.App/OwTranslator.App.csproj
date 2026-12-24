@@ -28,5 +28,6 @@
   <ItemGroup>
     <ProjectReference Include="../OwTranslator.Core/OwTranslator.Core.csproj" />
     <ProjectReference Include="../OwTranslator.Ocr/OwTranslator.Ocr.csproj" />
+    <PackageReference Include="RapidOcrNet" Version="3.0.0" />
   </ItemGroup>
 </Project>

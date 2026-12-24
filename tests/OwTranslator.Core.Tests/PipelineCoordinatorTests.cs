@@ -757,8 +757,8 @@ public sealed class PipelineCoordinatorTests : IDisposable
     [InlineData("[luckyFox]:까빙", "可惜差一点")]
     [InlineData("[Fox]:ㄲㅂ", "可惜差一点")]
     [InlineData("[Fox]:ㄹo?", "真的？")]
-    [InlineData("[Fox]:조선말로해라", "说韩语吧")]
-    [InlineData("[Fox]:가지가지한다", "真是什么花样都有")]
+    [InlineData("[]:조선말로해라", "说韩语吧")]
+    [InlineData("[]:가지가지한다", "真是什么花样都有")]
     public async Task KoreanChatReachesOverlayEvenWhenAiIsUnavailable(string text, string expected)
     {
         var config = new AppConfig { TranslationMode = TranslationMode.Ai, AiTimeoutMs = 3500, AllowAiFallback = false };
@@ -776,7 +776,34 @@ public sealed class PipelineCoordinatorTests : IDisposable
         var result = await commit.Completion.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(MessageStatus.Translated, result.Status);
         Assert.Equal(expected, Assert.Single(subject.Visible).TranslatedText);
+        if (text.StartsWith("[]"))
+        {
+            Assert.False(result.MayTranslateRemotely);
+            Assert.False(result.MayUseAsContext);
+            var restored = rows[0] with { Text = text.Replace("[]", "[Fox]") };
+            clock.Advance(TimeSpan.FromMilliseconds(750));
+            Assert.Empty(ObserveRows([restored], subject, background: 1));
+            clock.Advance(TimeSpan.FromMilliseconds(750));
+            Assert.Empty(ObserveRows([restored], subject, background: 2));
+        }
         Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task EmptyKoreanNameWithNoGlossaryHitNeedsAConfirmedSenderBeforeDispatch()
+    {
+        var row = new OcrLine("[]:지금 모여주세요", new(0, 25, 180, 45), ChatChannel.All, 1);
+        Assert.Empty(ObserveRows([row]));
+        var original = await Assert.Single(After(250, 0, row)).Completion;
+        Assert.Equal(MessageStatus.SkippedLocal, original.Status);
+        Assert.False(translator.Calls.Reader.TryRead(out _));
+        var complete = row with { Text = "[Peer]:지금 모여주세요" };
+        Assert.Empty(After(750, 1, complete));
+        var result = Assert.Single(After(250, 1, complete));
+        var call = await Next();
+        Assert.Equal("지금 모여주세요", call.Request.Text);
+        call.Reply.SetResult(new("现在集合", ProviderId.EdgeFree));
+        Assert.Equal(original.Seq, (await result.Completion).Seq);
     }
 
     [Fact]

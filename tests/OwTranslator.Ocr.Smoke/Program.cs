@@ -22,6 +22,41 @@ internal static class Program
     private static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (args is ["--rapidocr-field", var samples, var output, var passes])
+        {
+            try { return RapidOcrReplay.Field(samples, output, int.Parse(passes)); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args is ["--rapidocr-dual-replay", var korean, var chinese])
+        {
+            try { return RapidOcrReplay.RunDual(Path.GetFullPath(korean), Path.GetFullPath(chinese)); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args is ["--rapidocr-ko-replay", var appExe, var modelDirectory])
+        {
+            try { return RapidOcrReplay.Run(Path.GetFullPath(appExe), Path.GetFullPath(modelDirectory), RapidOcrModelProfile.KoreanPpOcrV5); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args is ["--rapidocr-multilingual-replay", var multilingualAppExe, var multilingualModelDirectory])
+        {
+            try { return RapidOcrReplay.Run(Path.GetFullPath(multilingualAppExe), Path.GetFullPath(multilingualModelDirectory), RapidOcrModelProfile.MultilingualPpOcrV6Small); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args is ["--rapidocr-ch-replay", var chineseAppExe, var chineseModelDirectory])
+        {
+            try { return RapidOcrReplay.Run(Path.GetFullPath(chineseAppExe), Path.GetFullPath(chineseModelDirectory), RapidOcrModelProfile.ChinesePpOcrV5); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args is ["--score-ocr", var report])
+        {
+            try { return LabeledReplay.ScoreReport(report); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+        if (args is ["--export-tesseract-replay" or "--export-ocr", var fixtureDirectory])
+        {
+            try { LabeledReplay.ExportMultilingualScenes(Path.GetFullPath(fixtureDirectory)); return 0; }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
         if (args is ["--replay-recording", var recording]) return RecordingReplay.Run(recording, Console.Out);
         if (args is ["--oneocr-worker", var pipe, var observed])
         {

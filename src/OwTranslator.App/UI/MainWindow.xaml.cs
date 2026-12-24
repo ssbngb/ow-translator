@@ -510,6 +510,7 @@ public partial class MainWindow : Window
         {
             OcrEngineMode.OneOcr => "OneOCR",
             OcrEngineMode.WindowsOcr => "Windows OCR",
+            OcrEngineMode.RapidOcr => "实验 RapidOCR",
             _ => "OCR 未就绪"
         };
         OcrActiveBackendText.Text = ocrName;
@@ -537,7 +538,12 @@ public partial class MainWindow : Window
             ? status.OcrFailure
             : winOcrGap
                 ? status.WindowsOcrWarning!
-                : (status.ActiveOcr == OcrEngineMode.OneOcr ? "独立隔离进程运行" : "系统原生兜底");
+                : status.ActiveOcr switch
+                {
+                    OcrEngineMode.OneOcr => "独立隔离进程运行",
+                    OcrEngineMode.RapidOcr => "第三方实验引擎 · 本地运行",
+                    _ => "系统原生识别"
+                };
         OcrDiagnosticText.ToolTip = winOcrGap ? status.WindowsOcrWarning : null;
         OcrInstallLangBtn.Visibility = winOcrGap ? Visibility.Visible : Visibility.Collapsed;
         OcrRecoveryPanel.Visibility = status.OcrState is OcrEngineState.OcrEngineStalled or OcrEngineState.OcrUnavailable
@@ -1474,12 +1480,8 @@ public partial class MainWindow : Window
     private void OcrModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (loadingControls) return;
-        var mode = GetSelectedTag(OcrModeCombo) switch
-        {
-            "OneOcr" => OcrEngineMode.OneOcr,
-            "WindowsOcr" => OcrEngineMode.WindowsOcr,
-            _ => OcrEngineMode.Auto
-        };
+        OcrEngineMode mode = Enum.TryParse(GetSelectedTag(OcrModeCombo), out OcrEngineMode selected)
+            ? selected : OcrEngineMode.Auto;
         TryApplyConfig(host.Config with { OcrEngineMode = mode }, $"OCR 模式已切换为：{mode}", Section.Ocr);
     }
 

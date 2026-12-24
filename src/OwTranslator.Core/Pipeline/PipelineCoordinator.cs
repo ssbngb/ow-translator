@@ -387,8 +387,20 @@ public sealed class PipelineCoordinator : IDisposable
             }
             if (message.Status == MessageStatus.Pending && !message.MayTranslateRemotely)
             {
-                message = message with { Status = MessageStatus.SkippedLocal };
-                consensus.Timeline.SetTerminalMessage(message);
+                // Missing sender: a dictionary hit can be displayed, but no cache,
+                // remote queue or AI context is allowed even if lookup fails.
+                ChatMessage? resolved = null;
+                if (remaining > 0 && translator is HybridTranslator dictionary)
+                    gate.TryAccept(policy.Generation, message.TimelineEpoch, () =>
+                    {
+                        if (!dictionary.TryGlossary(message.Body, message.SourceLang, target, out var text)) return;
+                        health.RecordLocalFastHit();
+                        Trace?.Write("provider", new { message.TimelineEpoch, message.Seq, provider = ProviderId.LocalGlossary, code = "glossary", elapsedMs = 0 });
+                        resolved = RecordTerminal(message, MessageStatus.Translated, text);
+                    });
+                var terminal = resolved ?? RecordTerminal(message, MessageStatus.SkippedLocal, null);
+                scheduled.Add(new(commit with { Message = terminal, SuppressAutoTargetLangUpdate = true }, Task.FromResult(terminal)));
+                continue;
             }
             if (message.Status != MessageStatus.Pending)
             {

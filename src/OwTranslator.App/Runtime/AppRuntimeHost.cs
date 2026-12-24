@@ -35,6 +35,8 @@ public sealed class AppRuntimeHost : IDisposable
     private readonly IDisposable? ownedCapturer;
     private readonly IGameWindowLocator games;
     private readonly WindowsMediaOcrEngine windows;
+    private readonly IOcrEngine rapidOcr;
+    private readonly IDisposable? ownedRapidOcr;
     private readonly Win32ReplyClipboard? ownedClipboard;
     private readonly IReplyClipboard replyClipboard;
     private readonly Func<bool, OneOcrWorkerClient> createWorker;
@@ -104,7 +106,7 @@ public sealed class AppRuntimeHost : IDisposable
         IReplyClipboard? clipboard = null, IForegroundWindowService? foregroundService = null,
         ITranslator? replyTranslator = null, Func<bool, OneOcrWorkerClient>? createWorker = null,
         Func<IReadOnlyList<PhysicalRect>>? monitorBounds = null, FieldRecording? recording = null,
-        string? diagnosticsDirectory = null)
+        string? diagnosticsDirectory = null, IOcrEngine? rapidOcr = null)
     {
         this.store = store;
         this.glossary = glossary;
@@ -135,12 +137,19 @@ public sealed class AppRuntimeHost : IDisposable
         }
         else this.capturer = capturer;
         this.windows = windows ?? new WindowsMediaOcrEngine(config.OcrLanguagePriority);
+        if (rapidOcr is null)
+        {
+            var createdRapidOcr = RapidOcrEngine.CreateForApp();
+            this.rapidOcr = createdRapidOcr;
+            ownedRapidOcr = createdRapidOcr;
+        }
+        else this.rapidOcr = rapidOcr;
         string appExe = Path.Combine(AppContext.BaseDirectory, "OwTranslator.App.exe");
         var runtimeLocator = new OneOcrRuntimeLocator();
         ocrCacheDirectory = runtimeLocator.CacheDirectory;
         this.createWorker = createWorker ?? (recheck => new(appExe, runtimeLocator, recheck));
         worker = this.createWorker(false);
-        engines = new(oneOcr ?? worker, this.windows, config.OcrEngineMode);
+        engines = new(oneOcr ?? worker, this.windows, config.OcrEngineMode, this.rapidOcr);
         patrol = new(pipeline, this.capturer, engines);
         if (clipboard == null) ownedClipboard = new();
         replyClipboard = clipboard ?? ownedClipboard!;
@@ -1164,11 +1173,13 @@ public sealed class AppRuntimeHost : IDisposable
         var state = !monitoring.Running ? MonitoringState.Stopped : calibrating ? MonitoringState.Calibrating :
             paused ? MonitoringState.Paused : block.HasValue && observationState == MonitoringState.Monitoring ?
                 MonitoringState.Blocked : observationState;
-        OcrEngineMode? mode = active == null ? null : ReferenceEquals(active, windows) ? OcrEngineMode.WindowsOcr : OcrEngineMode.OneOcr;
+        OcrEngineMode? mode = active == null ? null : ReferenceEquals(active, windows) ? OcrEngineMode.WindowsOcr :
+            ReferenceEquals(active, rapidOcr) ? OcrEngineMode.RapidOcr : OcrEngineMode.OneOcr;
+        string? ocrFailure = ReferenceEquals(active, rapidOcr) ? (rapidOcr as RapidOcrEngine)?.LastFailure : worker.LastFailure;
         var winOcrCoverage = mode == OcrEngineMode.WindowsOcr && engines.State == OcrEngineState.Ready
             ? GetWindowsOcrLanguageCoverage() : null;
         return new(state, paused ? recalibrationReason : block, foreground, mode, engines.State, config.TranslationMode,
-            health, pipeline.CaptureGeneration, pipeline.TimelineEpoch, worker.LastFailure, observedRect)
+            health, pipeline.CaptureGeneration, pipeline.TimelineEpoch, ocrFailure, observedRect)
         {
             WindowsOcrWarningBadge = winOcrCoverage?.DashboardBadge,
             WindowsOcrWarning = winOcrCoverage?.DashboardSummary,
@@ -1222,6 +1233,7 @@ public sealed class AppRuntimeHost : IDisposable
         Task cancellation = lifetime.CancelAsync();
         translator.ProviderObserved -= OnProviderObserved;
         ReplyBar.Dispose();
+        ownedRapidOcr?.Dispose();
         ownedClipboard?.Dispose();
         ownedCapturer?.Dispose();
         var activeRec = pipeline.Recording;
@@ -1248,6 +1260,10 @@ public sealed class AppRuntimeHost : IDisposable
         {
             System.Diagnostics.Trace.TraceInformation("OCR shutdown settled ({0}).", error.GetType().Name);
         }
-        finally { lifetime.Dispose(); }
+        finally
+        {
+            ownedRapidOcr?.Dispose();
+            lifetime.Dispose();
+        }
     }
 }
