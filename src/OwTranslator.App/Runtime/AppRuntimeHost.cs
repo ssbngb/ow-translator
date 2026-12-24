@@ -35,8 +35,8 @@ public sealed class AppRuntimeHost : IDisposable
     private readonly IDisposable? ownedCapturer;
     private readonly IGameWindowLocator games;
     private readonly WindowsMediaOcrEngine windows;
-    private readonly IOcrEngine rapidOcr;
-    private readonly IDisposable? ownedRapidOcr;
+    private IOcrEngine? rapidOcr;
+    private IDisposable? ownedRapidOcr;
     private readonly Win32ReplyClipboard? ownedClipboard;
     private readonly IReplyClipboard replyClipboard;
     private readonly Func<bool, OneOcrWorkerClient> createWorker;
@@ -137,13 +137,7 @@ public sealed class AppRuntimeHost : IDisposable
         }
         else this.capturer = capturer;
         this.windows = windows ?? new WindowsMediaOcrEngine(config.OcrLanguagePriority);
-        if (rapidOcr is null)
-        {
-            var createdRapidOcr = RapidOcrEngine.CreateForApp();
-            this.rapidOcr = createdRapidOcr;
-            ownedRapidOcr = createdRapidOcr;
-        }
-        else this.rapidOcr = rapidOcr;
+        this.rapidOcr = rapidOcr;
         string appExe = Path.Combine(AppContext.BaseDirectory, "OwTranslator.App.exe");
         var runtimeLocator = new OneOcrRuntimeLocator();
         ocrCacheDirectory = runtimeLocator.CacheDirectory;
@@ -1175,7 +1169,7 @@ public sealed class AppRuntimeHost : IDisposable
                 MonitoringState.Blocked : observationState;
         OcrEngineMode? mode = active == null ? null : ReferenceEquals(active, windows) ? OcrEngineMode.WindowsOcr :
             ReferenceEquals(active, rapidOcr) ? OcrEngineMode.RapidOcr : OcrEngineMode.OneOcr;
-        string? ocrFailure = ReferenceEquals(active, rapidOcr) ? (rapidOcr as RapidOcrEngine)?.LastFailure : worker.LastFailure;
+        string? ocrFailure = ReferenceEquals(active, rapidOcr) ? null : worker.LastFailure;
         var winOcrCoverage = mode == OcrEngineMode.WindowsOcr && engines.State == OcrEngineState.Ready
             ? GetWindowsOcrLanguageCoverage() : null;
         return new(state, paused ? recalibrationReason : block, foreground, mode, engines.State, config.TranslationMode,

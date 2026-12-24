@@ -20,6 +20,7 @@
     <None Update="Fixtures/field-chat-20261217.jsonl" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../../src/OwTranslator.Core/OwTranslator.Core.csproj" />
     <ProjectReference Include="../../src/OwTranslator.Ocr/OwTranslator.Ocr.csproj" />
+    <ProjectReference Include="../../src/OwTranslator.RapidOcrWorker/OwTranslator.RapidOcrWorker.csproj" />
     <ProjectReference Include="../../src/OwTranslator.App/OwTranslator.App.csproj" />
     <ProjectReference Include="../OwTranslator.Ocr.Smoke/OwTranslator.Ocr.Smoke.csproj" />
   </ItemGroup>

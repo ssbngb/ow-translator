@@ -17,6 +17,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OwTranslator.Core.Tests", "
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OwTranslator.Ocr.Smoke", "tests\OwTranslator.Ocr.Smoke\OwTranslator.Ocr.Smoke.csproj", "{A959BE2E-F518-4BAB-9BE3-CF49A3DB4ED6}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OwTranslator.RapidOcrWorker", "src\OwTranslator.RapidOcrWorker\OwTranslator.RapidOcrWorker.csproj", "{327B2CB2-9829-4360-AED3-5915C9694535}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -87,6 +89,18 @@ Global
 		{A959BE2E-F518-4BAB-9BE3-CF49A3DB4ED6}.Release|x64.Build.0 = Release|Any CPU
 		{A959BE2E-F518-4BAB-9BE3-CF49A3DB4ED6}.Release|x86.ActiveCfg = Release|Any CPU
 		{A959BE2E-F518-4BAB-9BE3-CF49A3DB4ED6}.Release|x86.Build.0 = Release|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Debug|x64.Build.0 = Debug|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Debug|x86.Build.0 = Debug|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Release|Any CPU.Build.0 = Release|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Release|x64.ActiveCfg = Release|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Release|x64.Build.0 = Release|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Release|x86.ActiveCfg = Release|Any CPU
+		{327B2CB2-9829-4360-AED3-5915C9694535}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -97,5 +111,6 @@ Global
 		{21A49BEC-4171-4443-BEDB-3079BCFF61CC} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{BBF75BE8-C342-4847-887E-6200B9DFCBEE} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
 		{A959BE2E-F518-4BAB-9BE3-CF49A3DB4ED6} = {0AB3BF05-4346-4AA6-1389-037BE0695223}
+		{327B2CB2-9829-4360-AED3-5915C9694535} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

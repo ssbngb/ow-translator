@@ -10,7 +10,4 @@
     <InternalsVisibleTo Include="OwTranslator.Ocr.Smoke" />
     <ProjectReference Include="../OwTranslator.Core/OwTranslator.Core.csproj" />
   </ItemGroup>
-  <ItemGroup>
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.27.0" />
-  </ItemGroup>
 </Project>

@@ -188,7 +188,7 @@ public sealed class FeedbackLogTests : IDisposable
         log.Write("performance", new { workingSet = 95L * 1048576 });
         foreach (string path in new[] { "blank", "identical", "detected" })
             log.Write("recognized", new { elapsedMs = 8,
-                rapid = new OwTranslator.Ocr.RapidScanStats(path, 4, 3, 1) });
+                rapid = new ExternalOcrScanStats(path, 4, 3, 1) });
         log.Stop();
         using var zip = ZipFile.OpenRead(await log.ExportAsync(folder));
         string summary = Read(zip, "summary.txt");

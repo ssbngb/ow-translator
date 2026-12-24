@@ -7,7 +7,7 @@ namespace OwTranslator.Ocr;
 
 public enum RapidOcrModelProfile { KoreanPpOcrV5, ChinesePpOcrV5, MultilingualPpOcrV6Small }
 
-public sealed class RapidOcrEngine : IOcrEngine, IDisposable
+public sealed class RapidOcrEngine : IOcrEngine, IScanStatsProvider, IPatrolCadenceProvider, IDisposable
 {
     private const string DefaultDetModelName = "ch_PP-OCRv5_mobile_det.onnx";
 
@@ -21,7 +21,9 @@ public sealed class RapidOcrEngine : IOcrEngine, IDisposable
     private OcrEngineState state;
     private string? lastFailure;
     private bool disposed;
-    internal RapidScanStats? LastScan { get; private set; }
+    public ExternalOcrScanStats? LastScan { get; private set; }
+    public int BurstIntervalMs => 500;
+    public int SteadyIntervalMs => 1000;
 
     public static string DefaultModelDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),

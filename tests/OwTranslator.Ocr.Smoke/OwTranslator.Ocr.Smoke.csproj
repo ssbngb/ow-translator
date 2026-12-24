@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/OwTranslator.Ocr/OwTranslator.Ocr.csproj" />
+    <ProjectReference Include="../../src/OwTranslator.RapidOcrWorker/OwTranslator.RapidOcrWorker.csproj" />
   </ItemGroup>
 </Project>

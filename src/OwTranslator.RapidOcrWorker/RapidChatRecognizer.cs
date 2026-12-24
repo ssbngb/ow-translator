@@ -1,9 +1,8 @@
 using Microsoft.ML.OnnxRuntime;
 using OwTranslator.Core.Models;
+using OwTranslator.Core.Pipeline;
 
 namespace OwTranslator.Ocr;
-
-internal readonly record struct RapidScanStats(string Path, int Boxes, int Reused, int Korean);
 
 internal sealed class RapidChatRecognizer : IDisposable
 {
@@ -14,7 +13,7 @@ internal sealed class RapidChatRecognizer : IDisposable
     private readonly RapidLineReader general;
     private readonly RapidLineReader korean;
     private readonly RapidFrameCache cache = new();
-    internal RapidScanStats Stats { get; private set; }
+    internal ExternalOcrScanStats Stats { get; private set; }
 
     internal IReadOnlyList<OcrLine>? TryReuse(CaptureFrame frame, int width, int height)
     {
