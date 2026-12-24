@@ -368,7 +368,19 @@ public sealed class WindowInteractionTests
         Assert.True(main.BasicLogCheck.IsChecked);
         Assert.False(main.ScreenshotCheck.IsEnabled);
         Assert.False(main.DetailExportButton.IsEnabled);
+        Assert.False(main.MarkMomentButton.IsEnabled);
         Assert.False(toggle.IsChecked);
+
+        // Select 256 MiB capacity and Periodic500ms mode.
+        main.DetailedCapacityCombo.SelectedIndex = 2; // 256 MiB
+        main.ScreenshotModeCombo.SelectedIndex = 1;   // Periodic500ms
+        Assert.Equal(256L * 1024 * 1024, host.DetailedCapacityBytes);
+        Assert.Equal(ScreenshotCaptureMode.Periodic500ms, host.DetailedScreenshotMode);
+        main.DetailedCapacityCombo.SelectedIndex = 1; // back to 128 MiB default
+        main.ScreenshotModeCombo.SelectedIndex = 0;   // back to SmartKeyframe default
+        Assert.Equal(128L * 1024 * 1024, host.DetailedCapacityBytes);
+        Assert.Equal(ScreenshotCaptureMode.SmartKeyframe, host.DetailedScreenshotMode);
+
         toggle.IsChecked = true;
         Assert.True(main.ScreenshotCheck.IsEnabled);
         Assert.False(main.ScreenshotCheck.IsChecked);
@@ -377,15 +389,19 @@ public sealed class WindowInteractionTests
         main.ScreenshotCheck.IsChecked = false;
         Assert.False(host.ScreenshotsEnabled);
         Assert.Contains("等待", Assert.IsType<TextBlock>(main.FindName("DebugRecordingStateText")).Text);
+        // Stopping monitoring must NOT stop an active/waiting detailed recording.
+        host.StopMonitoring();
+        main.RefreshDebugRecordingForTest();
+        Assert.True(toggle.IsChecked);
+        Assert.True(host.DebugRecording.Enabled);
+
         toggle.IsChecked = false;
         Assert.Contains("关闭", Assert.IsType<TextBlock>(main.FindName("DebugRecordingStateText")).Text);
-        toggle.IsChecked = true;
-        host.StopMonitoring();
-        PumpUntil(main.Dispatcher, () => toggle.IsChecked == false);
         Assert.False(host.DebugRecording.Enabled);
         var guide = Assert.IsType<TextBlock>(main.FindName("DebugUsageText")).Text;
         Assert.Contains("停止监控", guide);
         Assert.Contains("重新", guide);
+        Assert.Contains("Ctrl+Alt+F9", guide);
         Assert.Contains("玩家名", Assert.IsType<TextBlock>(main.FindName("DebugPrivacyText")).Text);
         double width = main.Width, height = main.Height;
         main.Width = main.MinWidth;

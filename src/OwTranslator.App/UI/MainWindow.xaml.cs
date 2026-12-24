@@ -259,6 +259,12 @@ public partial class MainWindow : Window
 
     private nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
+        if (msg == GlobalHotkeyManager.WmHotkey && !isExiting && wParam == DiagnosticMarkerHotkeyId)
+        {
+            handled = true;
+            HandleMarkerHotkey();
+            return 0;
+        }
         if (msg == GlobalHotkeyManager.WmHotkey && !isExiting && host.Config.HasAcceptedPrivacyNotice &&
             hotkeys != null && hotkeys.TryGetAction(wParam, out var action))
         {
@@ -338,6 +344,7 @@ public partial class MainWindow : Window
         host.SuggestedDisplayNameChanged -= OnSuggestedDisplayNameChanged;
         host.SuggestionInvalidated -= OnSuggestionInvalidated;
         hwndSource?.RemoveHook(WndProc);
+        UnregisterMarkerHotkey();
         hotkeys?.Dispose();
         tray.Dispose();
         overlayWindow.PlacementChanged -= replyBarWindow.QueueLayout;
@@ -360,6 +367,7 @@ public partial class MainWindow : Window
     {
         if (isExiting) return;
         isExiting = true;
+        UnregisterMarkerHotkey();
         CancelSandbox();
         glossarySearch.Stop();
         Close();

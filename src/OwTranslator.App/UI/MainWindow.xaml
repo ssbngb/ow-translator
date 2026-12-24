@@ -798,13 +798,13 @@
                     <StackPanel x:Name="PageDebugBody" Margin="0,0,0,96">
                         <StackPanel.RenderTransform><TranslateTransform x:Name="PageDebugSlide" Y="0" /></StackPanel.RenderTransform>
                         <TextBlock Text="日志与反馈" Style="{StaticResource LargePageTitle}" />
-                        <TextBlock Text="遇到问题时，导出一个 ZIP 发给开发者。日志只保存在本机，退出前请导出。"
+                        <TextBlock Text="遇到问题时，导出一个 ZIP 发给开发者。日志只保存在本机；未导出的详细录制会在退出时自动清理。"
                                    Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,0,0,16" />
                         <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,14">
                             <StackPanel>
-                                <CheckBox x:Name="BasicLogCheck" Style="{StaticResource SwitchCheckBox}" Content="自动记录基础日志"
+                                <CheckBox x:Name="BasicLogCheck" Style="{StaticResource SwitchCheckBox}" Content="自动记录基础日志（滚动保留最近 2 小时）"
                                           Checked="DebugModeCheck_Changed" Unchecked="DebugModeCheck_Changed" />
-                                <TextBlock Text="排查卡顿、翻译慢或请求失败。不含聊天正文、玩家名和截图。" TextWrapping="Wrap"
+                                <TextBlock Text="排查卡顿、翻译慢或请求失败。已去重状态轮询噪音，不含聊天正文、玩家名和截图。" TextWrapping="Wrap"
                                            Style="{StaticResource MutedHint}" Margin="0,6,0,8" />
                                 <TextBlock x:Name="BasicLogStateText" TextWrapping="Wrap" />
                                 <Button x:Name="BasicExportButton" Style="{StaticResource PrimaryButton}" Content="导出基础日志 ZIP"
@@ -813,18 +813,47 @@
                         </Border>
                         <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,14">
                             <StackPanel>
-                                <CheckBox x:Name="DebugModeCheck" Style="{StaticResource SwitchCheckBox}" Content="详细诊断（含聊天原文和玩家名）"
+                                <CheckBox x:Name="DebugModeCheck" Style="{StaticResource SwitchCheckBox}" Content="详细诊断（含聊天原文和玩家名，流式缓存到本地）"
                                           Checked="DebugModeCheck_Changed" Unchecked="DebugModeCheck_Changed" />
-                                <TextBlock Text="排查重复翻译或漏翻。开启后会记录当前及最近的聊天，支持离线回放。"
-                                           Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,6,0,10" />
+                                <TextBlock Text="排查重复翻译、漏翻或识别误差。由你手动启停，支持游戏模式与演示模式，流式落盘不占高内存。"
+                                           Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,6,0,12" />
+                                <Grid Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="12" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="截图策略" Style="{StaticResource FieldLabel}" />
+                                        <ComboBox x:Name="ScreenshotModeCombo" SelectionChanged="DetailedOptions_Changed">
+                                            <ComboBoxItem Content="智能关键帧（推荐，变化/报错才抓）" Tag="SmartKeyframe" IsSelected="True" />
+                                            <ComboBoxItem Content="全量定时（每 500ms 一帧）" Tag="Periodic500ms" />
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="临时缓存上限（不限时长）" Style="{StaticResource FieldLabel}" />
+                                        <ComboBox x:Name="DetailedCapacityCombo" SelectionChanged="DetailedOptions_Changed">
+                                            <ComboBoxItem Content="64 MiB" Tag="64" />
+                                            <ComboBoxItem Content="128 MiB（推荐）" Tag="128" IsSelected="True" />
+                                            <ComboBoxItem Content="256 MiB" Tag="256" />
+                                            <ComboBoxItem Content="512 MiB" Tag="512" />
+                                        </ComboBox>
+                                    </StackPanel>
+                                </Grid>
                                 <CheckBox x:Name="ScreenshotCheck" Style="{StaticResource SwitchCheckBox}" Content="附带聊天选区截图"
                                           Checked="DebugModeCheck_Changed" Unchecked="DebugModeCheck_Changed" />
-                                <TextBlock Text="仅排查识别或框选问题时需要。取消勾选会移除缓存中的截图。"
+                                <TextBlock Text="智能关键帧只在聊天变化、新消息提交、识别异常或手动标记时抓图，无重复浪费。取消勾选立即删除临时截图。"
                                            Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,6,0,10" />
                                 <TextBlock x:Name="DebugRecordingStateText" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" />
                                 <TextBlock x:Name="DebugRecordingDetailsText" Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,4,0,0" />
-                                <Button x:Name="DetailExportButton" Style="{StaticResource SecondaryButton}" Content="导出详细日志 ZIP"
-                                        Margin="0,10,0,0" HorizontalAlignment="Left" Click="ExportFeedback_Click" />
+                                <TextBlock x:Name="MarkerHotkeyHintText" Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed" />
+                                <WrapPanel Margin="0,10,0,0">
+                                    <Button x:Name="DetailExportButton" Style="{StaticResource SecondaryButton}" Content="导出详细日志 ZIP"
+                                            Margin="0,0,8,4" Click="ExportFeedback_Click" />
+                                    <Button x:Name="MarkMomentButton" Style="{StaticResource SecondaryButton}" Content="标记此刻（Ctrl+Alt+F9）"
+                                            Margin="0,0,0,4" Click="MarkMoment_Click"
+                                            ToolTip="游戏内按 Ctrl+Alt+F9 可不切窗直接标记并抓当前帧；切出游戏后点此按钮也会自动附带切出前的最新游戏画面。" />
+                                </WrapPanel>
                             </StackPanel>
                         </Border>
                         <TextBlock x:Name="DebugRecordingWarningText" Foreground="{DynamicResource BannerErrorTextBrush}"
@@ -839,12 +868,12 @@
                         <TextBlock Text="使用方法" Style="{StaticResource GroupHeader}" />
                         <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,14">
                             <TextBlock x:Name="DebugUsageText" TextWrapping="Wrap" LineHeight="24"
-                                       Text="1. 在游戏模式下启动监控。需要复现重翻时，请先开启详细诊断，再按 Enter 开关聊天框。&#10;2. 出现问题后可立即导出，也可先停止监控。打开反馈文件夹，检查 ZIP 内容后再分享，并附上问题发生的时间。&#10;3. 停止监控后详细诊断会关闭，重新开启会替换上次详细日志。退出或清空缓存不会删除已导出的 ZIP。" />
+                                       Text="1. 先开启详细诊断（按需勾选「附带聊天选区截图」），再打游戏或进靶场复现问题。&#10;2. 看到漏翻或乱翻时，可在游戏内直接按 Ctrl+Alt+F9 标记此刻并抓原图；切出游戏后点「标记此刻」也会自动附带切出前的最新游戏画面。&#10;3. 中途停止监控或重新框选不会关闭详细诊断；需要结束时手动关闭开关即可。随时可导出 ZIP，点「打开反馈文件夹」会直接定位到刚导出的文件。" />
                         </Border>
                         <TextBlock Text="记录内容与隐私" Style="{StaticResource GroupHeader}" />
                         <Border Style="{StaticResource InsetGroupCard}" Padding="16,14">
                             <TextBlock x:Name="DebugPrivacyText" TextWrapping="Wrap" LineHeight="23"
-                                       Text="基础日志包含运行环境、引擎设置、处理耗时和错误码。详细诊断还包含 OCR 原文、玩家名、位置、频道和时间线（含此前最多 40 条历史及待确认消息）。日志不记录 API 密钥、代理凭据、请求体、翻译响应正文或剪贴板内容，不会自动上传。&#10;开关仅本次运行有效。每份日志在内存中滚动保留最近 30 分钟，最多 32 MiB。可选截图最多 120 张，共 8 MiB。演示模式不采集。" />
+                                       Text="基础日志包含运行环境、引擎设置、处理耗时和错误码，纯内存滚动保留最近 2 小时（最多 32 MiB），不含聊天与玩家名。详细诊断还包含 OCR 原文、玩家名、位置、频道、时间线和手动标记，流式写入本地临时目录，不限时长并按所选容量上限滚动保留（超限时优先覆盖较早未标记截图，保留手动标记原图）。&#10;日志不记录 API 密钥、代理凭据、请求体、翻译响应正文或剪贴板内容，不会自动上传。取消勾选截图会立刻删除临时 PNG；清空缓存或退出软件会自动删除未导出的临时录制，已导出的 ZIP 仍保留。" />
                         </Border>
                     </StackPanel>
                 </ScrollViewer>
