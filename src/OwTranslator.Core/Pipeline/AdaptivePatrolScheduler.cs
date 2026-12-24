@@ -80,11 +80,18 @@ public sealed class AdaptivePatrolScheduler
                 if (slot.BurstActivity is long lastActivity && now - lastActivity >= 4000)
                     slot.BurstActivity = null;
 
+                int burstMs = 250, steadyMs = 750;
+                if (engine is IPatrolCadenceProvider cadence)
+                {
+                    burstMs = Math.Max(100, cadence.BurstIntervalMs);
+                    steadyMs = Math.Max(burstMs, cadence.SteadyIntervalMs);
+                }
+
                 long sinceOcr = now - slot.LastOcr;
                 bool needsScan = signature != slot.LastScannedSignature;
                 bool signatureChanged = needsScan, compared = false, probed = false;
-                bool compareDue = now - slot.LastComparison >= 750;
-                if (!needsScan && (compareDue || slot.PartialRetry && sinceOcr >= 250) && slot.LastSuccess is { } baseline)
+                bool compareDue = now - slot.LastComparison >= steadyMs;
+                if (!needsScan && (compareDue || slot.PartialRetry && sinceOcr >= burstMs) && slot.LastSuccess is { } baseline)
                 {
                     if (compareDue) slot.LastComparison = now;
                     compared = true;
@@ -106,8 +113,8 @@ public sealed class AdaptivePatrolScheduler
                     slot.BandPresent = bright;
                 }
                 bool retry = confirmationExpired && !slot.RetriedStaticFrame && !needsScan;
-                bool due = sinceOcr >= 250 && (hasPendingCandidate || slot.BurstActivity != null || retry || slot.PartialRetry)
-                    || sinceOcr >= 750 && needsScan
+                bool due = sinceOcr >= burstMs && (hasPendingCandidate || slot.BurstActivity != null || retry || slot.PartialRetry)
+                    || sinceOcr >= steadyMs && needsScan
                     || !needsScan && slot.EmptyRetryMs > 0 && sinceOcr >= slot.EmptyRetryMs
                     || confirmationExpired && sinceOcr >= 1500;
                 if (Recording is { Active: true, Detailed: true } trace)
