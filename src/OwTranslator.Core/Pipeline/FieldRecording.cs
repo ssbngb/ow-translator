@@ -66,8 +66,8 @@ internal sealed class FieldRecording(string directory, TimeProvider clock, Func<
         {
             var stats = feedback?.Stats;
             return new(directory, Waiting || Active, Waiting, !Active && !Completion.IsCompleted,
-                started, started ? Math.Max(0, EndMs - (stats is { Bytes: > 0 } s ? s.Start : startedAt)) : 0,
-                stats?.Images ?? Volatile.Read(ref images), stats is { } f ? f.Bytes + f.ImageBytes : Volatile.Read(ref bytes),
+                started, started ? Math.Max(0, EndMs - (stats is { EventBytes: > 0 } s ? s.Start : startedAt)) : 0,
+                stats?.Images ?? Volatile.Read(ref images), stats is { } f ? (int)Math.Min(int.MaxValue, f.TotalBytes) : Volatile.Read(ref bytes),
                 stats?.Trimmed ?? imageLimit, Volatile.Read(ref dropped), Volatile.Read(ref skippedImages),
                 Volatile.Read(ref imageErrors), Volatile.Read(ref failureCode));
         }

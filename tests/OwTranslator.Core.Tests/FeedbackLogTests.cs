@@ -82,7 +82,7 @@ public sealed class FeedbackLogTests : IDisposable
     public async Task TimeWindowExportsOneReplayableStartAndCanRetryAfterIoError()
     {
         var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
-            feedback: new(true, false, "test"));
+            feedback: new FeedbackLog(true, false, "test", windowMs: 30 * 60 * 1000));
         for (int minute = 0; minute <= 31; minute++)
         {
             log.Checkpoint(1, 1, new(), new MultiFrameConsensus(() => 0, 1, 1).ExportRecordingState());
@@ -211,5 +211,43 @@ public sealed class FeedbackLogTests : IDisposable
         Assert.Contains("420 ms", summary);
         Assert.Contains("重试 1 次", summary);
         Assert.DoesNotContain("example", summary);
+    }
+
+    [Fact]
+    public void BasicLogRetainsTwoHoursAndSeparatesEventTrimFromImageCap()
+    {
+        var log = new FeedbackLog(true, true, "test", imageLimit: 3);
+        log.Append(0, "start", new { });
+        log.Append(90L * 60 * 1000, "recognized", new { elapsedMs = 20 });
+        Assert.False(log.Stats.EventsTrimmed);
+        Assert.False(log.Stats.ImagesCapped);
+        Assert.Equal(0, log.Stats.Start);
+
+        log.AddImage(log.ImageGeneration, 1000, "1000.png", [1, 2]);
+        log.AddImage(log.ImageGeneration, 2000, "2000.png", [3, 4]);
+        Assert.True(log.Stats.ImagesCapped);
+        Assert.False(log.Stats.EventsTrimmed);
+
+        log.Append(121L * 60 * 1000, "start", new { });
+        Assert.True(log.Stats.EventsTrimmed);
+    }
+
+    [Fact]
+    public async Task SummaryListsMarkedMomentsAtTopWithoutExposingChatText()
+    {
+        var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
+            feedback: new FeedbackLog(true, false, "test"));
+        log.Checkpoint(1, 1, new());
+        clock.Advance(TimeSpan.FromSeconds(45));
+        log.Write("commit", new { timelineEpoch = 1, senderName = "SecretPlayer", body = "SecretChat" });
+        log.Write("marker", new { note = "韩文漏翻", frameCapturedAtMs = 43800L, frameAgeMs = 1200L, hasFrame = true });
+        log.Stop();
+        using var zip = ZipFile.OpenRead(await log.ExportAsync(folder));
+        string summary = Read(zip, "summary.txt");
+        Assert.Contains("手动标记时刻", summary);
+        Assert.Contains("00:00:45", summary);
+        Assert.Contains("韩文漏翻", summary);
+        Assert.DoesNotContain("SecretPlayer", summary);
+        Assert.DoesNotContain("SecretChat", summary);
     }
 }
