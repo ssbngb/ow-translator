@@ -15,7 +15,10 @@ using OwTranslator.Core.Models;
 using OwTranslator.Core.Pipeline;
 using OwTranslator.Core.Storage;
 using OwTranslator.Core.Translation;
+using OwTranslator.Ocr;
 using OwTranslator.Ocr.Capture;
+using OwTranslator.Ocr.Imaging;
+using OwTranslator.Ocr.WinOcr;
 using Xunit;
 
 namespace OwTranslator.Core.Tests;
@@ -98,8 +101,11 @@ public sealed class WindowInteractionTests
             string configPath = Path.Combine(directory.FullName, "config.json");
             var stagedTranslation = new StagedTranslation();
             var clipboard = new WindowClipboard();
+            var winOcrBackend = new FakeWinRtBackend("en-US", "ko-KR", "ja-JP", "zh-Hans-CN");
+            var windowsOcr = new WindowsMediaOcrEngine(["en-US", "ko-KR", "ja-JP", "zh-Hans-CN"], winOcrBackend);
+            var fakeOneOcr = new FakeReadyOcrEngine();
             using var host = new AppRuntimeHost(new ConfigStore(configPath), new GlossaryStore(glossary),
-                TimeProvider.System, new GameWindowLocator(), null, null, null,
+                TimeProvider.System, new GameWindowLocator(), null, windowsOcr, fakeOneOcr,
                 DisplayWorkAreaProvider.GetVirtualDesktopBounds, clipboard, replyTranslator: stagedTranslation);
             host.UpdateConfig(host.Config with
             {
@@ -119,6 +125,7 @@ public sealed class WindowInteractionTests
                 MeasureGlossarySearch(main);
                 CheckGlossaryEdits(main, host, glossary);
                 CheckOverlayUpdates();
+                CheckWindowsOcrLanguageWarning(main, host, winOcrBackend);
                 CheckDefaultEndpointConfirmation(main, host, configPath);
                 var notice = new PrivacyNoticeWindow { Opacity = 0, ShowInTaskbar = false };
                 notice.ContentRendered += (_, _) => notice.Close();
@@ -160,6 +167,65 @@ public sealed class WindowInteractionTests
             finally { main.ExitApplication(); }
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    private static void CheckWindowsOcrLanguageWarning(MainWindow main, AppRuntimeHost host, FakeWinRtBackend backend)
+    {
+        var originalMode = host.Config.OcrEngineMode;
+        try
+        {
+            backend.Installed = ["en-US", "zh-Hans-CN"];
+            host.RefreshWindowsOcrLanguages();
+            host.UpdateConfig(host.Config with { OcrEngineMode = OcrEngineMode.WindowsOcr });
+            PumpUntil(main.Dispatcher, () => main.OcrActiveBackendText.Text == "Windows OCR" &&
+                main.OcrHealthStateText.Text == "· 缺语言包");
+            Assert.Contains("韩语、日语", main.OcrDiagnosticText.Text);
+            Assert.Equal(Visibility.Visible, main.OcrInstallLangBtn.Visibility);
+            Assert.Equal(Visibility.Visible, main.WindowsOcrLangWarningText.Visibility);
+            Assert.Contains("光学字符识别", main.WindowsOcrLangWarningText.Text);
+
+            main.OcrInstallLangBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.True(main.NavGlossaryOcr.IsChecked);
+
+            backend.Installed = ["en-US", "ko-KR", "ja-JP", "zh-Hans-CN"];
+            host.RefreshWindowsOcrLanguages();
+            PumpUntil(main.Dispatcher, () => main.OcrHealthStateText.Text == "· 就绪");
+            Assert.Equal(Visibility.Collapsed, main.OcrInstallLangBtn.Visibility);
+            Assert.Equal(Visibility.Collapsed, main.WindowsOcrLangWarningText.Visibility);
+
+            backend.Installed = ["en-US"];
+            host.RefreshWindowsOcrLanguages();
+            PumpUntil(main.Dispatcher, () => main.OcrHealthStateText.Text == "· 缺语言包");
+            host.UpdateConfig(host.Config with { OcrEngineMode = OcrEngineMode.OneOcr });
+            PumpUntil(main.Dispatcher, () => main.OcrActiveBackendText.Text == "OneOCR");
+            Assert.Equal("· 就绪", main.OcrHealthStateText.Text);
+            Assert.Equal(Visibility.Collapsed, main.OcrInstallLangBtn.Visibility);
+        }
+        finally
+        {
+            backend.Installed = ["en-US", "ko-KR", "ja-JP", "zh-Hans-CN"];
+            host.RefreshWindowsOcrLanguages();
+            host.UpdateConfig(host.Config with { OcrEngineMode = originalMode });
+            main.NavDashboard.IsChecked = true;
+            PumpUntil(main.Dispatcher, () => main.PageDashboard.Visibility == Visibility.Visible);
+        }
+    }
+
+    private sealed class FakeWinRtBackend(params string[] available) : IWinRtOcrBackend
+    {
+        public IReadOnlyList<string> Installed { get; set; } = available;
+        public IReadOnlyList<string> AvailableLanguages { get; private set; } = [];
+        public int MaxImageDimension => 2000;
+        public void RefreshAvailableLanguages() => AvailableLanguages = Installed;
+        public Task<IReadOnlyList<WindowsOcrLine>> RecognizeAsync(string languageTag, ScaledOcrImage image, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<WindowsOcrLine>>([]);
+    }
+
+    private sealed class FakeReadyOcrEngine : IOcrEngine
+    {
+        public OcrEngineState State => OcrEngineState.Ready;
+        public Task<IReadOnlyList<OcrLine>> RecognizeAsync(CaptureFrame frame, double scaleOverride = 0, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<OcrLine>>([]);
     }
 
     private sealed class UpdateFixture

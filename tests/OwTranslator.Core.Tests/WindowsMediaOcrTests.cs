@@ -38,6 +38,35 @@ public sealed class WindowsMediaOcrTests
     }
 
     [Fact]
+    public void WindowsOcrLanguageDiagnosticsReportsMissingForeignPacksAndInactivePriorityPacks()
+    {
+        var missing = WindowsOcrLanguageDiagnostics.Inspect(["en-US", "zh-Hans-CN"], ["en-US", "zh-Hans-CN"]);
+        Assert.True(missing.HasGap);
+        Assert.Equal(["韩语", "日语"], missing.MissingInstalled);
+        Assert.Empty(missing.InactiveInstalled);
+        Assert.Equal("· 缺语言包", missing.DashboardBadge);
+        Assert.Contains("韩语、日语", missing.DashboardSummary);
+        Assert.Contains("光学字符识别", missing.SettingsWarning);
+
+        var inactive = WindowsOcrLanguageDiagnostics.Inspect(
+            ["zh-Hans-CN", "en-US", "ko-KR", "ja-JP"],
+            ["zh-Hans-CN", "en-US", "ko-KR"]);
+        Assert.True(inactive.HasGap);
+        Assert.Empty(inactive.MissingInstalled);
+        Assert.Equal(["日语"], inactive.InactiveInstalled);
+        Assert.Equal("· 语言不全", inactive.DashboardBadge);
+        Assert.Contains("日语", inactive.DashboardSummary);
+        Assert.Contains("前 3", inactive.DashboardSummary);
+        Assert.Contains("日语", inactive.SettingsWarning);
+
+        var complete = WindowsOcrLanguageDiagnostics.Inspect(["en-GB", "ko", "ja-JP"], ["en-GB", "ko", "ja-JP"]);
+        Assert.False(complete.HasGap);
+        Assert.Null(complete.DashboardBadge);
+        Assert.Null(complete.DashboardSummary);
+        Assert.Null(complete.SettingsWarning);
+    }
+
+    [Fact]
     public async Task InstalledLanguagesRunOnceInPriorityOrderAndWordsMapBeforeUnion()
     {
         var backend = new Backend("ja-JP", "en-US") { MaxImageDimension = 9 };

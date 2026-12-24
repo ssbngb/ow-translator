@@ -24,6 +24,10 @@ public sealed record ProviderHealth(ProviderStatus Edge, ProviderStatus MyMemory
 
 public sealed record RuntimeStatusSnapshot(MonitoringState MonitoringState, CaptureStatus? PauseReason,
     ForegroundState Foreground, OcrEngineMode? ActiveOcr, OcrEngineState OcrState, TranslationMode TranslationMode,
-    ProviderHealth Providers, long CaptureGeneration, long TimelineEpoch, string? OcrFailure, PhysicalRect? CaptureRect);
+    ProviderHealth Providers, long CaptureGeneration, long TimelineEpoch, string? OcrFailure, PhysicalRect? CaptureRect)
+{
+    public string? WindowsOcrWarningBadge { get; init; }
+    public string? WindowsOcrWarning { get; init; }
+}
 
 public sealed record SandboxTranslation(ParsedMessage? Parsed, TranslationResult? Translation);

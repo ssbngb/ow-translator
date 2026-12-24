@@ -505,26 +505,37 @@ public partial class MainWindow : Window
             _ => "OCR 未就绪"
         };
         OcrActiveBackendText.Text = ocrName;
-        OcrHealthStateText.Text = status.OcrState switch
-        {
-            OcrEngineState.Ready => "· 就绪",
-            OcrEngineState.Recovering => "· 准备中",
-            OcrEngineState.OcrEngineStalled => "· 卡死",
-            OcrEngineState.OcrUnavailable => "· 不可用",
-            _ => $"· {status.OcrState}"
-        };
-        OcrHealthStateText.Foreground = status.OcrState switch
-        {
-            OcrEngineState.Ready => StatusGreenBrush,
-            OcrEngineState.Recovering => StatusYellowBrush,
-            _ => StatusRedBrush
-        };
-        OcrDiagnosticText.Text = string.IsNullOrWhiteSpace(status.OcrFailure)
-            ? (status.ActiveOcr == OcrEngineMode.OneOcr ? "独立隔离进程运行" : "系统原生兜底")
-            : status.OcrFailure;
+        bool winOcrGap = status.ActiveOcr == OcrEngineMode.WindowsOcr && status.OcrState == OcrEngineState.Ready &&
+            !string.IsNullOrWhiteSpace(status.WindowsOcrWarning);
+        OcrHealthStateText.Text = winOcrGap
+            ? (status.WindowsOcrWarningBadge ?? "· 缺语言包")
+            : status.OcrState switch
+            {
+                OcrEngineState.Ready => "· 就绪",
+                OcrEngineState.Recovering => "· 准备中",
+                OcrEngineState.OcrEngineStalled => "· 卡死",
+                OcrEngineState.OcrUnavailable => "· 不可用",
+                _ => $"· {status.OcrState}"
+            };
+        OcrHealthStateText.Foreground = winOcrGap
+            ? StatusYellowBrush
+            : status.OcrState switch
+            {
+                OcrEngineState.Ready => StatusGreenBrush,
+                OcrEngineState.Recovering => StatusYellowBrush,
+                _ => StatusRedBrush
+            };
+        OcrDiagnosticText.Text = !string.IsNullOrWhiteSpace(status.OcrFailure)
+            ? status.OcrFailure
+            : winOcrGap
+                ? status.WindowsOcrWarning!
+                : (status.ActiveOcr == OcrEngineMode.OneOcr ? "独立隔离进程运行" : "系统原生兜底");
+        OcrDiagnosticText.ToolTip = winOcrGap ? status.WindowsOcrWarning : null;
+        OcrInstallLangBtn.Visibility = winOcrGap ? Visibility.Visible : Visibility.Collapsed;
         OcrRecoveryPanel.Visibility = status.OcrState is OcrEngineState.OcrEngineStalled or OcrEngineState.OcrUnavailable
             ? Visibility.Visible
             : Visibility.Collapsed;
+        UpdateWindowsOcrLanguageWarning();
 
         string modeLabel = status.TranslationMode switch
         {
@@ -1481,6 +1492,11 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OcrInstallLangBtn_Click(object sender, RoutedEventArgs e)
+    {
+        NavGlossaryOcr.IsChecked = true;
+    }
+
     private void OpenWindowsLanguageSettings_Click(object sender, RoutedEventArgs e)
     {
         try { Process.Start(new ProcessStartInfo("ms-settings:regionlanguage") { UseShellExecute = true }); }
@@ -1493,6 +1509,14 @@ public partial class MainWindow : Window
         var installed = host.GetInstalledWindowsOcrLanguages();
         if (installed.Count == 0) InstalledLangsList.Items.Add("（未检测到可用语言包）");
         else foreach (string lang in installed) InstalledLangsList.Items.Add(lang);
+        UpdateWindowsOcrLanguageWarning();
+    }
+
+    private void UpdateWindowsOcrLanguageWarning()
+    {
+        string? warning = host.GetWindowsOcrLanguageCoverage().SettingsWarning;
+        WindowsOcrLangWarningText.Text = warning ?? "";
+        WindowsOcrLangWarningText.Visibility = string.IsNullOrWhiteSpace(warning) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void RefreshWindowsOcrLanguages_Click(object sender, RoutedEventArgs e)

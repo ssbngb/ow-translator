@@ -1014,6 +1014,8 @@ public sealed class AppRuntimeHost : IDisposable
     public void RestoreDefaultQuickCallouts() =>
         UpdateConfig(current => current with { QuickCallouts = AppConfig.DefaultQuickCallouts });
     public IReadOnlyList<string> GetInstalledWindowsOcrLanguages() => windows.AvailableLanguages;
+    public WindowsOcrLanguageCoverage GetWindowsOcrLanguageCoverage() =>
+        WindowsOcrLanguageDiagnostics.Inspect(windows.AvailableLanguages, windows.Languages);
     public void RefreshWindowsOcrLanguages()
     {
         windows.RefreshAvailableLanguages();
@@ -1035,8 +1037,14 @@ public sealed class AppRuntimeHost : IDisposable
             paused ? MonitoringState.Paused : block.HasValue && observationState == MonitoringState.Monitoring ?
                 MonitoringState.Blocked : observationState;
         OcrEngineMode? mode = active == null ? null : ReferenceEquals(active, windows) ? OcrEngineMode.WindowsOcr : OcrEngineMode.OneOcr;
+        var winOcrCoverage = mode == OcrEngineMode.WindowsOcr && engines.State == OcrEngineState.Ready
+            ? GetWindowsOcrLanguageCoverage() : null;
         return new(state, paused ? recalibrationReason : block, foreground, mode, engines.State, config.TranslationMode,
-            health, pipeline.CaptureGeneration, pipeline.TimelineEpoch, worker.LastFailure, observedRect);
+            health, pipeline.CaptureGeneration, pipeline.TimelineEpoch, worker.LastFailure, observedRect)
+        {
+            WindowsOcrWarningBadge = winOcrCoverage?.DashboardBadge,
+            WindowsOcrWarning = winOcrCoverage?.DashboardSummary
+        };
     }
 
     private void PublishStatus()
