@@ -49,7 +49,7 @@ public sealed class AppRuntimeHostTests : IDisposable
         string waitingDirectory = host.DebugRecording.Directory;
         host.SetDebugRecording(true);
         Assert.Equal(waitingDirectory, host.DebugRecording.Directory);
-        host.StopMonitoring();
+        host.SetDebugRecording(false);
         Assert.False(host.DebugRecording.Enabled);
         Assert.False(Directory.Exists(waitingDirectory));
         Assert.Equal(before, File.ReadAllText(Path.Combine(folder, "config.json")));
@@ -68,18 +68,18 @@ public sealed class AppRuntimeHostTests : IDisposable
             var status = host.DebugRecording;
             directories.Add(status.Directory);
             Assert.True(status.Enabled);
-            if (i == 0) host.SetDebugRecording(false);
-            else host.StopMonitoring();
+            host.SetDebugRecording(false);
             Assert.False(host.DebugRecording.Enabled);
             await Until(() => !host.DebugRecording.Saving);
             Assert.Null(host.DebugRecording.FailureCode);
             string archive = await host.ExportFeedbackAsync();
-            System.IO.Compression.ZipFile.ExtractToDirectory(archive, status.Directory);
-            Assert.True(File.Exists(Path.Combine(status.Directory, "summary.txt")));
-            Assert.Empty(Directory.GetFiles(status.Directory, "*.png"));
+            string extractDir = Path.Combine(folder, $"extract-{i}");
+            System.IO.Compression.ZipFile.ExtractToDirectory(archive, extractDir);
+            Assert.True(File.Exists(Path.Combine(extractDir, "summary.txt")));
+            Assert.Empty(Directory.GetFiles(extractDir, "*.png"));
             var output = new StringWriter();
             Assert.True(OwTranslator.Ocr.Smoke.RecordingReplay.Run(
-                Path.Combine(status.Directory, "session.jsonl"), output) == 0, output.ToString());
+                Path.Combine(extractDir, "session.jsonl"), output) == 0, output.ToString());
         }
         Assert.NotEqual(directories[0], directories[1]);
         host.Dispose();
@@ -124,14 +124,17 @@ public sealed class AppRuntimeHostTests : IDisposable
         int calls = engine.Calls;
         await Until(() => engine.Calls >= calls + 2);
         string archive = await host.ExportFeedbackAsync(true);
-        string path = host.DebugRecording.Directory;
-        System.IO.Compression.ZipFile.ExtractToDirectory(archive, path);
-        string session = Path.Combine(path, "session.jsonl");
+        Assert.Equal(archive, host.LastExportedFeedbackPath);
+        string extractDir = Path.Combine(folder, "live-extract");
+        System.IO.Compression.ZipFile.ExtractToDirectory(archive, extractDir);
+        string session = Path.Combine(extractDir, "session.jsonl");
         Assert.Contains("keep left", File.ReadAllText(session));
-        Assert.Empty(Directory.GetFiles(path, "*.png"));
+        Assert.Empty(Directory.GetFiles(extractDir, "*.png"));
         var replay = new StringWriter();
         Assert.True(OwTranslator.Ocr.Smoke.RecordingReplay.Run(session, replay) == 0, replay.ToString());
         host.StopMonitoring();
+        Assert.True(host.DebugRecording.Enabled);
+        host.SetDebugRecording(false);
         host.SetBasicLogging(true);
         host.StartMonitoring();
         Assert.True(host.FeedbackStatus.Enabled);
@@ -140,6 +143,104 @@ public sealed class AppRuntimeHostTests : IDisposable
         host.ClearFeedback();
         Assert.False(host.DebugRecording.Started);
         Assert.True(host.FeedbackStatus.Enabled);
+    }
+
+    [Fact]
+    public async Task StopMonitoringDoesNotTerminateOrOverwriteActiveDetailedSession()
+    {
+        host.SetDetailedOptions(64L * 1024 * 1024, ScreenshotCaptureMode.SmartKeyframe);
+        host.StartMonitoring();
+        await Until(() => engine.Calls > 0);
+        host.SetDebugRecording(true, screenshots: true);
+        engine.Text = "[Kim]: first match";
+        capture.Blue = 90;
+        await Until(() => host.DebugRecording.Started && host.DebugRecording.Images >= 1);
+
+        host.StopMonitoring();
+        Assert.True(host.DebugRecording.Enabled);
+
+        engine.Text = "[Lee]: second match";
+        capture.Blue = 140;
+        int prevCalls = engine.Calls;
+        host.StartMonitoring();
+        await Until(() => engine.Calls >= prevCalls + 2);
+        host.SetDebugRecording(false);
+        string zipPath = await host.ExportFeedbackAsync(true);
+        using var zip = System.IO.Compression.ZipFile.OpenRead(zipPath);
+        using var reader = new StreamReader(zip.GetEntry("session.jsonl")!.Open());
+        string jsonl = await reader.ReadToEndAsync();
+        Assert.Contains("first match", jsonl);
+        Assert.Contains("second match", jsonl);
+    }
+
+    [Fact]
+    public async Task PollDeduplicatesRepeatedBlockedEventsToStateChangesAndTenSecondHeartbeat()
+    {
+        game.Foreground = ForegroundState.ExternalForeground;
+        host.StartMonitoring();
+        for (int i = 0; i < 15; i++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(50));
+            await Task.Delay(5);
+        }
+        clock.Advance(TimeSpan.FromSeconds(11));
+        await Task.Delay(30);
+        host.StopMonitoring();
+        string zipPath = await host.ExportFeedbackAsync(false);
+        using var zip = System.IO.Compression.ZipFile.OpenRead(zipPath);
+        using var reader = new StreamReader(zip.GetEntry("events.jsonl")!.Open());
+        int blockedCount = (await reader.ReadToEndAsync())
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Count(line => line.Contains("\"kind\":\"blocked\""));
+        Assert.InRange(blockedCount, 1, 3);
+    }
+
+    [Fact]
+    public async Task MarkDiagnosticMomentRecordsMarkerAndSavesLastGameFrameAfterAltTab()
+    {
+        host.StartMonitoring();
+        host.SetDebugRecording(true, screenshots: true);
+        await Until(() => host.DebugRecording.Started && engine.Calls > 0);
+
+        game.Foreground = ForegroundState.ExternalForeground;
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.True(host.MarkDiagnosticMoment("韩文没翻"));
+        host.SetDebugRecording(false);
+        string zipPath = await host.ExportFeedbackAsync(true);
+        using var zip = System.IO.Compression.ZipFile.OpenRead(zipPath);
+        Assert.Contains(zip.Entries, e => e.Name.EndsWith("-mark.png", StringComparison.Ordinal));
+        using var reader = new StreamReader(zip.GetEntry("summary.txt")!.Open());
+        string summary = await reader.ReadToEndAsync();
+        Assert.Contains("手动标记时刻", summary);
+        Assert.Contains("韩文没翻", summary);
+    }
+
+    [Fact]
+    public async Task StartupSweepsOrphanedTempSessionsAndDisposeCleansActiveSession()
+    {
+        string diagDir = Path.Combine(folder, "diag-sweep");
+        string orphan = Path.Combine(diagDir, ".sessions", "old-crash");
+        Directory.CreateDirectory(orphan);
+        File.WriteAllText(Path.Combine(orphan, "session.jsonl"), "{}");
+        string keepZip = Path.Combine(diagDir, "OWTranslator-detailed-keep.zip");
+        File.WriteAllText(keepZip, "zip");
+
+        using var runtime = new AppRuntimeHost(store, new GlossaryStore(), clock, game, capture, windows,
+            engine, () => new(-1920, -200, 3840, 1500), clipboard, new Foreground(),
+            monitorBounds: () => monitors, diagnosticsDirectory: diagDir);
+        Assert.False(Directory.Exists(orphan));
+        Assert.True(File.Exists(keepZip));
+
+        runtime.StartMonitoring();
+        runtime.SetDebugRecording(true, screenshots: true);
+        await Until(() => runtime.DebugRecording.Started);
+        string liveDir = runtime.DebugRecording.Directory;
+        Assert.True(Directory.Exists(liveDir));
+
+        runtime.Dispose();
+        Assert.True(await runtime.ShutdownCompletion.WaitAsync(TimeSpan.FromSeconds(4)));
+        Assert.False(Directory.Exists(liveDir));
+        Assert.True(File.Exists(keepZip));
     }
 
     [Fact]
@@ -791,7 +892,8 @@ public sealed class AppRuntimeHostTests : IDisposable
             Interlocked.Increment(ref FindCalls);
             return WindowVisible ? Window : null;
         }
-        public ForegroundState GetForegroundState(nint game, nint reply) => ForegroundState.GameForeground;
+        public ForegroundState Foreground { get; set; } = ForegroundState.GameForeground;
+        public ForegroundState GetForegroundState(nint game, nint reply) => Foreground;
     }
 
     private sealed class Capturer(ManualTimeProvider clock) : IScreenCapturer

@@ -114,6 +114,7 @@ public sealed class AppRuntimeHost : IDisposable
         this.monitorBounds = monitorBounds;
         this.diagnosticsDirectory = diagnosticsDirectory ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OWTranslator", "Diagnostics");
+        DiskFeedbackStore.CleanupOrphanedSessions(this.diagnosticsDirectory);
         config = store.Load();
         ValidateConfig(config);
         monitoring = new(sync, clock, TimeSpan.FromMilliseconds(50));
@@ -162,30 +163,73 @@ public sealed class AppRuntimeHost : IDisposable
     internal string DiagnosticsDirectory => diagnosticsDirectory;
     private FieldRecording? basicLog, detailedLog;
     private bool basicEnabled = true;
+    private long detailedCapacityBytes = DiskFeedbackStore.DefaultCapacityBytes;
+    private ScreenshotCaptureMode detailedScreenshotMode = ScreenshotCaptureMode.SmartKeyframe;
+    private string? lastExportedFeedbackPath;
+    private (string Kind, string Key, long Timestamp)? lastPollTrace;
     private long? lastSample;
     internal bool BasicEnabled { get { lock (sync) return basicEnabled; } }
     internal bool ScreenshotsEnabled { get { lock (sync) return detailedLog?.Screenshots == true; } }
     internal bool LegacyRecording { get { lock (sync) return detailedLog?.Legacy == true; } }
+    internal long DetailedCapacityBytes { get { lock (sync) return detailedCapacityBytes; } }
+    internal ScreenshotCaptureMode DetailedScreenshotMode { get { lock (sync) return detailedScreenshotMode; } }
+    internal string? LastExportedFeedbackPath { get { lock (sync) return lastExportedFeedbackPath; } }
     private FieldRecording.Snapshot EmptyLog => new(diagnosticsDirectory,
-        false, false, false, false, 0, 0, 0, false, 0, 0, 0, null);
+        false, false, false, false, 0, 0, 0, false, 0, 0, 0, null, detailedCapacityBytes);
     internal FieldRecording.Snapshot DebugRecording { get { lock (sync) return detailedLog?.Status ?? EmptyLog; } }
     internal FieldRecording.Snapshot FeedbackStatus { get { lock (sync) return basicLog?.Status ?? EmptyLog; } }
+
+    internal void SetDetailedOptions(long capacityBytes, ScreenshotCaptureMode mode)
+    {
+        lock (sync)
+        {
+            EnsureOpen();
+            detailedCapacityBytes = Math.Clamp(capacityBytes, 16L * 1024 * 1024, 1024L * 1024 * 1024);
+            detailedScreenshotMode = mode;
+            if (detailedLog is { Legacy: false } current)
+                current.ScreenshotMode = mode;
+        }
+    }
 
     private FieldRecording CreateLog(bool detailed, bool screenshots = false)
     {
         var previous = pipeline.Recording;
-        var log = new FieldRecording(Path.Combine(diagnosticsDirectory, $"{clock.GetLocalNow():yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}"),
-            clock, EncodePng, durationSeconds: null, feedback: new FeedbackLog(detailed, screenshots, Updates.AppRelease.CurrentVersion));
+        string id = $"{clock.GetLocalNow():yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}";
+        string dir = detailed
+            ? Path.Combine(diagnosticsDirectory, DiskFeedbackStore.SessionsFolderName, id)
+            : Path.Combine(diagnosticsDirectory, id);
+        IFeedbackStore storeImpl = detailed
+            ? new DiskFeedbackStore(dir, screenshots, Updates.AppRelease.CurrentVersion, detailedCapacityBytes)
+            : new FeedbackLog(false, false, Updates.AppRelease.CurrentVersion);
+        var log = new FieldRecording(dir, clock, EncodePng, durationSeconds: null,
+            feedback: storeImpl, screenshotMode: detailedScreenshotMode);
         pipeline.Recording = log;
         lastSample = null;
+        lastPollTrace = null;
         if (previous != null) shutdown.Track(previous.Completion);
         return log;
+    }
+
+    private void TrackRecordingDisposal(FieldRecording? recording)
+    {
+        if (recording == null) return;
+        recording.Stop();
+        shutdown.Track(DisposeRecordingAfterDrainAsync(recording));
+    }
+
+    private static async Task DisposeRecordingAfterDrainAsync(FieldRecording recording)
+    {
+        try { await recording.Completion.ConfigureAwait(false); }
+        catch { /* Best-effort drain before cleanup. */ }
+        finally { recording.Dispose(); }
     }
 
     private void StartBasicLog()
     {
         if (!basicEnabled || config.DemoMode || pipeline.Recording is { Active: true } or { Waiting: true }) return;
+        var oldBasic = basicLog;
         basicLog = CreateLog(false);
+        if (oldBasic != null && !ReferenceEquals(oldBasic, basicLog)) TrackRecordingDisposal(oldBasic);
         basicLog.Checkpoint(pipeline.CaptureGeneration, pipeline.TimelineEpoch, config);
     }
 
@@ -211,8 +255,18 @@ public sealed class AppRuntimeHost : IDisposable
                 if (monitoring.Running) StartBasicLog();
                 return;
             }
-            if (detailedLog is { } current && current.Status.Enabled) current.SetScreenshots(screenshots);
-            else detailedLog = CreateLog(true, screenshots);
+            if (detailedLog is { } current && current.Status.Enabled)
+            {
+                current.SetScreenshots(screenshots);
+                current.ScreenshotMode = detailedScreenshotMode;
+            }
+            else
+            {
+                var oldDetailed = detailedLog;
+                detailedLog = CreateLog(true, screenshots);
+                if (oldDetailed != null && !ReferenceEquals(oldDetailed, detailedLog))
+                    TrackRecordingDisposal(oldDetailed);
+            }
         }
     }
 
@@ -225,17 +279,61 @@ public sealed class AppRuntimeHost : IDisposable
         }
     }
 
-    internal Task<string> ExportFeedbackAsync(bool? detailed = null)
+    internal bool MarkDiagnosticMoment(string? note = null)
     {
+        FieldRecording? active;
+        CaptureSelection? selection = null;
+        long gen = 0, epoch = 0;
+        lock (sync)
+        {
+            EnsureOpen();
+            active = detailedLog;
+            if (active == null || !active.Active) return false;
+            if (monitoring.Running && !calibrating && !manuallyPaused && !redetecting &&
+                checkedGeometry is { } geometry && transientBlock == null &&
+                (config.DemoMode || foreground == ForegroundState.GameForeground))
+            {
+                uint pid = monitoredGame?.Pid ?? 0;
+                nint hwnd = config.DemoMode ? 0 : (games.Find(c => !IsManuallyStopped(c))?.Handle ?? 0);
+                selection = new CaptureSelection(geometry.Anchor, hwnd, pid, geometry.MaxDimension,
+                    geometry.DisplayGeneration, geometry.Demo, replyVisible ? replyHwnd : 0, overlayHwnd);
+                gen = pipeline.CaptureGeneration;
+                epoch = pipeline.TimelineEpoch;
+            }
+        }
+
+        CaptureFrame? liveFrame = null;
+        if (selection != null)
+        {
+            try
+            {
+                var cap = capturer.Capture(selection, gen, epoch);
+                if (cap.Status == CaptureStatus.Captured && cap.Frame is { } captured)
+                {
+                    liveFrame = new CaptureFrame(captured.Width, captured.Height, captured.Stride,
+                        (byte[])captured.BgraData.Clone(), captured.CapturedAtMs,
+                        captured.CaptureGeneration, captured.TimelineEpoch);
+                }
+            }
+            catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException) { }
+        }
+        return active.MarkMoment(liveFrame, note);
+    }
+
+    internal async Task<string> ExportFeedbackAsync(bool? detailed = null)
+    {
+        Task<string> export;
         lock (sync)
         {
             EnsureOpen();
             var log = (detailed ?? detailedLog?.Status.Started == true) ? detailedLog : basicLog;
             if (log == null) throw new InvalidOperationException();
-            var export = log.ExportAsync(diagnosticsDirectory);
+            export = log.ExportAsync(diagnosticsDirectory);
             shutdown.Track(export);
-            return export;
         }
+        string path = await export.ConfigureAwait(false);
+        lock (sync) { if (!disposed) lastExportedFeedbackPath = path; }
+        return path;
     }
 
     internal void ClearFeedback()
@@ -243,8 +341,12 @@ public sealed class AppRuntimeHost : IDisposable
         lock (sync)
         {
             EnsureOpen();
+            var oldBasic = basicLog;
+            var oldDetailed = detailedLog;
             StopDebugRecording();
             pipeline.Recording = basicLog = detailedLog = null;
+            TrackRecordingDisposal(oldBasic);
+            if (!ReferenceEquals(oldDetailed, oldBasic)) TrackRecordingDisposal(oldDetailed);
             if (monitoring.Running) StartBasicLog();
         }
     }
@@ -254,7 +356,8 @@ public sealed class AppRuntimeHost : IDisposable
 
     private void SampleDiagnostics(GameWindowInfo? game)
     {
-        if (config.DemoMode || pipeline.Trace is not { Legacy: false } log) return;
+        if (pipeline.Trace is not { Legacy: false } log) return;
+        if (config.DemoMode && !log.AllowDemoMode) return;
         if (log.NeedsCheckpoint) pipeline.CheckpointRecording();
         if (lastSample.HasValue && clock.GetElapsedTime(lastSample.Value) < TimeSpan.FromSeconds(10)) return;
         lastSample = clock.GetTimestamp();
@@ -270,6 +373,17 @@ public sealed class AppRuntimeHost : IDisposable
         {
             log.Write("performance", new { code = error.GetType().Name });
         }
+    }
+
+    private void WriteDedupedPollTrace(string kind, string stateKey, object payload)
+    {
+        if (pipeline.Trace is not { } trace) return;
+        long nowTs = clock.GetTimestamp();
+        if (lastPollTrace is { } prev && prev.Kind == kind && prev.Key == stateKey &&
+            clock.GetElapsedTime(prev.Timestamp, nowTs) < TimeSpan.FromSeconds(10))
+            return;
+        lastPollTrace = (kind, stateKey, nowTs);
+        trace.Write(kind, payload);
     }
 
     private void StopDebugRecording() => shutdown.Track(pipeline.StopRecording());
@@ -364,7 +478,10 @@ public sealed class AppRuntimeHost : IDisposable
         lock (sync)
         {
             EnsureOpen();
-            StopDebugRecording();
+            // Interactive detailed diagnostics stays alive across monitoring pauses/restarts
+            // until the user explicitly stops it, clears cache, or exits.
+            if (pipeline.Recording is { Legacy: true } or { Detailed: false })
+                StopDebugRecording();
             if (!monitoring.Running) return;
             if (!config.DemoMode && monitoredGame is { Pid: > 0 } stopped)
                 manuallyStoppedGames.Add(stopped);
@@ -496,18 +613,22 @@ public sealed class AppRuntimeHost : IDisposable
                 desktopFailureAt is long failedAt && clock.GetElapsedTime(failedAt) < DesktopRetryInterval)
             {
                 if (!manuallyPaused)
-                    pipeline.Trace?.Write("blocked", new { observationState, block, calibrating, redetecting, recalibrationReason });
+                    WriteDedupedPollTrace("blocked",
+                        $"{observationState}|{block}|{calibrating}|{redetecting}|{recalibrationReason}",
+                        new { observationState, block, calibrating, redetecting, recalibrationReason });
                 PublishStatus();
                 return;
             }
             var engine = engines.ActiveEngine;
             if (ReferenceEquals(engine, worker) && worker.NeedsStartup && monitoring.TryAcquire(worker))
             {
+                lastPollTrace = null;
                 pipeline.Trace?.Write("warmup", new { engine.State });
                 shutdown.Track(WarmUpAsync(worker, lifetime.Token));
             }
             else if (engine != null && engine.State == OcrEngineState.Ready && !monitoring.IsBusy(engine))
             {
+                lastPollTrace = null;
                 var geometry = checkedGeometry!.Value;
                 var selection = new CaptureSelection(geometry.Anchor, game?.Handle ?? 0, pid, geometry.MaxDimension,
                     geometry.DisplayGeneration, geometry.Demo, replyVisible ? replyHwnd : 0, overlayHwnd);
@@ -520,10 +641,10 @@ public sealed class AppRuntimeHost : IDisposable
             }
             else if (engine == null || engine.State != OcrEngineState.Ready)
             {
-                pipeline.Trace?.Write("unavailable", new { engine?.State });
+                WriteDedupedPollTrace("unavailable", $"{engine?.State}", new { engine?.State });
                 foreach (var commit in pipeline.CheckConsensusDeadline()) AcceptCommit(commit);
             }
-            else pipeline.Trace?.Write("busy", new { engine.State });
+            else WriteDedupedPollTrace("busy", $"{engine.State}", new { engine.State });
             PublishStatus();
         }
         catch (Exception e) when (e is Win32Exception or InvalidOperationException or OverflowException or IOException)
@@ -1083,12 +1204,16 @@ public sealed class AppRuntimeHost : IDisposable
     public void Dispose()
     {
         OneOcrWorkerClient ownedWorker;
+        FieldRecording? recBasic, recDetailed;
         lock (settingsWrites)
         lock (sync)
         {
             if (disposed) return;
             disposed = true;
             ownedWorker = worker;
+            recBasic = basicLog;
+            recDetailed = detailedLog;
+            basicLog = detailedLog = null;
             monitoring.Stop();
             autoMonitor.Stop();
             visible = [];
@@ -1099,8 +1224,11 @@ public sealed class AppRuntimeHost : IDisposable
         ReplyBar.Dispose();
         ownedClipboard?.Dispose();
         ownedCapturer?.Dispose();
+        var activeRec = pipeline.Recording;
         pipeline.Dispose();
-        if (pipeline.Recording != null) shutdown.Track(pipeline.Recording.Completion);
+        TrackRecordingDisposal(activeRec);
+        if (!ReferenceEquals(recBasic, activeRec)) TrackRecordingDisposal(recBasic);
+        if (!ReferenceEquals(recDetailed, activeRec) && !ReferenceEquals(recDetailed, recBasic)) TrackRecordingDisposal(recDetailed);
         OcrShutdown = FinishOcrShutdownAsync(ownedWorker, cancellation);
         policy.Dispose();
         shutdown.Track(OcrShutdown);
