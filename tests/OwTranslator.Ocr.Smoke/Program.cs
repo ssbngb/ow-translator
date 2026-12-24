@@ -22,6 +22,11 @@ internal static class Program
     private static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
+        if (args is ["--rapidocr-worker-smoke", var workerAppExe, var packZipPath])
+        {
+            try { return RunRapidWorkerSmokeAsync(Path.GetFullPath(workerAppExe), Path.GetFullPath(packZipPath)).GetAwaiter().GetResult(); }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
         if (args is ["--rapidocr-field", var samples, var output, var passes])
         {
             try { return RapidOcrReplay.Field(samples, output, int.Parse(passes)); }
@@ -81,6 +86,55 @@ internal static class Program
             catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
         }
         return RunSmoke(args);
+    }
+
+    private static async Task<int> RunRapidWorkerSmokeAsync(string appExe, string packZip)
+    {
+        string tempRoot = Directory.CreateTempSubdirectory("ow-rapid-smoke-").FullName;
+        string packDir = Path.Combine(tempRoot, "ocr-pack");
+        try
+        {
+            var installed = await OwTranslator.Ocr.RapidOcr.RapidOcrPackInstaller.InstallFromZipAsync(packZip, packDir);
+            Console.WriteLine($"Installed pack v{installed.Version}: {installed.Detail}");
+            await using var client = new OwTranslator.Ocr.RapidOcr.RapidOcrWorkerClient(appExe, packDir);
+            var sw = Stopwatch.StartNew();
+            await client.StartAsync();
+            Console.WriteLine($"Worker PID={client.WorkerProcessId} ready in {sw.ElapsedMilliseconds} ms (state={client.State})");
+            if (client.State != OcrEngineState.Ready) return 2;
+
+            var scenes = RapidOcrReplay.CreateMixedKoreanJamoScenes();
+            var f0 = scenes[0].Frame;
+            sw.Restart();
+            var lines0 = await client.RecognizeAsync(f0, 1.5);
+            Console.WriteLine($"Frame 0 ({sw.ElapsedMilliseconds} ms) lines={lines0.Count} scan={client.LastScan}");
+            foreach (var l in lines0) Console.WriteLine("  " + l.Text);
+            if (lines0.Count < 4) return 3;
+
+            var f1 = new CaptureFrame(f0.Width, f0.Height, f0.Stride, f0.BgraData, f0.CapturedAtMs + 500, f0.CaptureGeneration, f0.TimelineEpoch);
+            sw.Restart();
+            var lines1 = await client.RecognizeAsync(f1, 1.5);
+            Console.WriteLine($"Frame 1 identical ({sw.ElapsedMilliseconds} ms) lines={lines1.Count} scan={client.LastScan}");
+            if (client.LastScan?.Path != "identical") return 4;
+
+            await client.DisposeAsync();
+            OwTranslator.Ocr.RapidOcr.RapidOcrPackInstaller.Uninstall(packDir);
+            if (Directory.Exists(packDir)) return 5;
+            Console.WriteLine("Isolated --rapidocr-worker smoke + cache + clean uninstall PASSED!");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("Smoke inner error: " + ex);
+            return 1;
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                try { Directory.Delete(tempRoot, true); }
+                catch (Exception ex) { Console.Error.WriteLine("Temp cleanup note: " + ex.Message); }
+            }
+        }
     }
 
     private static async Task<int> ExitOnSignal(string name, string barrier)

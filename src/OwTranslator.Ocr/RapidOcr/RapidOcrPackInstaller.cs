@@ -195,17 +195,17 @@ public static class RapidOcrPackInstaller
             progress?.Report(new("正在切换安装目录…", 0.98));
             if (Directory.Exists(fullTarget))
             {
-                Directory.Move(fullTarget, backupDir);
+                RetryFileOp(() => Directory.Move(fullTarget, backupDir));
                 backedUp = true;
             }
             try
             {
-                Directory.Move(stageDir, fullTarget);
+                RetryFileOp(() => Directory.Move(stageDir, fullTarget));
             }
             catch
             {
                 if (backedUp && !Directory.Exists(fullTarget) && Directory.Exists(backupDir))
-                    Directory.Move(backupDir, fullTarget);
+                    try { Directory.Move(backupDir, fullTarget); } catch { }
                 throw;
             }
 
@@ -229,7 +229,19 @@ public static class RapidOcrPackInstaller
         var info = new DirectoryInfo(targetDirectory);
         if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
             throw new IOException("Refusing to delete a reparse point.");
-        Directory.Delete(targetDirectory, recursive: true);
+        RetryFileOp(() => Directory.Delete(targetDirectory, recursive: true));
+    }
+
+    private static void RetryFileOp(Action action)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try { action(); return; }
+            catch (Exception ex) when (attempt < 5 && ex is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(50 << attempt);
+            }
+        }
     }
 
     private static void TryDeleteFile(string path)

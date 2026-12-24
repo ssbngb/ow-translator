@@ -107,6 +107,32 @@ public sealed class RapidOcrEngine : IOcrEngine, IScanStatsProvider, IPatrolCade
         }
     }
 
+    public void WarmUp()
+    {
+        lock (sync)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (chat != null || singleReader != null) return;
+            if (generalDirectory != null)
+            {
+                string detPath = ResolveDetModelPath()
+                    ?? throw new FileNotFoundException("RapidOCR detection model is missing.", DefaultDetModelName);
+                chat = new RapidChatRecognizer(
+                    detPath,
+                    Path.Combine(generalDirectory, "ch_PP-OCRv5_rec_mobile.onnx"),
+                    Path.Combine(generalDirectory, "ppocrv5_dict.txt"),
+                    Path.Combine(modelDirectory, "korean_PP-OCRv5_rec_mobile.onnx"),
+                    Path.Combine(modelDirectory, "ppocrv5_korean_dict.txt"));
+            }
+            else
+            {
+                InitializeSingleModel();
+            }
+            state = OcrEngineState.Ready;
+            lastFailure = null;
+        }
+    }
+
     public Task<IReadOnlyList<OcrLine>> RecognizeAsync(CaptureFrame frame, double scaleOverride = 0,
         CancellationToken cancellationToken = default)
     {

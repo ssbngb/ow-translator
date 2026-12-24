@@ -330,13 +330,24 @@ public sealed class RapidOcrWorkerClient : IOcrEngine, IPatrolCadenceProvider, I
         Interlocked.Exchange(ref disposed, 1);
         await lifetime.CancelAsync().ConfigureAwait(false);
         await slot.WaitAsync().ConfigureAwait(false);
+        IWorkerProcess? oldWorker;
         try
         {
-            StopWorker();
+            DropPipe();
+            oldWorker = worker;
+            worker = null;
+            oldWorker?.Dispose();
             state = OcrEngineState.OcrUnavailable;
             lifetime.Dispose();
         }
         finally { slot.Release(); }
+
+        if (oldWorker != null)
+        {
+            using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try { await oldWorker.WaitForExitAsync(waitCts.Token).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is OperationCanceledException or Win32Exception or ObjectDisposedException) { }
+        }
     }
 
     private sealed class RapidWorkerProcess : IWorkerProcess

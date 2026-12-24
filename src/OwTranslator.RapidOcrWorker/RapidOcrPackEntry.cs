@@ -17,6 +17,8 @@ public sealed class RapidOcrPackEntry : IExternalOcrSession
         if (!Directory.Exists(modelsDir))
             modelsDir = packDirectory;
         engine = new RapidOcrEngine(modelsDir, modelsDir);
+        // Eagerly load ONNX sessions at worker startup so missing native/managed dependencies fail at handshake.
+        engine.WarmUp();
     }
 
     public IReadOnlyList<OcrLine> Recognize(CaptureFrame frame, double scaleOverride,

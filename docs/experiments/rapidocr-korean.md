@@ -1,6 +1,18 @@
 # RapidOCR chat experiment
 
-## PP-OCRv5 dual recognizer (current app experiment)
+### December 24: Phase 2 external OCR pack & isolated worker (Win10 release architecture)
+
+- **Main app is now 100% ONNX-free (`~6.9 MiB`)**: All ONNX Runtime code (`RapidImageOps`, `RapidBoxDetector`, `RapidLineReader`, `RapidChatRecognizer`, `RapidFrameCache`, `RapidOcrEngine`) moved to `src/OwTranslator.RapidOcrWorker` implementing `IExternalOcrSession` (`RapidOcrPackEntry`). Neither `OwTranslator.Ocr` nor `OwTranslator.App` references `Microsoft.ML.OnnxRuntime`, so `scripts/publish-portable.ps1` and `scripts/audit-release.ps1` pass unchanged with zero ONNX binaries in the main release.
+- **Isolated `--rapidocr-worker` child process**: `OwTranslator.App.exe --rapidocr-worker <pipe> <packDir>` validates `%LocalAppData%\OWTranslator\ocr-pack\pack-manifest.json` (all file SHA-256 + pinned PP-OCRv5 model hashes), loads `OwTranslator.RapidOcrWorker.dll`, `Microsoft.ML.OnnxRuntime.dll`, `System.Numerics.Tensors.dll`, and `runtimes/win-x64/native/onnxruntime.dll` via `AssemblyLoadContext` + `AssemblyDependencyResolver`, and communicates over `RapidOcrPipeProtocol` (preserving `CapturedAtMs`, `CaptureGeneration`, `TimelineEpoch`, and `ExternalOcrScanStats` across the process boundary). Guarded by `JobObjectGuard` with `12s` startup timeout, `3.5s` frame timeout, and single automatic crash recovery.
+- **Win10 `Auto` priority & patrol throttling**: `OcrRuntimeManager` `Auto` order is now `OneOCR → RapidOCR extension pack → Windows OCR`. `RapidOcrWorkerClient` implements `IPatrolCadenceProvider` (`500 ms` burst / `1000 ms` steady vs `250 / 750 ms` for OneOCR & Windows OCR).
+- **In-app pack management & packaging**: `PageGlossaryOcr` includes one-click online install (proxy-aware + mirror fallback), offline ZIP import (`OWTranslator-ocr-pack-win-x64.zip`), recheck, and clean uninstall (stopping the worker before deleting DLLs, hot-swapping `OcrRuntimeManager` with no restart). Build the extension pack locally with:
+
+```powershell
+.\scripts\publish-ocr-pack.ps1
+dotnet run --project tests/OwTranslator.Ocr.Smoke -c Release -- --rapidocr-worker-smoke "src/OwTranslator.App/bin/Release/net10.0-windows10.0.19041.0/OwTranslator.App.exe" "dist/OWTranslator-ocr-pack-win-x64.zip"
+```
+
+## PP-OCRv5 dual recognizer (local replay benchmarks)
 
 Run both commands, restart the app, then choose **词典与 OCR → 实验 RapidOCR**.
 If only the Korean model is installed, the original Korean path remains available.

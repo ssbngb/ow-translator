@@ -122,7 +122,7 @@ internal static class RapidOcrReplay
         foreach (string miss in misses) Console.WriteLine(miss);
     }
 
-    private static LabeledReplay.Scene[] CreateMixedKoreanJamoScenes()
+    internal static LabeledReplay.Scene[] CreateMixedKoreanJamoScenes()
     {
         (string Sender, string Body, ChatChannel Channel)[] rows =
         [

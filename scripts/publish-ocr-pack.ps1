@@ -33,7 +33,8 @@ try {
     $runtimeCopies = @(
         @{ Src = (Join-Path $publishOut 'OwTranslator.RapidOcrWorker.dll'); Dst = 'OwTranslator.RapidOcrWorker.dll'; Required = $true },
         @{ Src = (Join-Path $publishOut 'OwTranslator.RapidOcrWorker.deps.json'); Dst = 'OwTranslator.RapidOcrWorker.deps.json'; Required = $false },
-        @{ Src = (Join-Path $publishOut 'Microsoft.ML.OnnxRuntime.dll'); Dst = 'Microsoft.ML.OnnxRuntime.dll'; Required = $true }
+        @{ Src = (Join-Path $publishOut 'Microsoft.ML.OnnxRuntime.dll'); Dst = 'Microsoft.ML.OnnxRuntime.dll'; Required = $true },
+        @{ Src = (Join-Path $publishOut 'System.Numerics.Tensors.dll'); Dst = 'System.Numerics.Tensors.dll'; Required = $false }
     )
     foreach ($item in $runtimeCopies) {
         if (Test-Path -LiteralPath $item.Src) {
