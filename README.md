@@ -137,6 +137,7 @@
 ### 本地 OCR 配置
 
 - **Windows 11（推荐默认 `自动` · OneOCR）**：确保系统已安装新版 **Microsoft 截图工具（Snipping Tool）**。程序会自动发现本机组件，缓存至 `%LocalAppData%\OWTranslator\oneocr\versions\`，并在**独立 Job 隔离进程**中运行（崩溃或卡死自动回收并降级，不拖垮主程序）。升级截图工具后可在 **词典与 OCR** 页点击「重新检测」。
+- **Windows 10（推荐可选 · 本地 RapidOCR 扩展包）**：主程序保持轻量且不含任何 ONNX 二进制；如需在 Win10 下获得高准确度韩/中/英混合聊天识别，可在侧栏 **词典与 OCR** 页导入或安装独立扩展包 `OWTranslator-ocr-pack-win-x64.zip`（安装至 `%LocalAppData%\OWTranslator\ocr-pack\`，SHA-256 校验并在独立隔离子进程 `--rapidocr-worker` 中运行，支持一键卸载）。`自动` 模式下优先级为 **OneOCR → RapidOCR 扩展包 → Windows OCR**。
 - **Windows 10 / 11（Windows OCR 兜底）**：系统需安装对应语种的 OCR 语言能力包（仅安装显示语言有时不含 OCR 组件）；未安装所需外语 OCR 包时界面会明确提示。窗口遮挡检测已改用 DWM 真实可见边界并报告遮挡进程，避免 Win10 隐形阴影误报遮挡。可在系统 `设置 → 时间和语言 → 语言和区域` 的「语言选项」中安装，或以管理员 PowerShell 执行：
 
 ```powershell

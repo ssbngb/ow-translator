@@ -137,6 +137,7 @@ Switch strategies anytime on the **Translation Engine** page (section-isolated d
 ### Local OCR Setup
 
 - **Windows 11 (Recommended `Auto` Mode · OneOCR)**: Ensure **Microsoft Snipping Tool** is installed and up to date. The app discovers local runtime files automatically, caches them under `%LocalAppData%\OWTranslator\oneocr\versions\`, and runs inference in an **isolated Job-guarded worker process** (auto-reclaimed and falling back to Windows OCR on repeated crashes or hangs). Click **Redetect** on **Glossary & OCR** after updating Snipping Tool.
+- **Windows 10 (Optional · Local RapidOCR Extension Pack)**: The main portable archive stays lightweight and contains zero ONNX binaries. For high-accuracy Korean/Chinese/English chat OCR on Windows 10, import or install the separate `OWTranslator-ocr-pack-win-x64.zip` pack from the **词典与 OCR** page (installed to `%LocalAppData%\OWTranslator\ocr-pack\`, verified with SHA-256, run in an isolated `--rapidocr-worker` child process, with one-click uninstall). In `Auto` mode, priority is **OneOCR → RapidOCR pack → Windows OCR**.
 - **Windows 10 / 11 (Windows OCR Fallback)**: Install OCR language capabilities for the languages you need (display language packs alone may omit OCR; the app warns explicitly when required foreign OCR packs are missing). Window occlusion detection uses DWM extended frame bounds and reports the occluding process to avoid invisible Win10 shadow false positives. Install via `Settings → Time & language → Language & region → Language options`, or via elevated PowerShell:
 
 ```powershell
