@@ -31,8 +31,10 @@ public static partial class SystemMessageFilter
     private static partial Regex ChineseMembership();
 
     [GeneratedRegex(@"^(?:已[经經]?)?(?:加入|[进進]入|退出|[离離][开開])了?\s*" +
-        @"(?:[队隊]伍|小[队隊]|[团團][队隊]|比[赛賽])?[语語]音(?:聊天|通[话話])?(?:[频頻]道)?" +
-        @"(?:\s*[-–—:：]\s*[频頻]道[内內中]?有?\s*\d+\s*名?玩家)?" + Ending)]
+        @"(?:[队隊]伍|小[队隊]|[团團][队隊]|比[赛賽])?[语語]音(?:聊天|通[话話])?(?:[频頻]\s*道)?" +
+        @"(?:\s*[-–—:：]\s*(?:[频頻]\s*道[内內中]?有?\s*\d+\s*名?玩家|" +
+        @"(?:自由[发發]言|按[键鍵][说說][话話])" +
+        @"(?:\s*[。.]\s*\d+\s*名?玩家在\s*[频頻]\s*道\s*中?(?:\s*按\s*下\s*[A-Za-z0-9]+\s*[进進]\s*入\s*[频頻]\s*道)?)?))?" + Ending)]
     private static partial Regex ChineseVoiceChannelNotice();
 
     [GeneratedRegex("^" + Actor + @"\s*(?:(?:님[이가]?|[이가])\s*)?" +

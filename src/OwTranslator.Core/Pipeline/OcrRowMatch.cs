@@ -58,6 +58,7 @@ internal sealed class MatchRow(ParsedMessage row)
             Value.HasWrappedBody && StartsWithCompleteWords(a.Text, b.Text) ||
             other.Value.HasWrappedBody && StartsWithCompleteWords(b.Text, a.Text) ||
             OcrRowMatch.SameHangulJamoSkeleton(a.Text, b.Text) ||
+            OcrRowMatch.SameReportBracketVariant(a.Text, b.Text) ||
             stationary && (OcrRowMatch.IsStationaryHangulJamoDrop(a.Text, b.Text) ||
                 IsClippedJamoSuffix(a.Text, b.Text)) ||
             a.IsOneEditFrom(b);
@@ -292,17 +293,52 @@ internal static class OcrRowMatch
     {
         Span<int> a = stackalloc int[16];
         Span<int> b = stackalloc int[16];
-        return TryFoldHangulConsonants(first, a, out int countA) &&
-            TryFoldHangulConsonants(second, b, out int countB) &&
+        if (TryFoldHangulConsonants(first, a, out int countA, allowJi: false) &&
+            TryFoldHangulConsonants(second, b, out int countB, allowJi: false) &&
+            countA >= 2 && countA == countB && a[..countA].SequenceEqual(b[..countB]))
+            return true;
+
+        // "ㅈㅈ" <-> "지지" ("GG") OCR drift over bright backgrounds: only allow folding '지' -> ㅈ
+        // when at least one side contains bare Hangul jamo (prevents collapsing unrelated syllables).
+        bool hasBareJamo = ContainsBareHangulJamo(first) || ContainsBareHangulJamo(second);
+        return hasBareJamo &&
+            TryFoldHangulConsonants(first, a, out countA, allowJi: true) &&
+            TryFoldHangulConsonants(second, b, out countB, allowJi: true) &&
             countA >= 2 && countA == countB && a[..countA].SequenceEqual(b[..countB]);
+    }
+
+    internal static bool SameReportBracketVariant(string first, string second)
+    {
+        if (!first.Contains("report)", StringComparison.OrdinalIgnoreCase) ||
+            !second.Contains("report)", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return string.Equals(StripReportBracketNoise(first), StripReportBracketNoise(second),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string StripReportBracketNoise(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (char c in text)
+            if (c is not ('[' or ']' or '［' or '］' or '(' or ')' or '（' or '）' or ' '))
+                sb.Append(c);
+        return sb.ToString();
+    }
+
+    private static bool ContainsBareHangulJamo(string text)
+    {
+        foreach (char c in text)
+            if (c is (>= '\u3131' and <= '\u314E') or (>= '\u1100' and <= '\u1112'))
+                return true;
+        return false;
     }
 
     internal static bool IsStationaryHangulJamoDrop(string first, string second)
     {
         Span<int> a = stackalloc int[16];
         Span<int> b = stackalloc int[16];
-        if (!TryFoldHangulConsonants(first, a, out int countA) ||
-            !TryFoldHangulConsonants(second, b, out int countB) ||
+        if (!TryFoldHangulConsonants(first, a, out int countA, allowJi: false) ||
+            !TryFoldHangulConsonants(second, b, out int countB, allowJi: false) ||
             Math.Min(countA, countB) < 1 || Math.Abs(countA - countB) != 1)
             return false;
         var shorter = countA < countB ? a[..countA] : b[..countB];
@@ -310,20 +346,20 @@ internal static class OcrRowMatch
         return longer[..shorter.Length].SequenceEqual(shorter) || longer[1..].SequenceEqual(shorter);
     }
 
-    private static bool TryFoldHangulConsonants(string text, Span<int> buffer, out int count)
+    private static bool TryFoldHangulConsonants(string text, Span<int> buffer, out int count, bool allowJi)
     {
         count = 0;
         if (string.IsNullOrEmpty(text)) return false;
         foreach (Rune rune in text.EnumerateRunes())
         {
-            if (count >= buffer.Length || !TryFoldBareHangulConsonant(rune.Value, out int choseong))
+            if (count >= buffer.Length || !TryFoldBareHangulConsonant(rune.Value, allowJi, out int choseong))
                 return false;
             buffer[count++] = choseong;
         }
         return count > 0;
     }
 
-    private static bool TryFoldBareHangulConsonant(int cp, out int choseong)
+    private static bool TryFoldBareHangulConsonant(int cp, bool allowJi, out int choseong)
     {
         if (cp is >= 0x1100 and <= 0x1112)
         {
@@ -333,10 +369,14 @@ internal static class OcrRowMatch
         if (cp is >= 0xAC00 and <= 0xD7A3)
         {
             int offset = cp - 0xAC00;
-            // Open neutral-vowel 'ㅡ' syllables (e.g., 즈/스/그) are common OCR reads for bare jamo (ㅈ/ㅅ/ㄱ).
-            if ((offset % 588) / 28 == 18 && offset % 28 == 0)
+            int jung = (offset % 588) / 28;
+            int jong = offset % 28;
+            int cho = offset / 588;
+            // Open neutral-vowel 'ㅡ' syllables (e.g., 즈/스/그) are common OCR reads for bare jamo (ㅈ/ㅅ/ㄱ);
+            // '지' (cho=12, jung=20) is also a common read for bare 'ㅈ' in "ㅈㅈ" -> "지지".
+            if (jong == 0 && (jung == 18 || (allowJi && cho == 12 && jung == 20)))
             {
-                choseong = offset / 588;
+                choseong = cho;
                 return true;
             }
             choseong = -1;

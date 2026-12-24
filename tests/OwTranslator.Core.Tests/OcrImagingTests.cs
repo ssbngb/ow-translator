@@ -90,6 +90,29 @@ public class OcrImagingTests
     }
 
     [Fact]
+    public void BrightNeutralHudTextWithMinorColoredEdgeBleedIsNotClassifiedAsChatChannel()
+    {
+        // Reproduces real 11384108.png: white rank HUD ("翡翠1") on dark background with 5 stray cyan border pixels.
+        var hudFrame = Frame(120, 40);
+        for (int y = 6; y < 30; y++)
+        for (int x = 10; x < 90; x += 2)
+            SetPixel(hudFrame, x, y, 235, 235, 235);
+        for (int x = 10; x < 15; x++)
+            SetPixel(hudFrame, x, 5, 56, 189, 248);
+        var hudLine = ChannelColorSampler.Apply(hudFrame, new OcrLine("翡翠1", new RectD(8, 4, 96, 34)));
+        Assert.Equal(ChatChannel.Unknown, hudLine.Channel);
+
+        // Genuine Team-blue chat text over a bright white sunlit sky (bright neutral outer ring) must still classify as Team.
+        var skyFrame = Frame(120, 40);
+        Array.Fill(skyFrame.BgraData, (byte)235);
+        for (int y = 10; y < 26; y++)
+        for (int x = 12; x < 50; x += 2)
+            SetPixel(skyFrame, x, y, 56, 189, 248);
+        var skyLine = ChannelColorSampler.Apply(skyFrame, new OcrLine("[Fox]: hi", new RectD(8, 6, 96, 32)));
+        Assert.Equal(ChatChannel.Team, skyLine.Channel);
+    }
+
+    [Fact]
     public void PresenceHeuristicRequiresBrightPixelsInTheSameHorizontalBand()
     {
         var frame = Frame(8, 6, 40);

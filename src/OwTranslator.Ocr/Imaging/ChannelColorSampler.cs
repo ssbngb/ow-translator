@@ -24,7 +24,7 @@ public static class ChannelColorSampler
         var (left, top, right, bottom) = bbox.ToDiscretePixelBounds(frame.Width, frame.Height);
         Span<int> counts = stackalloc int[(int)ChatChannel.SystemAlert + 1];
         counts.Clear();
-        int ring = 0;
+        int ring = 0, ringNeutralBright = 0;
         if (subtractBackground)
         {
             for (int y = Math.Max(0, top - 1); y <= Math.Min(frame.Height - 1, bottom); y++)
@@ -32,7 +32,9 @@ public static class ChannelColorSampler
             {
                 if (x >= left && x < right && y >= top && y < bottom) continue;
                 int p = y * frame.Stride + x * 4;
-                counts[(int)Classify(frame.BgraData[p + 2], frame.BgraData[p + 1], frame.BgraData[p])]++;
+                int r = frame.BgraData[p + 2], g = frame.BgraData[p + 1], b = frame.BgraData[p];
+                counts[(int)Classify(r, g, b)]++;
+                if (IsBrightNeutral(r, g, b)) ringNeutralBright++;
                 ring++;
             }
         }
@@ -42,15 +44,20 @@ public static class ChannelColorSampler
             if (counts[i] > ring / 2) backdrop = (ChatChannel)i;
         counts.Clear();
         int x0 = right, y0 = bottom, x1 = left, y1 = top;
-        int colored = 0;
+        int colored = 0, neutralBright = 0;
         for (int y = top; y < bottom; y++)
         {
             int row = y * frame.Stride;
             for (int x = left; x < right; x++)
             {
                 int pixel = row + x * 4;
-                var channel = Classify(frame.BgraData[pixel + 2], frame.BgraData[pixel + 1], frame.BgraData[pixel]);
-                if (channel == ChatChannel.Unknown || channel == backdrop) continue;
+                int r = frame.BgraData[pixel + 2], g = frame.BgraData[pixel + 1], b = frame.BgraData[pixel];
+                var channel = Classify(r, g, b);
+                if (channel == ChatChannel.Unknown || channel == backdrop)
+                {
+                    if (subtractBackground && IsBrightNeutral(r, g, b)) neutralBright++;
+                    continue;
+                }
                 if (measureInk)
                 {
                     x0 = Math.Min(x0, x); x1 = Math.Max(x1, x + 1);
@@ -59,6 +66,14 @@ public static class ChannelColorSampler
                 counts[(int)channel]++;
                 colored++;
             }
+        }
+        // Bright white HUD text on a dark backdrop (e.g. rank badge "翡翠1") with minor edge bleed
+        // from an adjacent colored border must stay Unknown rather than adopting that border's channel.
+        if (subtractBackground && ring > 0 && ringNeutralBright <= ring / 4 &&
+            neutralBright >= 16 && neutralBright >= colored * 4)
+        {
+            inconclusive = colored > 0;
+            return (ChatChannel.Unknown, 0);
         }
         // A lone colored background pixel in a mostly neutral line is weak evidence,
         // even if no other channel received a vote.
@@ -73,6 +88,12 @@ public static class ChannelColorSampler
             }
         inconclusive = colored > 0 || evidenceTarget == 0;
         return (ChatChannel.Unknown, 0);
+    }
+
+    private static bool IsBrightNeutral(int r, int g, int b)
+    {
+        int high = Math.Max(r, Math.Max(g, b)), low = Math.Min(r, Math.Min(g, b));
+        return high >= 180 && high - low < 45;
     }
 
     private static ChatChannel Classify(int r, int g, int b)

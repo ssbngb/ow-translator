@@ -79,6 +79,49 @@ public sealed class OcrPatrolTests : IDisposable
         Assert.Equal(first.Commit.Message.Seq, Assert.Single(pipeline.Messages).Seq);
     }
 
+    [Fact]
+    public async Task ConsecutiveIdenticalCaptureErrorsWriteOnlyOneTraceEvent()
+    {
+        string tempDir = Directory.CreateTempSubdirectory("ow-patrol-trace-").FullName;
+        var recording = new FieldRecording(tempDir, clock, _ => [], durationSeconds: null);
+        pipeline.Recording = recording;
+        try
+        {
+            var game = selection with { DemoMode = false };
+
+            // Start an active session with one captured tick first (matching real match flow).
+            capturer.Status = CaptureStatus.Captured;
+            _ = await patrol.TickAsync(game, new());
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+
+            capturer.Status = CaptureStatus.Occluded;
+            for (int i = 0; i < 5; i++)
+            {
+                Assert.Equal(CaptureStatus.Occluded, (await patrol.TickAsync(game, new())).CaptureStatus);
+                clock.Advance(TimeSpan.FromMilliseconds(250));
+            }
+
+            capturer.Status = CaptureStatus.Captured;
+            _ = await patrol.TickAsync(game, new());
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+
+            capturer.Status = CaptureStatus.Occluded;
+            _ = await patrol.TickAsync(game, new());
+
+            pipeline.Recording = null;
+            recording.Dispose();
+            int captureErrors = File.ReadLines(Path.Combine(tempDir, "session.jsonl"))
+                .Count(line => line.Contains("\"kind\":\"captureError\""));
+            Assert.Equal(2, captureErrors);
+        }
+        finally
+        {
+            pipeline.Recording = null;
+            recording.Dispose();
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(0, 255)]
     [InlineData(255, 0)]

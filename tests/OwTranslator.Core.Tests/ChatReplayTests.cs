@@ -1024,6 +1024,53 @@ public class ChatReplayTests
     }
 
     [Fact]
+    public void KoreanGgJamoAndReportBracketJitterDoNotReplay()
+    {
+        long clock = 1000;
+        var consensus = new MultiFrameConsensus(() => clock);
+        var settings = new FilterSettings();
+
+        IReadOnlyList<CommitResult> Observe(params (string Text, int Y, ChatChannel Channel)[] screen)
+        {
+            var frame = new CaptureFrame(1, 1, 4, new byte[4], clock, 0, 0);
+            Assert.True(consensus.BeginFrame(frame));
+            clock += 200;
+            var ocr = screen.Select(row => new OcrLine(row.Text,
+                new RectD(10, row.Y, 220, row.Y + 20), row.Channel, 1));
+            var visible = LineMerger.Merge(ocr)
+                .Select(line => OwChatParser.Parse(line, settings)).OfType<ParsedMessage>().ToArray();
+            return consensus.CompleteFrame(frame, visible, settings);
+        }
+
+        // Real log #60/#61: "[노루원숭이두창]: ㅈㅈ" scrolls up and jitters to "지지" over bright map text.
+        Assert.Empty(Observe(("[노루원숭이두창]: ㅈㅈ", 240, ChatChannel.All)));
+        Assert.Equal(1, Assert.Single(Observe(("[노루원숭이두창]: ㅈㅈ", 240, ChatChannel.All))).Message.Seq);
+        Assert.Empty(Observe(("[노루원숭이두창]: 지지", 200, ChatChannel.All), ("[PINEAPPLE]: 캐리", 240, ChatChannel.All)));
+        var second = Assert.Single(Observe(("[노루원숭이두창]: 지지", 200, ChatChannel.All), ("[PINEAPPLE]: 캐리", 240, ChatChannel.All))).Message;
+        Assert.Equal("캐리", second.Body);
+
+        // Real log #119/#120: OW2 "[[举报]](report)" bracket jitter when Korean OCR drops "举报".
+        var reportConsensus = new MultiFrameConsensus(() => clock);
+        IReadOnlyList<CommitResult> ObserveReport(string text)
+        {
+            var frame = new CaptureFrame(1, 1, 4, new byte[4], clock, 0, 0);
+            Assert.True(reportConsensus.BeginFrame(frame));
+            clock += 200;
+            var ocr = new[] { new OcrLine(text, new RectD(10, 200, 260, 220), ChatChannel.Team, 1) };
+            var visible = LineMerger.Merge(ocr)
+                .Select(line => OwChatParser.Parse(line, settings)).OfType<ParsedMessage>().ToArray();
+            return reportConsensus.CompleteFrame(frame, visible, settings);
+        }
+
+        Assert.Empty(ObserveReport("[我常听人说]: 시발[]](report)"));
+        Assert.Equal(1, Assert.Single(ObserveReport("[我常听人说]: 시발[]](report)")).Message.Seq);
+        Assert.Empty(ObserveReport("[我常听人说]: 시발[[]]report)"));
+        Assert.Empty(ObserveReport("[我常听人说]: 시발[[]]report)"));
+        Assert.Empty(ObserveReport("[我常听人说]: 시발[](report)"));
+        Assert.Empty(ObserveReport("[我常听人说]: 시발[](report)"));
+    }
+
+    [Fact]
     public void AmbiguousWheelRowAboveStationaryPlayerRowDoesNotReplayOrResetHistory()
     {
         long clock = 1000;

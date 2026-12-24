@@ -304,6 +304,9 @@ public sealed class ParserTests
     [InlineData("Entered Team Voice Chat - 3 players in channel.")]
     [InlineData("Left Team Voice Chat.")]
     [InlineData("已加入队伍语音频道 - 频道内有 3 名玩家")]
+    [InlineData("已加入队伍语音聊天 - 自由发言。4名玩家在频道中按下P进入频道。")]
+    [InlineData("已加入队伍语音聊天 - 按键说话。2名玩家在频道中按下P进入频道。")]
+    [InlineData("已加入小队语音聊天 - 自由发言。1名玩家在频道中按下P进入频道。")]
     [InlineData("已离开队伍语音频道")]
     public void ExtendedSystemEventsRemainIndependentAndAreFiltered(string text)
     {
@@ -380,6 +383,7 @@ public sealed class ParserTests
     [InlineData("Kim (安娜) 我的終極技能準備好了！")]
     [InlineData("Da3 (瑞稀) 的终极技能 (护魂结界) 已就绪！")]
     [InlineData("Da3 (瑞稀) 的终极技能 (护魂结界) 官 已就绪！")]
+    [InlineData("狮成税片 (安娜）的终极技能(纳米激素) 就绪！")]
     [InlineData("Da3 (瑞稀) 的终极技能 (护魂结界) 正在充能：85%")]
     [InlineData("[Kim] (士兵:76): 需要治疗")]
     [InlineData("[Kim] (Soldier 76): I need healing")]
@@ -407,6 +411,28 @@ public sealed class ParserTests
         Assert.Equal(2, rows.Count);
         Assert.Equal("push left", OwChatParser.Parse(rows[0], new FilterSettings())?.Body);
         Assert.Null(OwChatParser.Parse(rows[1], new FilterSettings()));
+    }
+
+    [Fact]
+    public void WrappedChineseVoiceJoinAndUltimateWithoutYiDoNotMergeIntoPlayerChat()
+    {
+        var voiceRows = LineMerger.Merge([
+            new OcrLine("[봄속에]: 아쉽네요", new RectD(0, 0, 160, 20), ChatChannel.Team, 1),
+            new OcrLine("已加入队伍语音聊天-自由发言。4名玩家在频", new RectD(0, 25, 320, 45), ChatChannel.Team, 1),
+            new OcrLine("道中按下P进入频道。", new RectD(0, 48, 160, 68), ChatChannel.Team, 1)
+        ]);
+        Assert.Equal(2, voiceRows.Count);
+        Assert.Equal("아쉽네요", OwChatParser.Parse(voiceRows[0], new FilterSettings())?.Body);
+        Assert.Null(OwChatParser.Parse(voiceRows[1], new FilterSettings()));
+
+        var ultRows = LineMerger.Merge([
+            new OcrLine("[狮成税片]: 초월 빠지면 뽕 줄랬는데", new RectD(0, 0, 240, 20), ChatChannel.Team, 1),
+            new OcrLine("狮成税片 (安娜）的终极技能(纳米激素)", new RectD(0, 25, 280, 45), ChatChannel.Team, 1),
+            new OcrLine("就绪！", new RectD(0, 48, 60, 68), ChatChannel.Team, 1)
+        ]);
+        Assert.Equal(2, ultRows.Count);
+        Assert.Equal("초월 빠지면 뽕 줄랬는데", OwChatParser.Parse(ultRows[0], new FilterSettings())?.Body);
+        Assert.Null(OwChatParser.Parse(ultRows[1], new FilterSettings()));
     }
 
     [Theory]

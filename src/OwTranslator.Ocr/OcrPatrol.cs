@@ -14,6 +14,8 @@ public sealed record OcrPatrolResult(CaptureStatus? CaptureStatus, IReadOnlyList
 /// <summary>Runs one patrol tick. The caller can surface geometry/foreground failures during calibration.</summary>
 public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capturer, OcrRuntimeManager engines)
 {
+    private CaptureStatus? lastLoggedCaptureError;
+
     public async Task<OcrPatrolResult> TickAsync(CaptureSelection selection, PatrolConditions conditions,
         double scaleOverride = 0, DetectedLanguage target = DetectedLanguage.Chinese)
     {
@@ -32,12 +34,17 @@ public sealed class OcrPatrol(PipelineCoordinator pipeline, IScreenCapturer capt
         var capture = capturer.Capture(selection, permit.CaptureGeneration, permit.TimelineEpoch);
         if (capture.Status != CaptureStatus.Captured || capture.Frame == null)
         {
-            pipeline.Trace?.Write("captureError", new { code = capture.Status });
+            if (lastLoggedCaptureError != capture.Status)
+            {
+                lastLoggedCaptureError = capture.Status;
+                pipeline.Trace?.Write("captureError", new { code = capture.Status });
+            }
             return new(pipeline.TryInvalidateCaptureGeneration(permit) ? capture.Status : null, [])
             {
                 OccludingProcess = capture.OccludingProcess
             };
         }
+        lastLoggedCaptureError = null;
         var frame = capture.Frame;
         if (!pipeline.TryBeginOcr(permit, frame, TextPresenceHeuristic.HasBrightTextBand, engine.State))
         {
