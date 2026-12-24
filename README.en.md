@@ -137,7 +137,7 @@ Switch strategies anytime on the **Translation Engine** page (section-isolated d
 ### Local OCR Setup
 
 - **Windows 11 (Recommended `Auto` Mode · OneOCR)**: Ensure **Microsoft Snipping Tool** is installed and up to date. The app discovers local runtime files automatically, caches them under `%LocalAppData%\OWTranslator\oneocr\versions\`, and runs inference in an **isolated Job-guarded worker process** (auto-reclaimed and falling back to Windows OCR on repeated crashes or hangs). Click **Redetect** on **Glossary & OCR** after updating Snipping Tool.
-- **Windows 10 / 11 (Windows OCR Fallback)**: Install OCR language capabilities for the languages you need (display language packs alone may omit OCR). Install them via `Settings → Time & language → Language & region → Language options`, or via elevated PowerShell:
+- **Windows 10 / 11 (Windows OCR Fallback)**: Install OCR language capabilities for the languages you need (display language packs alone may omit OCR; the app warns explicitly when required foreign OCR packs are missing). Window occlusion detection uses DWM extended frame bounds and reports the occluding process to avoid invisible Win10 shadow false positives. Install via `Settings → Time & language → Language & region → Language options`, or via elevated PowerShell:
 
 ```powershell
 # List available OCR language capabilities
@@ -166,12 +166,12 @@ Add-WindowsCapability -Online -Name 'Language.OCR~~~ja-JP~0.0.1.0'
 
 ## Logs and feedback
 
-Open **日志与反馈** before quitting. Export a ZIP, review its contents, and include the time and steps that triggered the issue. Nothing uploads automatically.
+Open **日志与反馈** before quitting. Export a ZIP (clicking "Open folder" highlights the exported archive in Explorer), review its contents, and include the time and steps that triggered the issue. Nothing uploads automatically.
 
-- Basic logging starts with game monitoring. It records environment, engine settings, queue and request timing, retries and error codes. It excludes player names, chat text and screenshots.
-- For repeated or missing translations, enable detailed diagnostics before reproducing the issue. The replayable log includes OCR text, player names, geometry, channels, up to 40 earlier chat entries and pending messages. Screenshots require a separate opt-in and are limited to 120 images or 8 MiB. Turning screenshots off clears cached images.
-- Each log retains up to 30 minutes or 32 MiB in memory. The ZIP includes a Chinese summary. Stopping monitoring ends detailed collection. Starting a new log of the same type replaces the previous one. Clearing the cache leaves exported files intact. Settings reset on exit.
-- Logs exclude API keys, proxy credentials, request bodies, translation response bodies and clipboard data. The advanced OWTRANSLATOR_RECORD environment variable still enables the legacy file recorder with screenshots.
+- **Basic logging** starts with game monitoring and retains the last **2 hours** (up to `32 MiB`) in memory with deduplication for repeated occlusion/busy/capture-error noise. It records environment, engine settings, queue and request timing, retries and error codes, and excludes player names, chat text and screenshots.
+- **Detailed diagnostics** stream to a temporary disk session (`%LocalAppData%\OWTranslator\Diagnostics\.sessions`) with configurable capacity (`64 / 128 / 256 / 512 MiB`, default `128 MiB`), survive pausing/resuming monitoring, and also work in Demo Mode. The replayable `session.jsonl` includes OCR text, player names, geometry, channels, up to 40 earlier chat entries and pending messages.
+- **Smart screenshots & moment markers**: Screenshots are optional and default to event-driven keyframes (`SmartKeyframe`, with optional `500 ms` periodic mode), rolling over older unmarked images when capacity is reached. Use **Mark moment** or the optional temporary in-game hotkey **`Ctrl+Alt+F9`** to pin the latest game chat frame and list the timestamp in `summary.txt`. Turning screenshots off clears stored session images, and closing/clearing or exiting cleans up temporary session files while leaving exported ZIPs intact.
+- Logs exclude API keys, proxy credentials, request bodies, translation response bodies and clipboard data. The advanced `OWTRANSLATOR_RECORD` environment variable still enables the legacy file recorder with screenshots.
 
 ## Current Beta Verification Status
 
