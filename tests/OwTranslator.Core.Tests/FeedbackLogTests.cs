@@ -26,7 +26,7 @@ public sealed class FeedbackLogTests : IDisposable
     {
         int calls = 0;
         var log = new FieldRecording(folder, clock, _ => { calls++; return [1]; }, durationSeconds: null,
-            feedback: new(detailed, !detailed, "test"));
+            feedback: new FeedbackLog(detailed, !detailed, "test"));
         var cfg = new AppConfig { Model = "secret", ApiKey = "secret", ApiBaseUrl = "https://example.com/secret",
             Proxy = new(ProxyMode.Http, new Uri("http://secret:secret@localhost")),
             Filters = new() { DisplayName = "secret" } };
@@ -50,7 +50,7 @@ public sealed class FeedbackLogTests : IDisposable
     public async Task ScreenshotConsentIsRevocableAndImagesRollIndependently()
     {
         var log = new FieldRecording(folder, clock, _ => [1, 2], durationSeconds: null,
-            feedback: new(true, false, "test", imageLimit: 3));
+            feedback: new FeedbackLog(true, false, "test", imageLimit: 3));
         log.Checkpoint(1, 1, new());
         log.SetScreenshots(true);
         for (int i = 1; i <= 2; i++) log.Sample(new(1, 1, 4, new byte[4], i * 1000, 1, 1), true);
@@ -124,7 +124,7 @@ public sealed class FeedbackLogTests : IDisposable
     public async Task BasicLogExplainsSkippedPlayerTextWithoutRecordingIt()
     {
         var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
-            feedback: new(false, false, "test"));
+            feedback: new FeedbackLog(false, false, "test"));
         using var gate = new PolicyGate(new() { TranslationMode = TranslationMode.LocalOnly });
         using var pipeline = new PipelineCoordinator(gate, new HybridTranslator(gate, new GlossaryStore(), clock), clock)
             { Recording = log };
@@ -151,7 +151,7 @@ public sealed class FeedbackLogTests : IDisposable
     public async Task BasicSummaryAccountsForFilteredRepliesSeparatelyFromFailures()
     {
         var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
-            feedback: new(false, false, "test"));
+            feedback: new FeedbackLog(false, false, "test"));
         log.Checkpoint(1, 1, new());
         log.Write("terminal", new { status = "Translated", totalMs = 2435 });
         log.Write("terminal", new { status = "Translated", totalMs = 3933 });
@@ -167,7 +167,7 @@ public sealed class FeedbackLogTests : IDisposable
     public async Task SummaryShowsWhyAnAiTimeoutLeftNoTranslation()
     {
         var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
-            feedback: new(false, false, "test"));
+            feedback: new FeedbackLog(false, false, "test"));
         log.Checkpoint(1, 1, new() { TranslationMode = TranslationMode.Ai, AiTimeoutMs = 3500, AllowAiFallback = false });
         log.Write("provider", new { provider = "OpenAiCompatible", code = "timeout", elapsedMs = 3517 });
         log.Stop();
@@ -182,7 +182,7 @@ public sealed class FeedbackLogTests : IDisposable
     public async Task BasicSummaryRecordsPeakWorkingSet()
     {
         var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
-            feedback: new(false, false, "test"));
+            feedback: new FeedbackLog(false, false, "test"));
         log.Checkpoint(1, 1, new());
         log.Write("performance", new { workingSet = 123L * 1048576 });
         log.Write("performance", new { workingSet = 95L * 1048576 });
@@ -196,7 +196,7 @@ public sealed class FeedbackLogTests : IDisposable
     public async Task SummaryFlagsPossibleRepeatsWithoutExposingTheMessage()
     {
         var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
-            feedback: new(true, false, "test"));
+            feedback: new FeedbackLog(true, false, "test"));
         log.Checkpoint(1, 1, new());
         for (int i = 0; i < 2; i++)
             log.Write("commit", new { timelineEpoch = 1, senderName = "example", body = "a" });

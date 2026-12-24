@@ -315,4 +315,111 @@ public sealed class FieldRecordingTests : IDisposable
         File.WriteAllLines(file, File.ReadAllLines(file).SkipLast(1).ToArray());
         Assert.NotEqual(0, RecordingReplay.Run(file, TextWriter.Null));
     }
+
+    [Fact]
+    public async Task SmartKeyframeModeSkipsIdenticalOcrFramesAndCapturesChangesCommitsAndErrors()
+    {
+        string sessionDir = Path.Combine(root, ".sessions", "smart");
+        using var store = new DiskFeedbackStore(sessionDir, screenshots: true, "test");
+        using var gate = new PolicyGate(new AppConfig { TranslationMode = TranslationMode.LocalOnly });
+        using var recorder = new FieldRecording(sessionDir, clock, AppRuntimeHost.EncodePng,
+            durationSeconds: null, feedback: store, screenshotMode: ScreenshotCaptureMode.SmartKeyframe);
+        using var pipeline = new PipelineCoordinator(gate, new HybridTranslator(gate, new GlossaryStore(), clock), clock)
+            { Recording = recorder };
+        var permit = pipeline.CheckCapture(new(), engine)!;
+
+        // Frame 0: initial text A -> saved (first frame)
+        var f0 = new CaptureFrame(2, 2, 8, new byte[16], pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
+        Assert.True(pipeline.TryBeginOcr(permit, f0));
+        pipeline.CompleteOcr(permit, f0, [new("[Kim]: hello", new(0, 0, 80, 20), ChatChannel.Team, 1)]);
+
+        // Frame 1 (after 250ms, moving background pixels, same text A, commits player message) -> saved due to commit
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var f1 = new CaptureFrame(2, 2, 8, Enumerable.Repeat((byte)20, 16).ToArray(), pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
+        Assert.True(pipeline.TryBeginOcr(permit, f1));
+        var commits = pipeline.CompleteOcr(permit, f1, [new("[Kim]: hello", new(0, 0, 80, 20), ChatChannel.Team, 1)]);
+        Assert.Single(commits);
+
+        // Frame 2 (after 1000ms, moving background pixels, identical text A, no commit) -> SKIPPED in SmartKeyframe!
+        clock.Advance(TimeSpan.FromMilliseconds(1000));
+        var f2 = new CaptureFrame(2, 2, 8, Enumerable.Repeat((byte)40, 16).ToArray(), pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
+        Assert.True(pipeline.TryBeginOcr(permit, f2));
+        Assert.Empty(pipeline.CompleteOcr(permit, f2, [new("[Kim]: hello", new(0, 0, 80, 20), ChatChannel.Team, 1)]));
+
+        // Frame 3 (after 1000ms, text changed to B) -> saved
+        clock.Advance(TimeSpan.FromMilliseconds(1000));
+        var f3 = new CaptureFrame(2, 2, 8, Enumerable.Repeat((byte)60, 16).ToArray(), pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
+        Assert.True(pipeline.TryBeginOcr(permit, f3));
+        pipeline.CompleteOcr(permit, f3, [new("[Kim]: hello", new(0, 0, 80, 20), ChatChannel.Team, 1),
+            new("[Jin]: push", new(0, 24, 80, 44), ChatChannel.Team, 1)]);
+
+        // Frame 4 (after 1000ms, OCR error / drop) -> saved
+        clock.Advance(TimeSpan.FromMilliseconds(1000));
+        var f4 = new CaptureFrame(2, 2, 8, Enumerable.Repeat((byte)80, 16).ToArray(), pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
+        Assert.True(pipeline.TryBeginOcr(permit, f4));
+        pipeline.CancelOcr(permit, f4);
+
+        recorder.Stop();
+        string zipPath = await recorder.ExportAsync(root);
+        using var zip = System.IO.Compression.ZipFile.OpenRead(zipPath);
+        Assert.NotNull(zip.GetEntry("0.png"));
+        Assert.NotNull(zip.GetEntry("250.png"));
+        Assert.Null(zip.GetEntry("1250.png"));
+        Assert.NotNull(zip.GetEntry("2250.png"));
+        Assert.NotNull(zip.GetEntry("3250.png"));
+    }
+
+    [Fact]
+    public async Task DetailedRecordingWorksInDemoModeWhileBasicLogDoesNot()
+    {
+        using var gate = new PolicyGate(new AppConfig { DemoMode = true, TranslationMode = TranslationMode.LocalOnly });
+        string sessionDir = Path.Combine(root, ".sessions", "demo");
+        using var detailedStore = new DiskFeedbackStore(sessionDir, screenshots: false, "test");
+        using var detailed = new FieldRecording(sessionDir, clock, AppRuntimeHost.EncodePng,
+            durationSeconds: null, feedback: detailedStore);
+        using var pipeline = new PipelineCoordinator(gate, new HybridTranslator(gate, new GlossaryStore(), clock), clock)
+            { Recording = detailed };
+        var permit = pipeline.CheckCapture(new(DemoMode: true), engine)!;
+        var frame = new CaptureFrame(2, 2, 8, new byte[16], pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
+        Assert.True(pipeline.TryBeginOcr(permit, frame));
+        pipeline.CompleteOcr(permit, frame, [new("[Demo]: hi", new(0, 0, 80, 20))]);
+        Assert.True(detailed.Active);
+        detailed.Stop();
+        string zipPath = await detailed.ExportAsync(root);
+        Assert.True(File.Exists(zipPath));
+
+        using var basicStore = new FeedbackLog(detailed: false, screenshots: false, "test");
+        using var basic = new FieldRecording(root, clock, AppRuntimeHost.EncodePng, durationSeconds: null, feedback: basicStore);
+        basic.Checkpoint(permit.CaptureGeneration, permit.TimelineEpoch, gate.Snapshot.Config);
+        pipeline.Recording = basic;
+        clock.Advance(TimeSpan.FromMilliseconds(800));
+        var frame2 = new CaptureFrame(2, 2, 8, Enumerable.Repeat((byte)5, 16).ToArray(), pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
+        Assert.True(pipeline.TryBeginOcr(permit, frame2));
+        Assert.False(basic.Active);
+    }
+
+    [Fact]
+    public async Task MarkMomentSavesLastRememberedGameFrameEvenWithoutLiveFrame()
+    {
+        string sessionDir = Path.Combine(root, ".sessions", "mark");
+        using var store = new DiskFeedbackStore(sessionDir, screenshots: true, "test");
+        using var recorder = new FieldRecording(sessionDir, clock, AppRuntimeHost.EncodePng,
+            durationSeconds: null, feedback: store, screenshotMode: ScreenshotCaptureMode.SmartKeyframe);
+        recorder.Checkpoint(1, 1, new());
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var gameFrame = new CaptureFrame(2, 2, 8, Enumerable.Repeat((byte)120, 16).ToArray(), 1000, 1, 1);
+        recorder.RememberFrame(gameFrame);
+
+        clock.Advance(TimeSpan.FromMilliseconds(3200));
+        Assert.True(recorder.MarkMoment(liveFrame: null, note: "切出后补标"));
+        recorder.Stop();
+        string zipPath = await recorder.ExportAsync(root);
+        using var zip = System.IO.Compression.ZipFile.OpenRead(zipPath);
+        Assert.NotNull(zip.GetEntry("1000-mark.png"));
+        using var reader = new StreamReader(zip.GetEntry("summary.txt")!.Open());
+        string summary = await reader.ReadToEndAsync();
+        Assert.Contains("手动标记时刻（共 1 处）", summary);
+        Assert.Contains("切出后补标", summary);
+        Assert.Contains("3.2s 前", summary);
+    }
 }

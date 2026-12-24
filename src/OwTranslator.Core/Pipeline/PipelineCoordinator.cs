@@ -172,20 +172,21 @@ public sealed class PipelineCoordinator : IDisposable
                 permit.CaptureGeneration != CaptureGeneration || permit.TimelineEpoch != TimelineEpoch ||
                 frame.CaptureGeneration != CaptureGeneration || frame.TimelineEpoch != TimelineEpoch ||
                 !patrol.CanCapture(permit.Engine, state)) return false;
-            if (permit.DemoMode) Trace?.Stop();
-            else if (Recording is { Detailed: true, NeedsCheckpoint: true } recording && !consensus.HasFrameInFlight)
+            if (permit.DemoMode && Trace is { AllowDemoMode: false }) Trace.Stop();
+            else if (Recording is { Detailed: true, NeedsCheckpoint: true } recording && (!permit.DemoMode || recording.AllowDemoMode) && !consensus.HasFrameInFlight)
                 recording.Start(frame, gate.Snapshot.Config, consensus.ExportRecordingState());
             if (!patrol.TryBegin(permit.Engine, frame, consensus.HasPendingCandidates, hasBrightTextBand,
                     consensus.ConfirmationExpired))
             {
-                Trace?.Sample(frame, false);
+                if (Trace is { Legacy: true } legacySkip) legacySkip.Sample(frame, false);
                 return false;
             }
             if (consensus.BeginFrame(frame))
             {
                 Trace?.Write("begin", new { frame.CapturedAtMs, frame.CaptureGeneration, frame.TimelineEpoch,
                     frame.Width, frame.Height, engine = permit.Engine.GetType().Name });
-                Trace?.Sample(frame, true);
+                Trace?.RememberFrame(frame);
+                if (Trace is { Legacy: true } legacyBegin) legacyBegin.Sample(frame, true);
                 return true;
             }
             patrol.Finish(permit.Engine, frame, cancelled: true);
@@ -256,6 +257,7 @@ public sealed class PipelineCoordinator : IDisposable
                 lines = recorded.Select(l => new FieldRecording.Line(l.Text, l.BBox, l.Channel, l.ChannelConfidence,
                     l.InkBox, l.InconclusiveColorSample, l.NativeGeometry)).ToArray() });
             var commits = consensus.CompleteFrame(frame, visible, filters, out var activity);
+            Trace?.SampleOcrOutcome(frame, recorded, hasNewCommit: commits.Count > 0, isError: false);
             if (!empty) patrol.ReportConsensus(permit.Engine, frame, previous, activity);
             return Schedule(commits, target);
         }
@@ -268,6 +270,7 @@ public sealed class PipelineCoordinator : IDisposable
         {
             if (!patrol.Finish(permit.Engine, frame, cancelled: true) || disposed || permit.CancellationToken.IsCancellationRequested)
                 return [];
+            Trace?.SampleOcrOutcome(frame, null, hasNewCommit: false, isError: true);
             return Schedule(consensus.CancelFrame(frame, gate.Snapshot.Config.Filters), target);
         }
     }

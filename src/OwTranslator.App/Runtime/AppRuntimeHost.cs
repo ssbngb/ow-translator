@@ -175,7 +175,7 @@ public sealed class AppRuntimeHost : IDisposable
     {
         var previous = pipeline.Recording;
         var log = new FieldRecording(Path.Combine(diagnosticsDirectory, $"{clock.GetLocalNow():yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}"),
-            clock, EncodePng, durationSeconds: null, feedback: new(detailed, screenshots, Updates.AppRelease.CurrentVersion));
+            clock, EncodePng, durationSeconds: null, feedback: new FeedbackLog(detailed, screenshots, Updates.AppRelease.CurrentVersion));
         pipeline.Recording = log;
         lastSample = null;
         if (previous != null) shutdown.Track(previous.Completion);
