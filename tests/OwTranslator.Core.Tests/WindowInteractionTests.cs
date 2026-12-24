@@ -199,6 +199,10 @@ public sealed class WindowInteractionTests
 
             main.OcrInstallLangBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Assert.True(main.NavGlossaryOcr.IsChecked);
+            Assert.NotNull(main.FindName("RapidPackStatusText"));
+            Assert.NotNull(main.FindName("RapidPackDownloadBtn"));
+            Assert.NotNull(main.FindName("RapidPackImportBtn"));
+            Assert.NotNull(main.FindName("RapidPackUninstallBtn"));
 
             backend.Installed = ["en-US", "ko-KR", "ja-JP", "zh-Hans-CN"];
             host.RefreshWindowsOcrLanguages();

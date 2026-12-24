@@ -510,7 +510,7 @@ public partial class MainWindow : Window
         {
             OcrEngineMode.OneOcr => "OneOCR",
             OcrEngineMode.WindowsOcr => "Windows OCR",
-            OcrEngineMode.RapidOcr => "实验 RapidOCR",
+            OcrEngineMode.RapidOcr => "增强 OCR",
             _ => "OCR 未就绪"
         };
         OcrActiveBackendText.Text = ocrName;
@@ -541,8 +541,8 @@ public partial class MainWindow : Window
                 : status.ActiveOcr switch
                 {
                     OcrEngineMode.OneOcr => "独立隔离进程运行",
-                    OcrEngineMode.RapidOcr => "第三方实验引擎 · 本地运行",
-                    _ => "系统原生识别"
+                    OcrEngineMode.RapidOcr => "Win10 扩展包 · 独立隔离进程运行",
+                    _ => status.RapidOcrPackInstalled ? "系统原生识别" : "系统原生识别（Win10 可在词典与 OCR 安装增强扩展包）"
                 };
         OcrDiagnosticText.ToolTip = winOcrGap ? status.WindowsOcrWarning : null;
         OcrInstallLangBtn.Visibility = winOcrGap ? Visibility.Visible : Visibility.Collapsed;
@@ -550,6 +550,7 @@ public partial class MainWindow : Window
             ? Visibility.Visible
             : Visibility.Collapsed;
         UpdateWindowsOcrLanguageWarning();
+        RefreshRapidOcrPackUi();
 
         string modeLabel = status.TranslationMode switch
         {
@@ -1507,6 +1508,154 @@ public partial class MainWindow : Window
         finally
         {
             if (!isExiting) RedetectOneOcrBtn.IsEnabled = true;
+        }
+    }
+
+    private bool rapidPackBusy;
+
+    private void RefreshRapidOcrPackUi()
+    {
+        if (RapidPackStatusText == null || isExiting) return;
+        var pack = host.GetRapidOcrPackStatus();
+        RapidPackStatusText.Text = pack.State switch
+        {
+            OwTranslator.Ocr.RapidOcr.RapidOcrPackState.Installed => $"已安装 v{pack.Version}",
+            OwTranslator.Ocr.RapidOcr.RapidOcrPackState.Corrupted => "校验失败",
+            _ => "未安装"
+        };
+        RapidPackStatusText.Foreground = pack.State switch
+        {
+            OwTranslator.Ocr.RapidOcr.RapidOcrPackState.Installed => StatusGreenBrush,
+            OwTranslator.Ocr.RapidOcr.RapidOcrPackState.Corrupted => StatusRedBrush,
+            _ => StatusYellowBrush
+        };
+        if (!rapidPackBusy)
+        {
+            RapidPackDetailText.Text = pack.State switch
+            {
+                OwTranslator.Ocr.RapidOcr.RapidOcrPackState.Installed =>
+                    $"安装路径：{pack.DirectoryPath}（仅在无 OneOCR 或强制增强模式时启动隔离进程）",
+                OwTranslator.Ocr.RapidOcr.RapidOcrPackState.Corrupted =>
+                    $"{pack.Detail} 请重新在线下载或导入离线 ZIP。",
+                _ => "主程序保持零 ONNX 轻量化。Win10 用户可一键下载或导入 OWTranslator-ocr-pack-win-x64.zip 离线包以大幅提升韩/日/中/英游戏聊天识别率。"
+            };
+            RapidPackProgressBar.Visibility = Visibility.Collapsed;
+        }
+        RapidPackDownloadBtn.IsEnabled = !rapidPackBusy;
+        RapidPackImportBtn.IsEnabled = !rapidPackBusy;
+        RapidPackRefreshBtn.IsEnabled = !rapidPackBusy;
+        RapidPackUninstallBtn.IsEnabled = !rapidPackBusy && pack.State != OwTranslator.Ocr.RapidOcr.RapidOcrPackState.NotInstalled;
+    }
+
+    private async void RapidPackDownload_Click(object sender, RoutedEventArgs e)
+    {
+        if (rapidPackBusy || isExiting) return;
+        rapidPackBusy = true;
+        RapidPackProgressBar.Visibility = Visibility.Visible;
+        RapidPackProgressBar.IsIndeterminate = true;
+        RefreshRapidOcrPackUi();
+        var progress = new Progress<OwTranslator.Ocr.RapidOcr.PackInstallProgress>(p =>
+        {
+            if (isExiting) return;
+            RapidPackDetailText.Text = p.TotalBytes is > 0
+                ? $"{p.Stage} ({p.BytesReceived / 1048576.0:F1} / {p.TotalBytes.Value / 1048576.0:F1} MiB)"
+                : p.Stage;
+            if (p.Fraction is double f)
+            {
+                RapidPackProgressBar.IsIndeterminate = false;
+                RapidPackProgressBar.Value = Math.Clamp(f * 100, 0, 100);
+            }
+        });
+        try
+        {
+            var result = await host.DownloadAndInstallRapidOcrPackAsync(progress);
+            if (!isExiting) ShowFeedback($"Win10 增强 OCR 扩展包 v{result.Version} 安装完成，已自动生效。");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (!isExiting) ShowFeedback($"在线下载失败（{ex.Message}）。可尝试配置代理或使用「导入离线 ZIP」。", isError: true);
+        }
+        finally
+        {
+            rapidPackBusy = false;
+            RefreshRapidOcrPackUi();
+        }
+    }
+
+    private async void RapidPackImport_Click(object sender, RoutedEventArgs e)
+    {
+        if (rapidPackBusy || isExiting) return;
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "选择 Win10 增强 OCR 扩展包（OWTranslator-ocr-pack-win-x64.zip）",
+            Filter = "扩展包压缩文件 (*.zip)|*.zip"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        rapidPackBusy = true;
+        RapidPackProgressBar.Visibility = Visibility.Visible;
+        RapidPackProgressBar.IsIndeterminate = true;
+        RefreshRapidOcrPackUi();
+        var progress = new Progress<OwTranslator.Ocr.RapidOcr.PackInstallProgress>(p =>
+        {
+            if (isExiting) return;
+            RapidPackDetailText.Text = p.Stage;
+            if (p.Fraction is double f)
+            {
+                RapidPackProgressBar.IsIndeterminate = false;
+                RapidPackProgressBar.Value = Math.Clamp(f * 100, 0, 100);
+            }
+        });
+        try
+        {
+            var result = await host.InstallRapidOcrPackFromZipAsync(dialog.FileName, progress);
+            if (!isExiting) ShowFeedback($"已导入增强 OCR 扩展包 v{result.Version}，已热切换生效。");
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            if (!isExiting) ShowFeedback($"导入扩展包失败：{ex.Message}", isError: true);
+        }
+        finally
+        {
+            rapidPackBusy = false;
+            RefreshRapidOcrPackUi();
+        }
+    }
+
+    private async void RapidPackRefresh_Click(object sender, RoutedEventArgs e)
+    {
+        if (rapidPackBusy || isExiting) return;
+        rapidPackBusy = true;
+        RefreshRapidOcrPackUi();
+        try
+        {
+            var status = await host.RefreshRapidOcrPackAsync();
+            if (!isExiting) ShowFeedback(status.IsInstalled ? $"增强 OCR 扩展包 v{status.Version} 校验通过。" : status.Detail ?? "未检测到扩展包。", isError: !status.IsInstalled);
+        }
+        finally
+        {
+            rapidPackBusy = false;
+            RefreshRapidOcrPackUi();
+        }
+    }
+
+    private async void RapidPackUninstall_Click(object sender, RoutedEventArgs e)
+    {
+        if (rapidPackBusy || isExiting) return;
+        rapidPackBusy = true;
+        RefreshRapidOcrPackUi();
+        try
+        {
+            await host.UninstallRapidOcrPackAsync();
+            if (!isExiting) ShowFeedback("已停止增强 OCR 子进程并卸载扩展包。");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (!isExiting) ShowFeedback($"卸载扩展包失败：{ex.Message}", isError: true);
+        }
+        finally
+        {
+            rapidPackBusy = false;
+            RefreshRapidOcrPackUi();
         }
     }
 

@@ -29,6 +29,7 @@ public sealed record RuntimeStatusSnapshot(MonitoringState MonitoringState, Capt
     public string? WindowsOcrWarningBadge { get; init; }
     public string? WindowsOcrWarning { get; init; }
     public string? OccludingProcess { get; init; }
+    public bool RapidOcrPackInstalled { get; init; }
 }
 
 public sealed record SandboxTranslation(ParsedMessage? Parsed, TranslationResult? Translation);

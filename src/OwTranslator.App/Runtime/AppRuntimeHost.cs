@@ -12,6 +12,7 @@ using OwTranslator.Core.Translation;
 using OwTranslator.Ocr;
 using OwTranslator.Ocr.Capture;
 using OwTranslator.Ocr.OneOcr;
+using OwTranslator.Ocr.RapidOcr;
 using OwTranslator.Ocr.WinOcr;
 
 namespace OwTranslator.App.Runtime;
@@ -35,8 +36,12 @@ public sealed class AppRuntimeHost : IDisposable
     private readonly IDisposable? ownedCapturer;
     private readonly IGameWindowLocator games;
     private readonly WindowsMediaOcrEngine windows;
+    private readonly string appExePath;
+    private readonly string rapidOcrPackDirectory;
+    private readonly SemaphoreSlim packOperations = new(1, 1);
     private IOcrEngine? rapidOcr;
-    private IDisposable? ownedRapidOcr;
+    private RapidOcrWorkerClient? ownedRapidWorker;
+    private RapidOcrPackStatus rapidPackStatus;
     private readonly Win32ReplyClipboard? ownedClipboard;
     private readonly IReplyClipboard replyClipboard;
     private readonly Func<bool, OneOcrWorkerClient> createWorker;
@@ -137,11 +142,18 @@ public sealed class AppRuntimeHost : IDisposable
         }
         else this.capturer = capturer;
         this.windows = windows ?? new WindowsMediaOcrEngine(config.OcrLanguagePriority);
-        this.rapidOcr = rapidOcr;
-        string appExe = Path.Combine(AppContext.BaseDirectory, "OwTranslator.App.exe");
+        appExePath = Path.Combine(AppContext.BaseDirectory, "OwTranslator.App.exe");
+        rapidOcrPackDirectory = RapidOcrPackManifest.DefaultPackDirectory;
+        rapidPackStatus = RapidOcrPackValidator.ValidateInstalledPack(rapidOcrPackDirectory);
+        if (rapidOcr is null)
+        {
+            ownedRapidWorker = new RapidOcrWorkerClient(appExePath, rapidOcrPackDirectory);
+            this.rapidOcr = ownedRapidWorker;
+        }
+        else this.rapidOcr = rapidOcr;
         var runtimeLocator = new OneOcrRuntimeLocator();
         ocrCacheDirectory = runtimeLocator.CacheDirectory;
-        this.createWorker = createWorker ?? (recheck => new(appExe, runtimeLocator, recheck));
+        this.createWorker = createWorker ?? (recheck => new(appExePath, runtimeLocator, recheck));
         worker = this.createWorker(false);
         engines = new(oneOcr ?? worker, this.windows, config.OcrEngineMode, this.rapidOcr);
         patrol = new(pipeline, this.capturer, engines);
@@ -629,6 +641,12 @@ public sealed class AppRuntimeHost : IDisposable
                 pipeline.Trace?.Write("warmup", new { engine.State });
                 shutdown.Track(WarmUpAsync(worker, lifetime.Token));
             }
+            else if (engine is RapidOcrWorkerClient rapidClient && rapidClient.NeedsStartup && monitoring.TryAcquire(rapidClient))
+            {
+                lastPollTrace = null;
+                pipeline.Trace?.Write("warmup", new { engine.State });
+                shutdown.Track(WarmUpRapidAsync(rapidClient, lifetime.Token));
+            }
             else if (engine != null && engine.State == OcrEngineState.Ready && !monitoring.IsBusy(engine))
             {
                 lastPollTrace = null;
@@ -684,6 +702,14 @@ public sealed class AppRuntimeHost : IDisposable
     {
         try { await candidate.StartAsync(token).ConfigureAwait(false); }
         catch (OperationCanceledException) { /* Shutdown or replacement of the worker. */ }
+        catch (ObjectDisposedException) { }
+        finally { lock (sync) { monitoring.Release(candidate); if (!disposed) PublishStatus(); } }
+    }
+
+    private async Task WarmUpRapidAsync(RapidOcrWorkerClient candidate, CancellationToken token)
+    {
+        try { await candidate.StartAsync(token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
         finally { lock (sync) { monitoring.Release(candidate); if (!disposed) PublishStatus(); } }
     }
@@ -1153,6 +1179,95 @@ public sealed class AppRuntimeHost : IDisposable
         lock (sync) { EnsureOpen(); pipeline.InvalidateCaptureGeneration(); PublishStatus(); }
     }
 
+    public RapidOcrPackStatus GetRapidOcrPackStatus() { lock (sync) return rapidPackStatus; }
+
+    public Task<RapidOcrPackStatus> RefreshRapidOcrPackAsync(CancellationToken cancellationToken = default) =>
+        MutateRapidOcrPackAsync(_ => Task.FromResult(RapidOcrPackValidator.ValidateInstalledPack(rapidOcrPackDirectory)), cancellationToken);
+
+    public Task<RapidOcrPackStatus> InstallRapidOcrPackFromZipAsync(string zipPath,
+        IProgress<PackInstallProgress>? progress = null, CancellationToken cancellationToken = default) =>
+        MutateRapidOcrPackAsync(ct => RapidOcrPackInstaller.InstallFromZipAsync(zipPath, rapidOcrPackDirectory, progress, ct), cancellationToken);
+
+    public Task<RapidOcrPackStatus> DownloadAndInstallRapidOcrPackAsync(
+        IProgress<PackInstallProgress>? progress = null, CancellationToken cancellationToken = default) =>
+        MutateRapidOcrPackAsync(async ct =>
+        {
+            ProxyConfig proxy;
+            lock (sync) { EnsureOpen(); proxy = config.Proxy; }
+            var urls = RapidOcrPackManifest.DefaultDownloadUrls;
+            using var http = new System.Net.Http.HttpClient(ProxyHttpClientFactory.CreateHandler(urls[0], proxy))
+            {
+                Timeout = TimeSpan.FromMinutes(10)
+            };
+            return await RapidOcrPackInstaller.DownloadAndInstallAsync(http, urls, rapidOcrPackDirectory, progress, ct)
+                .ConfigureAwait(false);
+        }, cancellationToken);
+
+    public Task<RapidOcrPackStatus> UninstallRapidOcrPackAsync(CancellationToken cancellationToken = default) =>
+        MutateRapidOcrPackAsync(ct =>
+        {
+            ct.ThrowIfCancellationRequested();
+            RapidOcrPackInstaller.Uninstall(rapidOcrPackDirectory);
+            return Task.FromResult(RapidOcrPackValidator.ValidateInstalledPack(rapidOcrPackDirectory));
+        }, cancellationToken);
+
+    private async Task<RapidOcrPackStatus> MutateRapidOcrPackAsync(
+        Func<CancellationToken, Task<RapidOcrPackStatus>> operation, CancellationToken cancellationToken)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellationToken);
+        await packOperations.WaitAsync(linked.Token).ConfigureAwait(false);
+        try
+        {
+            RapidOcrWorkerClient? previousWorker;
+            lock (sync)
+            {
+                EnsureOpen();
+                previousWorker = ownedRapidWorker;
+                ownedRapidWorker = null;
+                if (ReferenceEquals(rapidOcr, previousWorker))
+                {
+                    rapidOcr = null;
+                    engines.ReplaceRapidOcr(null);
+                }
+                pipeline.InvalidateCaptureGeneration();
+                PublishStatus();
+            }
+
+            if (previousWorker != null)
+            {
+                try { await previousWorker.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception ex) { System.Diagnostics.Trace.TraceInformation("RapidOCR worker stop settled ({0}).", ex.GetType().Name); }
+            }
+
+            RapidOcrPackStatus nextStatus;
+            try
+            {
+                nextStatus = await operation(linked.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                var currentStatus = RapidOcrPackValidator.ValidateInstalledPack(rapidOcrPackDirectory);
+                lock (sync)
+                {
+                    if (!disposed)
+                    {
+                        rapidPackStatus = currentStatus;
+                        ownedRapidWorker = new RapidOcrWorkerClient(appExePath, rapidOcrPackDirectory);
+                        rapidOcr = ownedRapidWorker;
+                        engines.ReplaceRapidOcr(rapidOcr);
+                        pipeline.InvalidateCaptureGeneration();
+                        PublishStatus();
+                    }
+                }
+            }
+            return nextStatus;
+        }
+        finally
+        {
+            packOperations.Release();
+        }
+    }
+
     private RuntimeStatusSnapshot BuildStatus()
     {
         if (worker.WorkerProcessId is int pid)
@@ -1169,7 +1284,7 @@ public sealed class AppRuntimeHost : IDisposable
                 MonitoringState.Blocked : observationState;
         OcrEngineMode? mode = active == null ? null : ReferenceEquals(active, windows) ? OcrEngineMode.WindowsOcr :
             ReferenceEquals(active, rapidOcr) ? OcrEngineMode.RapidOcr : OcrEngineMode.OneOcr;
-        string? ocrFailure = ReferenceEquals(active, rapidOcr) ? null : worker.LastFailure;
+        string? ocrFailure = ReferenceEquals(active, rapidOcr) ? (rapidOcr as RapidOcrWorkerClient)?.LastFailure : worker.LastFailure;
         var winOcrCoverage = mode == OcrEngineMode.WindowsOcr && engines.State == OcrEngineState.Ready
             ? GetWindowsOcrLanguageCoverage() : null;
         return new(state, paused ? recalibrationReason : block, foreground, mode, engines.State, config.TranslationMode,
@@ -1177,7 +1292,8 @@ public sealed class AppRuntimeHost : IDisposable
         {
             WindowsOcrWarningBadge = winOcrCoverage?.DashboardBadge,
             WindowsOcrWarning = winOcrCoverage?.DashboardSummary,
-            OccludingProcess = !paused && transientBlock == null && captureBlock == CaptureStatus.Occluded ? captureBlockProcess : null
+            OccludingProcess = !paused && transientBlock == null && captureBlock == CaptureStatus.Occluded ? captureBlockProcess : null,
+            RapidOcrPackInstalled = rapidPackStatus.IsInstalled
         };
     }
 
@@ -1209,6 +1325,7 @@ public sealed class AppRuntimeHost : IDisposable
     public void Dispose()
     {
         OneOcrWorkerClient ownedWorker;
+        RapidOcrWorkerClient? rapidToDispose;
         FieldRecording? recBasic, recDetailed;
         lock (settingsWrites)
         lock (sync)
@@ -1216,6 +1333,8 @@ public sealed class AppRuntimeHost : IDisposable
             if (disposed) return;
             disposed = true;
             ownedWorker = worker;
+            rapidToDispose = ownedRapidWorker;
+            ownedRapidWorker = null;
             recBasic = basicLog;
             recDetailed = detailedLog;
             basicLog = detailedLog = null;
@@ -1227,7 +1346,6 @@ public sealed class AppRuntimeHost : IDisposable
         Task cancellation = lifetime.CancelAsync();
         translator.ProviderObserved -= OnProviderObserved;
         ReplyBar.Dispose();
-        ownedRapidOcr?.Dispose();
         ownedClipboard?.Dispose();
         ownedCapturer?.Dispose();
         var activeRec = pipeline.Recording;
@@ -1235,18 +1353,19 @@ public sealed class AppRuntimeHost : IDisposable
         TrackRecordingDisposal(activeRec);
         if (!ReferenceEquals(recBasic, activeRec)) TrackRecordingDisposal(recBasic);
         if (!ReferenceEquals(recDetailed, activeRec) && !ReferenceEquals(recDetailed, recBasic)) TrackRecordingDisposal(recDetailed);
-        OcrShutdown = FinishOcrShutdownAsync(ownedWorker, cancellation);
+        OcrShutdown = FinishOcrShutdownAsync(ownedWorker, rapidToDispose, cancellation);
         policy.Dispose();
         shutdown.Track(OcrShutdown);
         shutdown.Track(ClipboardShutdown);
         _ = shutdown.DrainAsync();
     }
 
-    private async Task FinishOcrShutdownAsync(OneOcrWorkerClient ownedWorker, Task cancellation)
+    private async Task FinishOcrShutdownAsync(OneOcrWorkerClient ownedWorker, RapidOcrWorkerClient? rapidToDispose, Task cancellation)
     {
         try
         {
-            await Task.WhenAll(cancellation, ownedWorker.DisposeAsync().AsTask()).ConfigureAwait(false);
+            Task rapidDispose = rapidToDispose != null ? rapidToDispose.DisposeAsync().AsTask() : Task.CompletedTask;
+            await Task.WhenAll(cancellation, ownedWorker.DisposeAsync().AsTask(), rapidDispose).ConfigureAwait(false);
             await redetection.WaitAsync().ConfigureAwait(false);
             redetection.Release();
         }
@@ -1256,7 +1375,6 @@ public sealed class AppRuntimeHost : IDisposable
         }
         finally
         {
-            ownedRapidOcr?.Dispose();
             lifetime.Dispose();
         }
     }

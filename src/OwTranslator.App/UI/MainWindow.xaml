@@ -683,13 +683,13 @@
                                     <StackPanel Grid.Column="0">
                                         <TextBlock Text="OCR 引擎模式" Style="{StaticResource FieldLabel}" />
                                         <ComboBox x:Name="OcrModeCombo" SelectionChanged="OcrModeCombo_SelectionChanged">
-                                            <ComboBoxItem Content="自动（Win11 OneOCR 优先）" Tag="Auto" />
-                                            <ComboBoxItem Content="强制 OneOCR（隔离进程）" Tag="OneOcr" />
+                                            <ComboBoxItem Content="自动（OneOCR / 增强扩展包优先）" Tag="Auto" />
+                                            <ComboBoxItem Content="强制 OneOCR（Win11 隔离进程）" Tag="OneOcr" />
+                                            <ComboBoxItem Content="强制增强 OCR（Win10 扩展包）" Tag="RapidOcr"
+                                                          ToolTip="通过独立隔离进程加载外置 PP-OCRv5 扩展包，适合 Win10 识别中英日韩聊天。" />
                                             <ComboBoxItem Content="强制 Windows OCR" Tag="WindowsOcr" />
-                                            <ComboBoxItem Content="实验 RapidOCR" Tag="RapidOcr"
-                                                          ToolTip="安装中、韩双模型后自动识别中英日韩。仅安装韩文模型时使用韩文模式。" />
                                         </ComboBox>
-                                        <TextBlock Text="实验模式需先运行脚本下载模型。scripts/download-rapidocr-korean-model.ps1 -InstallForApp"
+                                        <TextBlock Text="Win10 安装下方扩展包后，自动模式会优先启用隔离进程增强 OCR，无需重启。"
                                                    Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,5,0,0" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Bottom">
@@ -697,6 +697,28 @@
                                         <Button Style="{StaticResource SecondaryButton}" Content="安装 Windows 语言包" Margin="8,0,0,0" Click="OpenWindowsLanguageSettings_Click" />
                                     </StackPanel>
                                 </Grid>
+
+                                <Border Background="{DynamicResource BgSandboxInnerBrush}" CornerRadius="8" Padding="12,10" Margin="0,0,0,14">
+                                    <StackPanel>
+                                        <DockPanel Margin="0,0,0,4">
+                                            <TextBlock Text="Win10 增强 OCR 扩展包（PP-OCRv5 隔离进程）" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="RapidPackStatusText" DockPanel.Dock="Right" HorizontalAlignment="Right"
+                                                       FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center" />
+                                        </DockPanel>
+                                        <TextBlock x:Name="RapidPackDetailText" Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,0,0,8" />
+                                        <ProgressBar x:Name="RapidPackProgressBar" Height="6" Minimum="0" Maximum="100" Visibility="Collapsed" Margin="0,0,0,8" />
+                                        <WrapPanel>
+                                            <Button x:Name="RapidPackDownloadBtn" Style="{StaticResource PrimaryButton}" Content="一键下载安装"
+                                                    Padding="12,5" FontSize="12" Margin="0,0,8,4" Click="RapidPackDownload_Click" />
+                                            <Button x:Name="RapidPackImportBtn" Style="{StaticResource SecondaryButton}" Content="导入离线 ZIP"
+                                                    Padding="10,5" FontSize="12" Margin="0,0,8,4" Click="RapidPackImport_Click" />
+                                            <Button x:Name="RapidPackRefreshBtn" Style="{StaticResource SecondaryButton}" Content="重新检测"
+                                                    Padding="10,5" FontSize="12" Margin="0,0,8,4" Click="RapidPackRefresh_Click" />
+                                            <Button x:Name="RapidPackUninstallBtn" Style="{StaticResource DangerButton}" Content="卸载扩展包"
+                                                    Padding="10,5" FontSize="12" Margin="0,0,0,4" Click="RapidPackUninstall_Click" />
+                                        </WrapPanel>
+                                    </StackPanel>
+                                </Border>
 
                                 <Grid>
                                     <Grid.ColumnDefinitions>

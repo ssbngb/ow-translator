@@ -11,13 +11,22 @@ public sealed class OcrRuntimeManager(IOcrEngine? oneOcr, IOcrEngine? windowsOcr
     private readonly HashSet<IOcrEngine> busy = new(ReferenceEqualityComparer.Instance);
     private OcrEngineMode selectedMode = mode;
     private long selectionGeneration;
-    private readonly IOcrEngine? rapidOcr = rapidOcr;
+    private IOcrEngine? rapidOcr = rapidOcr;
 
     public void ReplaceOneOcr(IOcrEngine replacement)
     {
         lock (sync)
         {
             oneOcr = replacement;
+            selectionGeneration++;
+        }
+    }
+
+    public void ReplaceRapidOcr(IOcrEngine? replacement)
+    {
+        lock (sync)
+        {
+            rapidOcr = replacement;
             selectionGeneration++;
         }
     }
@@ -46,7 +55,9 @@ public sealed class OcrRuntimeManager(IOcrEngine? oneOcr, IOcrEngine? windowsOcr
         OcrEngineMode.OneOcr => oneOcr,
         OcrEngineMode.WindowsOcr => windowsOcr,
         OcrEngineMode.RapidOcr => rapidOcr,
-        _ => oneOcr?.State is OcrEngineState.Ready or OcrEngineState.Recovering ? oneOcr : windowsOcr
+        _ => oneOcr?.State is OcrEngineState.Ready or OcrEngineState.Recovering ? oneOcr
+            : rapidOcr?.State is OcrEngineState.Ready or OcrEngineState.Recovering ? rapidOcr
+            : windowsOcr
     };
 
     public Task<IReadOnlyList<OcrLine>> RecognizeAsync(CaptureFrame frame, double scaleOverride = 0,

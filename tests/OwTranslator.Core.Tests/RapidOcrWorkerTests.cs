@@ -150,4 +150,38 @@ public sealed class RapidOcrWorkerTests
         await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(0, proc.ExitCode);
     }
+
+    private sealed class StubEngine(OcrEngineState state) : IOcrEngine
+    {
+        public OcrEngineState State { get; set; } = state;
+        public Task<IReadOnlyList<OcrLine>> RecognizeAsync(CaptureFrame frame, double scaleOverride = 0,
+            CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<OcrLine>>([]);
+    }
+
+    [Fact]
+    public void AutoModePrefersOneOcrThenRapidOcrPackThenWindowsOcrAndSupportsHotSwap()
+    {
+        var oneOcr = new StubEngine(OcrEngineState.Ready);
+        var winOcr = new StubEngine(OcrEngineState.Ready);
+        var rapid = new StubEngine(OcrEngineState.OcrUnavailable);
+        var manager = new OcrRuntimeManager(oneOcr, winOcr, OcrEngineMode.Auto, rapid);
+
+        // Win11: OneOCR wins.
+        Assert.Same(oneOcr, manager.ActiveEngine);
+
+        // Win10 without pack: falls back to Windows OCR.
+        oneOcr.State = OcrEngineState.OcrUnavailable;
+        Assert.Same(winOcr, manager.ActiveEngine);
+
+        // Win10 after pack install (hot-swap): automatically upgrades to RapidOCR.
+        var installedRapid = new StubEngine(OcrEngineState.Recovering);
+        manager.ReplaceRapidOcr(installedRapid);
+        Assert.Same(installedRapid, manager.ActiveEngine);
+
+        // If RapidOCR becomes unavailable or uninstalled, falls back to Windows OCR cleanly.
+        installedRapid.State = OcrEngineState.OcrUnavailable;
+        Assert.Same(winOcr, manager.ActiveEngine);
+        manager.ReplaceRapidOcr(null);
+        Assert.Same(winOcr, manager.ActiveEngine);
+    }
 }
