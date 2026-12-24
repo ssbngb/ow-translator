@@ -285,6 +285,7 @@ public sealed class AppRuntimeHost : IDisposable
     public event Action<IReadOnlyList<ChatMessage>>? VisibleLinesChanged;
     public event Action? HistoryChanged;
     public event Action<RuntimeStatusSnapshot>? StatusSnapshotChanged;
+    internal event Action<long>? IncomingAiTimedOut;
     public event Action<string>? SuggestedDisplayNameChanged;
     public event Action<DetectedLanguage>? LastSpeakerLanguageChanged;
 
@@ -320,6 +321,9 @@ public sealed class AppRuntimeHost : IDisposable
             if (disposed || observation.PolicyGeneration != policy.Snapshot.Generation) return;
             health = health.Update(observation.Provider, status => status with { LastOutcome = observation.Outcome });
             PublishStatus();
+            if (observation.Provider == ProviderId.OpenAiCompatible && !config.AllowAiFallback &&
+                observation.IncomingTimeoutEpoch is long epoch && epoch == pipeline.TimelineEpoch)
+                projections.Post("aiTimeout", () => IncomingAiTimedOut?.Invoke(epoch));
         }
     }
 

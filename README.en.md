@@ -120,7 +120,7 @@ Switch strategies anytime on the **Translation Engine** page (section-isolated d
 | Mode | Pipeline & Data Recipients | Best For |
 | :--- | :--- | :--- |
 | **Free (`Free`)** | Local glossary → session cache → **Microsoft Bing Web** (`cn.bing.com`) → **MyMemory**; reserves budget for **Google** when a non-direct proxy is set or Google fallback is explicitly enabled. | Zero-config out-of-the-box use (best-effort free chain) |
-| **AI (`Ai`)** | Uses the configured OpenAI-compatible endpoint (default preset: DeepSeek `deepseek-flash`, thinking disabled by default, timeout defaults to 3500 ms, configurable 1500–8000 ms; optional up-to-3 filtered bodies within 60 s as reference context). Built-in source-echo, prompt-fragment, and history-echo validation rejects anomalous responses without caching or tripping the circuit breaker. Optional fallback uses the remaining request budget. | Natural game-chat phrasing & configurable reliability |
+| **AI (`Ai`)** | Uses the configured OpenAI-compatible endpoint (default preset: DeepSeek `deepseek-flash`, thinking disabled by default, timeout defaults to 5000 ms, configurable 1500–8000 ms; optional up-to-3 filtered bodies within 60 s as reference context). Built-in source-echo, prompt-fragment, and history-echo validation rejects anomalous responses without caching or tripping the circuit breaker. Optional fallback uses the remaining request budget. | Natural game-chat phrasing & configurable reliability |
 | **Local Only (`LocalOnly`)** | Exact local glossary matching only. **No remote cache lookup and zero network traffic.** | Offline use or strict zero-egress environments |
 
 ![Translation engine and proxy settings](docs/assets/translation-engine.png)

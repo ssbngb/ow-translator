@@ -129,7 +129,7 @@ public sealed class ConfigStoreTests
             var store = new ConfigStore(path);
             var config = store.Load();
             Assert.Equal("gateway-custom-v013", config.Model);
-            Assert.Equal(3500, config.AiTimeoutMs);
+            Assert.Equal(5000, config.AiTimeoutMs);
             Assert.True(config.EnableAiContext);
             Assert.False(config.ReplyConfirmBeforeCopy);
             Assert.False(config.ShowOriginalInOverlay);

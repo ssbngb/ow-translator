@@ -15,6 +15,8 @@ public static class OwChatParser
         var prefix = line.Prefix;
         if (prefix.Body.Length == 0) return null;
 
+        if (prefix.Kind == ChatLinePrefixKind.Player && prefix.Body is "ㄹo?" or "ㄹO?" or "ㄹ0?")
+            prefix = prefix with { Body = "ㄹㅇ?" };
         var language = LanguageDetector.Analyze(prefix.Body);
         bool playerChannel = row.Channel is ChatChannel.Team or ChatChannel.All
             or ChatChannel.Group or ChatChannel.Whisper;

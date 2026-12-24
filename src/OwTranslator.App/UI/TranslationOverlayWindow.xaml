@@ -13,6 +13,10 @@
         Focusable="False"
         IsHitTestVisible="False">
     <Grid x:Name="RootGrid" VerticalAlignment="Bottom">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
         <ScrollViewer x:Name="LinesScroll" VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled" Focusable="False"
                       ScrollChanged="LinesScroll_ScrollChanged">
             <ItemsControl x:Name="LinesList" Focusable="False">
@@ -80,5 +84,10 @@
                 </ItemsControl.ItemTemplate>
             </ItemsControl>
         </ScrollViewer>
+        <Border x:Name="TimeoutNotice" Grid.Row="1" Visibility="Collapsed" Background="#E617171B"
+                CornerRadius="8" Padding="10,6" Margin="0,2" HorizontalAlignment="Left">
+            <TextBlock Text="AI 翻译超时，请检查翻译与网络设置" TextWrapping="Wrap"
+                       Foreground="#FFFFC475" FontSize="14" />
+        </Border>
     </Grid>
 </Window>

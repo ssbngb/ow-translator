@@ -311,7 +311,7 @@ public sealed class FieldRecordingTests : IDisposable
         Assert.Contains("commits=1", output.ToString());
         Assert.Contains("diffs=0", output.ToString());
         Assert.Contains(code, output.ToString());
-        if (timeout) Assert.Contains("timeout 3500ms", output.ToString());
+        if (timeout) Assert.Contains($"timeout {config.AiTimeoutMs}ms", output.ToString());
         File.WriteAllLines(file, File.ReadAllLines(file).SkipLast(1).ToArray());
         Assert.NotEqual(0, RecordingReplay.Run(file, TextWriter.Null));
     }

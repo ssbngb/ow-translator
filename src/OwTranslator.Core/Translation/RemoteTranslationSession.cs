@@ -7,8 +7,11 @@ using OwTranslator.Core.Parsing;
 
 namespace OwTranslator.Core.Translation;
 
-public enum ProviderOutcome { Succeeded, Failed, CoolingDown }
-public sealed record ProviderObservation(ProviderId Provider, long PolicyGeneration, ProviderOutcome Outcome);
+public enum ProviderOutcome { Succeeded, Failed, CoolingDown, TimedOut }
+public sealed record ProviderObservation(ProviderId Provider, long PolicyGeneration, ProviderOutcome Outcome)
+{
+    public long? IncomingTimeoutEpoch { get; init; }
+}
 
 internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProvider clock)
 {
@@ -171,7 +174,12 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
         string code = "empty";
         try
         {
-            if (!lane.IsOpen) { code = "timeout"; return null; }
+            if (!lane.IsOpen)
+            {
+                code = "timeout";
+                ObserveFailure(ProviderOutcome.TimedOut);
+                return null;
+            }
             bool countFailure = true;
             bool rejectedContent = false, networkFailure = false;
             TimeSpan? retryAfter = null;
@@ -266,8 +274,8 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
                     if (!probe && countFailure && !ct.IsCancellationRequested) breaker.Record(ticket, false, retryAfter, networkFailure);
                 }))
                 throw new OperationCanceledException("Translation policy or timeline changed.");
-            Observed?.Invoke(new(service.Id, original.PolicyGeneration,
-                !rejectedContent && breaker.IsCoolingDown ? ProviderOutcome.CoolingDown : ProviderOutcome.Failed));
+            ObserveFailure(!rejectedContent && breaker.IsCoolingDown ? ProviderOutcome.CoolingDown :
+                code == "timeout" ? ProviderOutcome.TimedOut : ProviderOutcome.Failed);
             return null;
         }
         catch (OperationCanceledException) { code = "cancelled"; throw; }
@@ -277,5 +285,12 @@ internal sealed partial class RemoteTranslationSession(PolicyGate gate, TimeProv
             if (!probe) breaker.Abandon(ticket);
             original.RecordAttempt?.Invoke(service.Id, code, (long)clock.GetElapsedTime(started).TotalMilliseconds);
         }
+
+        void ObserveFailure(ProviderOutcome outcome) =>
+            Observed?.Invoke(new(service.Id, original.PolicyGeneration, outcome)
+            {
+                IncomingTimeoutEpoch = outcome == ProviderOutcome.TimedOut && original.Direction == TranslationDirection.Incoming
+                    ? original.TimelineEpoch : null
+            });
     }
 }

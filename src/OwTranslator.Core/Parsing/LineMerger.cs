@@ -8,7 +8,11 @@ public sealed record MergedChatLine(OcrLine Line, bool HadSameColorAdjacentPrev 
     internal bool HasWrappedBody { get; init; }
     internal bool HasUncertainContinuation { get; init; }
     internal bool HasWithheldContinuation { get; init; }
-    internal ChatLinePrefix Prefix { get; init; } = ChatLinePrefixRecognizer.Recognize(Line.Text);
+    // A known standalone sign cannot be a player prefix. Don't let a system-event
+    // regex timeout turn it into an ambiguous local chat row during startup.
+    internal ChatLinePrefix Prefix { get; init; } = LineMerger.IsMapSign(Line.Text)
+        ? new(ChatLinePrefixKind.None, null, Line.Text.Trim())
+        : ChatLinePrefixRecognizer.Recognize(Line.Text);
 }
 
 public static class LineMerger
@@ -102,7 +106,7 @@ public static class LineMerger
         return result;
     }
 
-    private static bool IsMapSign(string text)
+    internal static bool IsMapSign(string text)
     {
         var sign = text.AsSpan().Trim();
         return sign is "WELCOME TO BUSAN" or "ON THE AIR";

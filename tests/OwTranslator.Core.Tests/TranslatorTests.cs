@@ -886,6 +886,8 @@ public sealed class TranslatorTests
             return await response.Task;
         }), timeProvider: clock);
         var translator = new HybridTranslator(gate, new GlossaryStore(), clock);
+        var observations = new List<ProviderObservation>();
+        translator.ProviderObserved += observations.Add;
         var outgoing = new TranslationRequest("向右边的高台移动", DetectedLanguage.Chinese, DetectedLanguage.English,
             TranslationDirection.Outgoing, gate.Snapshot.Generation, TimelineEpoch: 0) { AiContext = [new("don't send this", 0)] };
         var pending = translator.TranslateAsync(outgoing, HybridTranslator.RequestBudget(config), default);
@@ -900,6 +902,9 @@ public sealed class TranslatorTests
             Assert.False(pending.IsCompleted);
             clock.Advance(TimeSpan.FromMilliseconds(1));
             Assert.Null(await pending.WaitAsync(TimeSpan.FromSeconds(3)));
+            var timeoutObservation = Assert.Single(observations);
+            Assert.Equal(ProviderOutcome.TimedOut, timeoutObservation.Outcome);
+            Assert.Null(timeoutObservation.IncomingTimeoutEpoch);
         }
         finally { response.TrySetResult(Reply("""{"choices":[{"message":{"content":"too late"}}]}""")); }
     }

@@ -1202,6 +1202,17 @@ public sealed class WindowInteractionTests
         try
         {
             overlay.SetUserVisible(false);
+            overlay.UpdateCaptureRect(new PhysicalRect(100, 150, 300, 100));
+            overlay.ShowTimeoutNotice();
+            Assert.False(overlay.IsVisible);
+            overlay.SetUserVisible(true);
+            overlay.ShowTimeoutNotice();
+            overlay.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+            Assert.True(overlay.IsVisible, $"Timeout notice layout: {overlay.ComputeLayout().Overlay}");
+            Assert.Empty(overlay.LinesList.Items);
+            Assert.True(overlay.TimeoutNotice.IsVisible, "Timeout notice hidden");
+            overlay.SetUserVisible(false);
+            Assert.Equal(Visibility.Collapsed, overlay.TimeoutNotice.Visibility);
             overlay.UpdateConfig(new AppConfig { MaxVisibleLines = 2 });
             var longLine = new ChatMessage(2, "Kim", "msg", ChatChannel.Team, DetectedLanguage.Korean,
                 0, 0, MessageStatus.Translated, new string('译', 300));
@@ -1233,9 +1244,10 @@ public sealed class WindowInteractionTests
             Assert.Equal(Math.Min(work.Height, (int)Math.Ceiling(104 * display.DpiScaleY)), reply.PhysicalBounds.Height);
             overlay.SetUserVisible(true);
             overlay.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
-            Assert.True(Win32WindowStyles.HasPhysicalBounds(overlay.WindowHandle, layout.PhysicalBounds));
+            Assert.True(Win32WindowStyles.HasPhysicalBounds(overlay.WindowHandle, layout.PhysicalBounds),
+                $"Expected {layout.PhysicalBounds}, actual {Win32WindowStyles.GetPhysicalBounds(overlay.WindowHandle)}, max height {overlay.MaxHeight}");
             Assert.Equal(layout.WorkAreaBoundsDip.Width, overlay.Width, 6);
-            Assert.True(overlay.LinesScroll.ScrollableHeight > 0);
+            Assert.True(overlay.LinesScroll.ScrollableHeight > 0, "Long lines should scroll");
             Assert.Equal(overlay.LinesScroll.ScrollableHeight, overlay.LinesScroll.VerticalOffset, 3);
             double translatedOnlyHeight = overlay.MeasureDesiredHeight(300);
             overlay.UpdateConfig(new AppConfig { MaxVisibleLines = 2, ShowOriginalInOverlay = true });

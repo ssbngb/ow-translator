@@ -139,6 +139,7 @@ public partial class MainWindow : Window
             onExit: () => QueueUi(ExitApplication));
 
         host.StatusSnapshotChanged += OnStatusChanged;
+        host.IncomingAiTimedOut += OnIncomingAiTimedOut;
         host.VisibleLinesChanged += OnVisibleLinesChanged;
         host.HistoryChanged += OnHistoryChanged;
         host.ReplyBar.StateChanged += OnReplyChanged;
@@ -160,6 +161,14 @@ public partial class MainWindow : Window
     }
 
     private void OnStatusChanged(RuntimeStatusSnapshot status) => projections.Post("status", () => ApplyStatus(host.Status));
+    private void OnIncomingAiTimedOut(long epoch) => QueueUi(() =>
+    {
+        var status = host.Status;
+        if (status.TimelineEpoch == epoch && status.MonitoringState == MonitoringState.Monitoring &&
+            status.TranslationMode == TranslationMode.Ai && status.Providers.Ai.LastOutcome == ProviderOutcome.TimedOut &&
+            !host.Config.AllowAiFallback)
+            overlayWindow.ShowTimeoutNotice();
+    });
     private void OnVisibleLinesChanged(IReadOnlyList<ChatMessage> lines) => projections.Post("visible", RefreshView);
     private void OnSuggestedDisplayNameChanged(string name) => projections.Post("suggestion", () => RefreshView(showSuggestion: true));
     private void OnSuggestionInvalidated() => projections.Post("suggestion", RefreshView);
@@ -321,6 +330,7 @@ public partial class MainWindow : Window
         updateLifetime.Dispose();
         settings.Cancel();
         host.StatusSnapshotChanged -= OnStatusChanged;
+        host.IncomingAiTimedOut -= OnIncomingAiTimedOut;
         host.VisibleLinesChanged -= OnVisibleLinesChanged;
         host.HistoryChanged -= OnHistoryChanged;
         host.ReplyBar.StateChanged -= OnReplyChanged;
@@ -524,9 +534,22 @@ public partial class MainWindow : Window
             _ => status.TranslationMode.ToString()
         };
         TransModeSummaryText.Text = modeLabel;
+        bool timedOut = status.TranslationMode == TranslationMode.Ai && status.Providers.Ai.LastOutcome == ProviderOutcome.TimedOut;
+        if (!timedOut || status.MonitoringState != MonitoringState.Monitoring) overlayWindow.HideTimeoutNotice();
+        AiTimeoutHint.Visibility = timedOut ? Visibility.Visible : Visibility.Collapsed;
+        if (timedOut)
+        {
+            string advice = cfg.AiTimeoutMs < 6000
+                ? "可在「翻译与网络」将 AI 超时调至 6000 毫秒。"
+                : "请检查网络或稍后重试。";
+            if (!cfg.DisableDeepSeekThinking && OpenAiCompatibleTranslator.IsDefaultEndpoint(cfg.ApiBaseUrl))
+                advice += "建议勾选「关闭 DeepSeek 思考模式」。";
+            AiTimeoutHint.Text = $"上次 AI 请求超时（上限 {cfg.AiTimeoutMs} 毫秒）。{advice}";
+        }
         ProviderHealthSummaryText.Text = status.TranslationMode switch
         {
             TranslationMode.LocalOnly => "完全离线 · 零网络外发",
+            TranslationMode.Ai when !cfg.AllowAiFallback => $"AI：{FormatProvider(status.Providers.Ai)} · 免费降级已关闭",
             TranslationMode.Ai => $"AI：{FormatProvider(status.Providers.Ai)} · Bing：{FormatProvider(status.Providers.Edge)}",
             _ => $"Bing：{FormatProvider(status.Providers.Edge)} · MyMemory：{FormatProvider(status.Providers.MyMemory)}"
         };
@@ -574,6 +597,7 @@ public partial class MainWindow : Window
 
     private static string FormatProvider(ProviderStatus status)
     {
+        if (status.LastOutcome == ProviderOutcome.TimedOut) return "超时";
         if (status.LastOutcome is { } outcome && outcome != ProviderOutcome.Succeeded)
             return outcome == ProviderOutcome.CoolingDown ? "冷却中" : "失败";
         if (status.LastTransport is { } diag)
@@ -1088,9 +1112,10 @@ public partial class MainWindow : Window
     {
         AiBaseUrlBox.Text = AppConfig.DefaultApiBaseUrl;
         AiModelBox.Text = AppConfig.DefaultAiModel;
+        AiTimeoutBox.Text = AppConfig.DefaultAiTimeoutMs.ToString(CultureInfo.InvariantCulture);
         DisableThinkingCheck.IsChecked = true;
         ModeAiRadio.IsChecked = true;
-        ShowFeedback("已填入 DeepSeek 预设");
+        ShowFeedback("已填入 DeepSeek 预设，关闭思考模式，超时 5 秒");
     }
 
     private void PresetOpenAi_Click(object sender, RoutedEventArgs e)

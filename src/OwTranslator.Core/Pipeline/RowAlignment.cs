@@ -135,6 +135,10 @@ internal static class RowAlignment
             if (!old.IsSameBodySenderVariantOf(current, stationary) &&
                 !canonical[i].IsSameBodySenderVariantOf(current, stationary)) return MatchQuality.None;
             if (independentExact) return MatchQuality.Variant;
+            // A fading opening bracket can absorb the first vertical stroke of the name.
+            // Only trust this on the latest isolated row, with both edges still in place.
+            if (i == n - 1 && m == 1 && stationary && IsNarrowInitialJitter(canonical[i], old, current))
+                return MatchQuality.Variant;
             if (stationary && CompatibleColor(old, current) &&
                 OcrRowMatch.IsCrossScriptSenderPair(old.Sender, current.Sender) &&
                 OcrRowMatch.HasEnoughLetters(current.Body) &&
@@ -149,6 +153,24 @@ internal static class RowAlignment
                             prior[a].IsSameBodySenderVariantOf(visible[b])) return MatchQuality.Variant;
             return MatchQuality.None;
         }
+    }
+
+    private static bool IsNarrowInitialJitter(MatchRow canonical, MatchRow old, MatchRow current)
+    {
+        // The last observation may include a stray trailing glyph. Compare the committed text.
+        if (canonical.Value.Channel != current.Value.Channel || canonical.Value.Body != current.Value.Body ||
+            canonical.Sender is not { Length: >= 5 } a || current.Sender is not { Length: >= 5 } b) return false;
+        var before = old.Value.PlayerRowAnchor;
+        var after = current.Value.PlayerRowAnchor;
+        double tolerance = Math.Min(before.Height, after.Height) * 0.1;
+        if (Math.Abs(before.Left - after.Left) > tolerance || Math.Abs(before.Right - after.Right) > tolerance ||
+            Math.Abs(before.Top - after.Top) > tolerance || Math.Abs(before.Bottom - after.Bottom) > tolerance)
+            return false;
+        if (a.Length < b.Length) (a, b) = (b, a);
+        if (a[0] is not ('l' or 'I')) return false;
+        return a.Length == b.Length
+            ? b[0] is 'l' or 'I' && a.AsSpan(1).SequenceEqual(b.AsSpan(1))
+            : a.AsSpan(1).SequenceEqual(b);
     }
 
     // Without a neighboring row, a text prefix alone is insufficient evidence.

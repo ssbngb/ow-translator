@@ -261,6 +261,9 @@
                                    Margin="6,10,6,0"
                                    TextTrimming="CharacterEllipsis" />
 
+                        <TextBlock x:Name="AiTimeoutHint" Margin="6,8,6,0" Visibility="Collapsed"
+                                   TextWrapping="Wrap" Foreground="{DynamicResource AccentOrangeTextBrush}" />
+
                         <!-- Live Sandbox Card -->
                         <TextBlock Text="即时试译" Style="{StaticResource GroupHeader}" />
                         <Border Style="{StaticResource InsetGroupCard}" Padding="16,15">

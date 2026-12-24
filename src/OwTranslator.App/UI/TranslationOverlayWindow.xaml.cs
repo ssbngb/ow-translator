@@ -141,6 +141,8 @@ public partial class TranslationOverlayWindow : Window
 
     private readonly ObservableCollection<OverlayLineItem> items = [];
     private readonly DispatcherTimer idleFadeTimer;
+    private readonly DispatcherTimer noticeTimer = new() { Interval = TimeSpan.FromSeconds(4) };
+    private long? lastNoticeMs;
     private readonly Action<nint> onHwndReady;
     private readonly Action<bool> onSuspendedNoSpaceChanged;
     private nint hwnd;
@@ -162,6 +164,7 @@ public partial class TranslationOverlayWindow : Window
         this.onSuspendedNoSpaceChanged = onSuspendedNoSpaceChanged;
         InitializeComponent();
         LinesList.ItemsSource = items;
+        noticeTimer.Tick += (_, _) => HideTimeoutNotice();
 
         idleFadeTimer = new DispatcherTimer();
         idleFadeTimer.Tick += (_, _) =>
@@ -176,6 +179,7 @@ public partial class TranslationOverlayWindow : Window
         Closed += (_, _) =>
         {
             closed = true;
+            noticeTimer.Stop();
             idleFadeTimer.Stop();
             hwnd = 0;
             onHwndReady(0);
@@ -200,7 +204,26 @@ public partial class TranslationOverlayWindow : Window
     public void SetUserVisible(bool visible)
     {
         userVisible = visible;
+        if (!visible) HideTimeoutNotice();
         RefreshVisibility();
+    }
+
+    internal void ShowTimeoutNotice()
+    {
+        if (closed || previewMode || !userVisible || !HasCaptureRect ||
+            lastNoticeMs is long last && Environment.TickCount64 - last < 15000) return;
+        lastNoticeMs = Environment.TickCount64;
+        TimeoutNotice.Visibility = Visibility.Visible;
+        noticeTimer.Start();
+        Reposition();
+    }
+
+    internal void HideTimeoutNotice()
+    {
+        if (!noticeTimer.IsEnabled) return;
+        noticeTimer.Stop();
+        TimeoutNotice.Visibility = Visibility.Collapsed;
+        Reposition();
     }
 
     public void SetPreviewMode(bool enabled)
@@ -208,6 +231,7 @@ public partial class TranslationOverlayWindow : Window
         previewMode = enabled;
         if (enabled)
         {
+            HideTimeoutNotice();
             idleFadeTimer.Stop();
             SyncItems(PreviewSamples, animateNew: false);
             AnimateOpacity(1.0, 120);
@@ -242,6 +266,7 @@ public partial class TranslationOverlayWindow : Window
 
         bool hadContent = items.Count > 0;
         if (!SyncItems(messages, animateNew: true)) return;
+        HideTimeoutNotice();
 
         if (items.Count > 0)
         {
@@ -360,7 +385,7 @@ public partial class TranslationOverlayWindow : Window
         if (closed) return;
         long version = ++placementVersion;
         if (!(userVisible || previewMode) || currentLayout is not { SuspendedNoSpace: false } layout ||
-            items.Count == 0 || GetEffectiveCaptureRect() is not { } capture)
+            (items.Count == 0 && !noticeTimer.IsEnabled) || GetEffectiveCaptureRect() is not { } capture)
         {
             HideOverlay();
             return;
@@ -372,6 +397,9 @@ public partial class TranslationOverlayWindow : Window
             if (hwnd == 0) { ReportPlacement(null); return; }
         }
         if (!IsVisible) hwnd = new WindowInteropHelper(this).EnsureHandle();
+        // The previous slot's height limit also constrains the native move. Lift it
+        // before verifying a taller placement, or the clipped window stays hidden.
+        if (MaxHeight < layout.WorkAreaBoundsDip.Height) MaxHeight = layout.MaxHeightDip;
         bool Verify() => TryPlaceAndVerify(layout.PhysicalBounds, capture,
             () => Win32WindowStyles.GetPhysicalBounds(hwnd),
             () => Win32WindowStyles.MoveWindowPhysical(hwnd, layout.PhysicalBounds, noActivate: true));
@@ -506,7 +534,8 @@ public partial class TranslationOverlayWindow : Window
     internal double MeasureDesiredHeight(double availableWidth)
     {
         LinesList.Measure(new Size(availableWidth, double.PositiveInfinity));
-        return Math.Max(48, LinesList.DesiredSize.Height);
+        TimeoutNotice.Measure(new Size(availableWidth, double.PositiveInfinity));
+        return Math.Max(48, LinesList.DesiredSize.Height + TimeoutNotice.DesiredSize.Height);
     }
 
     private void RestartIdleTimerIfNeeded()
@@ -528,7 +557,7 @@ public partial class TranslationOverlayWindow : Window
         {
             EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
         };
-        RootGrid.BeginAnimation(OpacityProperty, anim);
+        LinesScroll.BeginAnimation(OpacityProperty, anim);
     }
 
     internal static (Brush Channel, Brush Sender) GetChannelBrushes(ChatChannel channel) =>

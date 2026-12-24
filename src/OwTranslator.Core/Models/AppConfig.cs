@@ -40,7 +40,7 @@ public sealed record AppConfig
 {
     public const string DefaultApiBaseUrl = "https://api.deepseek.com";
     public const string DefaultAiModel = "deepseek-flash";
-    public const int MinAiTimeoutMs = 1500, MaxAiTimeoutMs = 8000, DefaultAiTimeoutMs = 3500;
+    public const int MinAiTimeoutMs = 1500, MaxAiTimeoutMs = 8000, DefaultAiTimeoutMs = 5000;
     public const int MaxCaptureAnchors = 16;
     public const int MaxQuickCallouts = 12, MaxCalloutLength = 48;
     public static ImmutableArray<string> DefaultQuickCallouts { get; } =

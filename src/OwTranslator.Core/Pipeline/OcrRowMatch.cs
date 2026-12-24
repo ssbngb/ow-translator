@@ -58,8 +58,20 @@ internal sealed class MatchRow(ParsedMessage row)
             Value.HasWrappedBody && StartsWithCompleteWords(a.Text, b.Text) ||
             other.Value.HasWrappedBody && StartsWithCompleteWords(b.Text, a.Text) ||
             OcrRowMatch.SameHangulJamoSkeleton(a.Text, b.Text) ||
-            stationary && OcrRowMatch.IsStationaryHangulJamoDrop(a.Text, b.Text) ||
+            stationary && (OcrRowMatch.IsStationaryHangulJamoDrop(a.Text, b.Text) ||
+                IsClippedJamoSuffix(a.Text, b.Text)) ||
             a.IsOneEditFrom(b);
+    }
+
+    // Only a previously complete jamo ending can explain a clipped ring (ㅇ).
+    // Do not normalize digits globally: e.g. 궁 0 and 궁 90 are distinct callouts.
+    private static bool IsClippedJamoSuffix(string full, string faded)
+    {
+        if (faded.Length < 2 || faded[^1] is not ('0' or 'o' or 'O')) return false;
+        var prefix = faded.AsSpan(0, faded.Length - 1).TrimEnd();
+        if (prefix.IsEmpty || !full.AsSpan().StartsWith(prefix)) return false;
+        var suffix = full.AsSpan(prefix.Length).TrimStart();
+        return suffix.Length == 2 && suffix[0] == 'ㅇ' && suffix[1] is >= 'ㄱ' and <= 'ㅎ';
     }
 
     private static bool StartsWithCompleteWords(string full, string prefix) =>

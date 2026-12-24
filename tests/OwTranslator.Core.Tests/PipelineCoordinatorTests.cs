@@ -753,6 +753,62 @@ public sealed class PipelineCoordinatorTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("[luckyFox]:까빙", "可惜差一点")]
+    [InlineData("[Fox]:ㄲㅂ", "可惜差一点")]
+    [InlineData("[Fox]:ㄹo?", "真的？")]
+    [InlineData("[Fox]:조선말로해라", "说韩语吧")]
+    [InlineData("[Fox]:가지가지한다", "真是什么花样都有")]
+    public async Task KoreanChatReachesOverlayEvenWhenAiIsUnavailable(string text, string expected)
+    {
+        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AiTimeoutMs = 3500, AllowAiFallback = false };
+        int calls = 0;
+        using var policy = new PolicyGate(config, (_, _) => new DispatchRecorder((_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        }), timeProvider: clock);
+        using var subject = new PipelineCoordinator(policy, new HybridTranslator(policy, new GlossaryStore(), clock), clock);
+        OcrLine[] rows = [new(text, new(55, 304, 209, 341), ChatChannel.Team, 1)];
+        Assert.Empty(ObserveRows(rows, subject));
+        clock.Advance(TimeSpan.FromMilliseconds(300));
+        var commit = Assert.Single(ObserveRows(rows, subject));
+        var result = await commit.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(MessageStatus.Translated, result.Status);
+        Assert.Equal(expected, Assert.Single(subject.Visible).TranslatedText);
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task IncomingAiTimeoutWithoutFallbackIsIdentifiableWithoutRecordingChat()
+    {
+        var config = new AppConfig { TranslationMode = TranslationMode.Ai, AllowAiFallback = false, AiTimeoutMs = 3500 };
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var policy = new PolicyGate(config, (_, _) => new DispatchRecorder(async (_, token) =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException();
+        }), timeProvider: clock);
+        var hybrid = new HybridTranslator(policy, new GlossaryStore(), clock);
+        using var subject = new PipelineCoordinator(policy, hybrid, clock);
+        var observations = new List<ProviderObservation>();
+        hybrid.ProviderObserved += observations.Add;
+        OcrLine[] rows = [new("[Peer]: wait at the upper passage", new(0, 0, 180, 16), ChatChannel.Team, 1)];
+        Assert.Empty(ObserveRows(rows, subject));
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        var commit = Assert.Single(ObserveRows(rows, subject));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromMilliseconds(3500));
+        var result = await commit.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(MessageStatus.Failed, result.Status);
+        var observation = Assert.Single(observations);
+        Assert.Equal(ProviderOutcome.TimedOut, observation.Outcome);
+        Assert.Equal(result.TimelineEpoch, observation.IncomingTimeoutEpoch);
+        Assert.Empty(subject.History);
+        Assert.Empty(subject.Visible);
+    }
+
     [Fact]
     public async Task SlowAiPassesControlToTheActualFreeChainWithinPipelineDeadline()
     {

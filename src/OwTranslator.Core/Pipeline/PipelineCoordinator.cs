@@ -351,10 +351,10 @@ public sealed class PipelineCoordinator : IDisposable
             var message = commit.Message;
             if (Trace is { Detailed: true } details)
                 details.Write("commit", new { message.TimelineEpoch, message.Seq, message.SenderName, message.Body,
-                    message.Channel, message.FirstObservedAtMs, message.Status, message.MayTranslateRemotely,
+                    message.Channel, message.FirstObservedAtMs, message.SourceLang, message.Status, message.MayTranslateRemotely,
                     confirmationMs = NowMs - message.FirstObservedAtMs, policy.Config.TranslationMode });
             else Trace?.Write("message", new { message.TimelineEpoch, message.Seq, player = message.SenderName != null,
-                length = message.Body.Length, message.Channel, message.Status, message.MayTranslateRemotely,
+                length = message.Body.Length, message.Channel, message.SourceLang, message.Status, message.MayTranslateRemotely,
                 confirmationMs = NowMs - message.FirstObservedAtMs, policy.Config.TranslationMode });
             long remaining = RemainingMs(message, maxAgeMs);
             if (message.Status == MessageStatus.Pending && message.MayTranslateRemotely && remaining <= 0)

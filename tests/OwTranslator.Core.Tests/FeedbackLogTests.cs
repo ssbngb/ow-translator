@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using OwTranslator.Core.Models;
 using OwTranslator.Core.Pipeline;
+using OwTranslator.Core.Translation;
 using OwTranslator.Ocr.Smoke;
 using Xunit;
 
@@ -117,6 +118,78 @@ public sealed class FeedbackLogTests : IDisposable
         log.Append(5, "start", new { });
         Assert.False(log.NeedsStart);
         Assert.Equal(5, log.Stats.Start);
+    }
+
+    [Fact]
+    public async Task BasicLogExplainsSkippedPlayerTextWithoutRecordingIt()
+    {
+        var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
+            feedback: new(false, false, "test"));
+        using var gate = new PolicyGate(new() { TranslationMode = TranslationMode.LocalOnly });
+        using var pipeline = new PipelineCoordinator(gate, new HybridTranslator(gate, new GlossaryStore(), clock), clock)
+            { Recording = log };
+        log.Checkpoint(0, 0, gate.Snapshot.Config);
+        var engine = new object();
+        for (byte i = 0; i < 2; i++)
+        {
+            var permit = pipeline.CheckCapture(new(), engine)!;
+            var frame = new CaptureFrame(1, 1, 4, [i, 0, 0, 0], pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
+            Assert.True(pipeline.TryBeginOcr(permit, frame));
+            pipeline.CompleteOcr(permit, frame, [new("[PrivateFox]:等一下", new(0, 0, 180, 20), ChatChannel.All, 1)]);
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+        }
+        log.Stop();
+        using var zip = ZipFile.OpenRead(await log.ExportAsync(folder));
+        string data = Read(zip, "events.jsonl");
+        Assert.DoesNotContain("PrivateFox", data);
+        Assert.DoesNotContain("等一下", data);
+        Assert.Contains("\"sourceLang\":\"Chinese\"", data);
+        Assert.Contains("未检测到需翻译的外语", Read(zip, "summary.txt"));
+    }
+
+    [Fact]
+    public async Task BasicSummaryAccountsForFilteredRepliesSeparatelyFromFailures()
+    {
+        var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
+            feedback: new(false, false, "test"));
+        log.Checkpoint(1, 1, new());
+        log.Write("terminal", new { status = "Translated", totalMs = 2435 });
+        log.Write("terminal", new { status = "Translated", totalMs = 3933 });
+        log.Write("terminal", new { status = "SuppressedSelfEcho", totalMs = 934 });
+        log.Stop();
+        using var zip = ZipFile.OpenRead(await log.ExportAsync(folder));
+        string summary = Read(zip, "summary.txt");
+        Assert.Contains("已屏蔽自己的回话 1 条", summary);
+        Assert.Contains("翻译成功 2 条  失败或过期 0 条", summary);
+    }
+
+    [Fact]
+    public async Task SummaryShowsWhyAnAiTimeoutLeftNoTranslation()
+    {
+        var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
+            feedback: new(false, false, "test"));
+        log.Checkpoint(1, 1, new() { TranslationMode = TranslationMode.Ai, AiTimeoutMs = 3500, AllowAiFallback = false });
+        log.Write("provider", new { provider = "OpenAiCompatible", code = "timeout", elapsedMs = 3517 });
+        log.Stop();
+        using var zip = ZipFile.OpenRead(await log.ExportAsync(folder));
+        string summary = Read(zip, "summary.txt");
+        Assert.Contains("超时上限 3500 ms", summary);
+        Assert.Contains("免费降级 关", summary);
+        Assert.Contains("翻译请求超时", summary);
+    }
+
+    [Fact]
+    public async Task BasicSummaryRecordsPeakWorkingSet()
+    {
+        var log = new FieldRecording(folder, clock, _ => [], durationSeconds: null,
+            feedback: new(false, false, "test"));
+        log.Checkpoint(1, 1, new());
+        log.Write("performance", new { workingSet = 123L * 1048576 });
+        log.Write("performance", new { workingSet = 95L * 1048576 });
+        log.Stop();
+        using var zip = ZipFile.OpenRead(await log.ExportAsync(folder));
+        string summary = Read(zip, "summary.txt");
+        Assert.Contains("采样峰值 123", summary);
     }
 
     [Fact]

@@ -135,8 +135,9 @@ internal sealed class FeedbackLog(bool detailed, bool screenshots, string versio
 
     private sealed class FeedbackSummary
     {
-        private int scans, committed, translated, failed, attempts, retries, maxQueue;
+        private int scans, committed, translated, failed, selfEchoes, attempts, retries, maxQueue;
         private long totalMs, maxQueueMs, maxOcrMs, maxRequestMs;
+        private long peakWorkingSet;
         private readonly Queue<string> findings = [];
         private readonly Dictionary<(string?, string?, string?), long> previous = [];
         private string? engine, settings, environment, screen;
@@ -156,8 +157,11 @@ internal sealed class FeedbackLog(bool detailed, bool screenshots, string versio
                 case "start" or "settings":
                     if (kind == "start") environment = $"起点 {Text("localTime")}  {Text("os")}  .NET {Text("runtime")}";
                     settings = $"翻译模式 {Text("translationMode")}  模型 {Text("model")}  关闭 DeepSeek 思考模式 {(Text("disableDeepSeekThinking") == "True" ? "是" : "否")}";
+                    if (Text("translationMode") == "Ai")
+                        settings += $"  超时上限 {Text("aiTimeoutMs")} ms  免费降级 {(Text("allowAiFallback") == "True" ? "开" : "关")}";
                     break;
                 case "performance":
+                    if (data.TryGetProperty("workingSet", out var bytes)) peakWorkingSet = Math.Max(peakWorkingSet, bytes.GetInt64());
                     if (Text("width") is { Length: > 0 }) screen = $"游戏窗口 {Text("width")} × {Text("height")}  DPI {Text("dpi")}";
                     break;
                 case "begin":
@@ -168,6 +172,16 @@ internal sealed class FeedbackLog(bool detailed, bool screenshots, string versio
                 case "commit" or "message":
                     if (kind == "message" ? Text("player") != "True" : string.IsNullOrEmpty(Text("senderName"))) break;
                     committed++;
+                    if (Text("status") == "SkippedLocal" && Text("mayTranslateRemotely") == "True")
+                    {
+                        string language = Text("sourceLang") switch
+                        {
+                            "Chinese" => "中文",
+                            "Mixed" => "混合语言",
+                            _ => "语言未确定"
+                        };
+                        Note($"玩家消息 #{Text("seq")} 判为{language}，未检测到需翻译的外语");
+                    }
                     if (Text("senderName") is { Length: > 0 } sender && Text("body") is { } body)
                     {
                         var key = (Text("timelineEpoch"), sender, body);
@@ -187,6 +201,7 @@ internal sealed class FeedbackLog(bool detailed, bool screenshots, string versio
                     if (Text("code")?.Contains("timeout", StringComparison.OrdinalIgnoreCase) == true) Note("翻译请求超时");
                     break;
                 case "terminal":
+                    if (Text("status") == "SuppressedSelfEcho") selfEchoes++;
                     if (Text("status") == "Translated") { translated++; totalMs += data.GetProperty("totalMs").GetInt64(); }
                     if (Text("status") is "Failed" or "Expired" or "DroppedBackpressure") { failed++; Note($"翻译未完成 {Text("status")}"); }
                     break;
@@ -200,7 +215,9 @@ internal sealed class FeedbackLog(bool detailed, bool screenshots, string versio
             if (screen != null) writer.WriteLine(screen);
             writer.WriteLine(settings);
             writer.WriteLine($"OCR 引擎 {engine ?? "暂无"}  扫描 {scans} 次  玩家消息提交 {committed} 条");
+            if (peakWorkingSet > 0) writer.WriteLine($"进程工作集采样峰值 {peakWorkingSet / 1048576.0:F1} MiB");
             writer.WriteLine($"翻译成功 {translated} 条  失败或过期 {failed} 条  平均端到端耗时 {(translated > 0 ? totalMs / translated : 0)} ms");
+            if (selfEchoes > 0) writer.WriteLine($"已屏蔽自己的回话 {selfEchoes} 条（未请求翻译）");
             writer.WriteLine($"AI 请求 {attempts} 次  无上下文重试 {retries} 次  最大排队 {maxQueue} 条");
             writer.WriteLine($"最长耗时  OCR {maxOcrMs} ms  排队 {maxQueueMs} ms  服务调用 {maxRequestMs} ms");
             writer.WriteLine("最近待核对事件（相对日志起点，最多 20 条）");

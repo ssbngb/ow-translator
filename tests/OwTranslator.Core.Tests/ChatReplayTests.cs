@@ -8,6 +8,43 @@ namespace OwTranslator.Core.Tests;
 public class ChatReplayTests
 {
     [Theory]
+    [InlineData("ㄴㅇㅅ", "ㄴ0")]
+    [InlineData("소리ㅇㄷ", "소리 0")]
+    public void KoreanJamoTailLossDoesNotSubmitTruncatedBody(string body, string truncated)
+    {
+        var replay = new Replay();
+        var original = ($"[Alpha]:{body}", 140, ChatChannel.All);
+        var faded = ($"[Alpha]:{truncated}", 140, ChatChannel.All);
+        Assert.Empty(replay.Observe(original));
+        Assert.Single(replay.Observe(original));
+        Assert.Empty(replay.Observe(faded));
+        Assert.Empty(replay.Observe(faded));
+        var next = ("[Alpha]:궁 0", 140, ChatChannel.All);
+        Assert.Empty(replay.Observe(next));
+        Assert.Equal("궁 0", Assert.Single(replay.Observe(next)).Message.Body);
+    }
+
+    [Theory]
+    [InlineData("uckyFox")]
+    [InlineData("IuckyFox")]
+    public void StationaryNarrowInitialDoesNotReplaySamePlayerChat(string variant)
+    {
+        var replay = new Replay();
+        var first = new OcrLine("[luckyFox]:까빙", new(55, 304, 209, 341), ChatChannel.Team, 1);
+        var faded = new OcrLine($"[{variant}]: 까빙", new(53, 302, 209, 343), ChatChannel.Team, 1);
+        Assert.Empty(replay.ObserveLines(first));
+        Assert.Single(replay.ObserveLines(first));
+        Assert.Empty(replay.ObserveLines(first with { Text = "[luckyFox]:까빙 0" }));
+        Assert.Empty(replay.ObserveLines(first));
+        Assert.Empty(replay.ObserveLines(faded));
+        Assert.Empty(replay.ObserveLines(faded));
+        Assert.Empty(replay.ObserveLines(first));
+        var next = faded with { BBox = new(53, 352, 209, 393) };
+        Assert.Empty(replay.ObserveLines(first, next));
+        Assert.Equal(variant, Assert.Single(replay.ObserveLines(first, next)).Message.SenderName);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void ConfirmedRowsRecoverAfterWholeViewDropout(bool addDuplicate)
