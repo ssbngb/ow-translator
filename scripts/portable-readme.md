@@ -1,4 +1,4 @@
-# OW Translator v0.3.4 Beta · Windows x64
+# OW Translator v0.3.5 Beta · Windows x64
 
 解压整个目录后运行 `OwTranslator.App.exe`。默认便携包需要 Microsoft .NET 10 Desktop Runtime (x64)。首次启动请阅读隐私声明，按 F6 框选守望先锋聊天区，确认后自动启动监控。F5 打开回话条，F7 暂停或继续，F8 显示或隐藏译文。
 

@@ -178,9 +178,11 @@ Open **日志与反馈** before quitting. Export a ZIP (clicking "Open folder" h
 
 The December 17 update-check implementation is included in the v0.3.3 Beta packages. The About & Updates page was checked in both themes at the minimum window size. Live API validation reached GitHub's access/rate limit, so successful responses were verified with HTTP fixtures. See the [update-check verification report](docs/superpowers/verification/2026-12-17-update-check.md) for those checks and the [packaging verification report](docs/superpowers/verification/2026-12-17-v0.3.3-packaging.md) for the final artifacts and remaining limitations.
 
-The current build is **v0.3.4 (Beta)**.
+The current build is **v0.3.5 (Beta)**.
 
-When you reopen chat, the translator uses the text and relative positions of neighboring lines to recognize previously translated messages. Offline replay of two recordings removed 12 false submissions and retained all five new messages. No change to DeepSeek thinking settings is required.
+- **Windows 10 Optional Local RapidOCR Extension Pack**: The main portable ZIP stays lightweight (~7 MiB, zero ONNX binaries). Windows 10 users can one-click download or offline-import `OWTranslator-ocr-pack-win-x64.zip` from **词典与 OCR** to run dual-model Korean/Chinese/English OCR in an isolated `--rapidocr-worker` child process (`Auto`: **OneOCR → RapidOCR pack → Windows OCR**). Also fixes Win10 DWM invisible-shadow false occlusion alerts and warns explicitly when Windows OCR lacks foreign language packs.
+- **Live-Match OCR & Deduplication Hardening**: Leading OW2 channel-icon trimming, channel-aware horizontal merge and white HUD color isolation, Chinese system-suffix protection (preventing Korean nicknames on system rows from leaking into player bodies), Hangul `[Sender]` recheck, CN voice-channel/ultimate-ready filtering, and `ㅈㅈ ↔ 지지` / `[[举报]](report)` jitter deduplication.
+- **Redesigned Diagnostics**: 2-hour deduplicated basic logs; disk-backed streaming detailed sessions (`64–512 MiB`, default `128 MiB`, persists across pause) with `SmartKeyframe` screenshots and temporary in-game `Ctrl+Alt+F9` moment markers.
 
 ### Verification for v0.3.3 and earlier builds
 

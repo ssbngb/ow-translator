@@ -67,8 +67,9 @@
 
 | 便携包 | 体积 | 适用环境 |
 | :--- | :---: | :--- |
-| **`OWTranslator-win-x64.zip`** | 6.91 MiB | 已安装 [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)（推荐） |
-| **`OWTranslator-win-x64-self-contained.zip`** | 79.41 MiB | 未安装 .NET 10 运行时，解压即用 |
+| **`OWTranslator-win-x64.zip`** | ~7.0 MiB | 已安装 [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)（推荐） |
+| **`OWTranslator-win-x64-self-contained.zip`** | ~79.5 MiB | 未安装 .NET 10 运行时，解压即用 |
+| **`OWTranslator-ocr-pack-win-x64.zip`**（可选） | ~31.6 MiB | **Windows 10 用户推荐**：中/韩/英增强本地 RapidOCR 扩展包（软件内「词典与 OCR」一键在线安装或导入） |
 
 ### 2. 游戏与运行前提
 
@@ -199,9 +200,11 @@ Expand-Archive -LiteralPath $zip.FullName -DestinationPath $folder
 
 ## 当前 Beta 验证状态与待签收项
 
-当前版本为 **v0.3.4 (Beta)**。
+当前版本为 **v0.3.5 (Beta)**。
 
-反复按 Enter 开关聊天框时，程序会结合相邻行的位移和文字判断哪些是已翻译的消息，减少残缺文字重复触发翻译。两份录制的离线回放共排除了 12 条误提交，保留了全部 5 条真实新消息。此次修复无需更改 DeepSeek 思考模式设置。
+- **Windows 10 增强本地 OCR 扩展包（重要更新）**：主便携包保持约 7 MiB 零 ONNX 轻量化；Windows 10 用户可在侧栏 **词典与 OCR** 页一键在线下载或离线导入 `OWTranslator-ocr-pack-win-x64.zip`，通过独立隔离 `--rapidocr-worker` 子进程提供高准确度中/韩/英聊天识别（`自动` 模式优先级为 **OneOCR → RapidOCR 扩展包 → Windows OCR**）。同步修复 Win10 窗口隐形阴影误报遮挡（改用 DWM 真实边界并显示遮挡进程）与 Windows OCR 缺失外语语言包提示。
+- **实机对局 OCR 与去重加固**：裁剪 OW2 左侧频道图标（消除 `😴/🙌/🎒/Ψ/"` 幻觉）、隔离右侧白色段位 HUD（如 `翡翠1`）与彩色聊天通道、保护国服系统/语音通知中文后缀防下一行韩文昵称混入正文、韩文正文同步复核韩文 `[昵称]`、支持国服 `- 自由发言 / - 按键说话` 语音通知与缺「已」字大招提示过滤、并补齐 `ㅈㅈ ↔ 지지` 与 `[[举报]](report)` 抖动归并。
+- **「日志与反馈」重设计**：基础日志延长至 2 小时并对连续遮挡/抓取异常去重；详细诊断改为磁盘临时会话流式写入（`64–512 MiB` 可选，默认 `128 MiB`，暂停监控不中断），支持 `SmartKeyframe` 事件关键帧截图与 `Ctrl+Alt+F9` 游戏内标记此刻。
 
 ### v0.3.3 与此前版本的验证记录
 
