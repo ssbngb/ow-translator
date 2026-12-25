@@ -1,4 +1,4 @@
-# OW Translator v0.3.5 Beta · Windows x64
+# OW Translator v0.3.6 · Windows x64
 
 解压整个目录后运行 `OwTranslator.App.exe`。默认便携包需要 Microsoft .NET 10 Desktop Runtime (x64)。首次启动请阅读隐私声明，按 F6 框选守望先锋聊天区，确认后自动启动监控。F5 打开回话条，F7 暂停或继续，F8 显示或隐藏译文。
 
@@ -19,3 +19,4 @@ The app checks GitHub Releases once in the background on each startup and notifi
 Open 日志与反馈 (Logs and feedback) and export a ZIP before quitting. Basic logs retain the last 2 hours in memory and exclude chat text, player names and images. Enable detailed diagnostics before reproducing repeated or missed translations; detailed sessions include original messages, final translations and player names and stream to a temporary disk folder up to the selected capacity (default 128 MiB) and persist across pauses. Keyframe screenshots and moment markers (button or optional in-game Ctrl+Alt+F9 hotkey) are available. Temporary session files are cleaned up on exit. Review exports before sharing. Nothing uploads automatically.
 
 Choose any of four overlay sides and optionally show the original text. The reply bar offers an editable preview and tactical callouts. Paste manually with Ctrl+V in the game. Match history keeps at most 100 translations in memory. Incoming AI requests may include up to three filtered message bodies from the last 60 seconds. You can disable context in Settings. Sign-in startup, tray startup and automatic game monitoring are optional. The glossary supports JSON import and export.
+
