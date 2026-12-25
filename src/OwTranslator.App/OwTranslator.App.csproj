@@ -5,9 +5,10 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <OutputType>WinExe</OutputType>
-    <Version>0.3.6</Version>
-    <!-- Existing releases use numeric tags, with Beta in the release title. Override for suffixed tags. -->
-    <GitHubReleaseTag Condition="'$(GitHubReleaseTag)' == ''">v$([System.Text.RegularExpressions.Regex]::Replace('$(Version)', '-.*$', ''))</GitHubReleaseTag>
+    <Version>0.3.6-beta</Version>
+    <InformationalVersion>0.3.6beta</InformationalVersion>
+    <!-- Keep update checks pointed at the published v0.3.6 release while the app build is 0.3.6beta. -->
+    <GitHubReleaseTag>v0.3.6</GitHubReleaseTag>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <StartupObject>OwTranslator.App.Program</StartupObject>

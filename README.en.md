@@ -178,7 +178,7 @@ Open **日志与反馈** before quitting. Export a ZIP (clicking "Open folder" h
 
 The December 17 update-check implementation is included in the v0.3.3 Beta packages. The About & Updates page was checked in both themes at the minimum window size. Live API validation reached GitHub's access/rate limit, so successful responses were verified with HTTP fixtures. See the [update-check verification report](docs/superpowers/verification/2026-12-17-update-check.md) for those checks and the [packaging verification report](docs/superpowers/verification/2026-12-17-v0.3.3-packaging.md) for the final artifacts and remaining limitations.
 
-The current build is **v0.3.6**.
+The current build is **v0.3.6beta**.
 
 - **Duplicate translation fixes**: stronger history, scroll, neighboring-row, channel-change and OCR-jitter matching prevents the same chat line from being submitted twice while preserving genuine repeated messages.
 - **Korean OCR and game terminology fixes**: improved short jamo recognition such as ㄴㅇㅅ, ㅈㅈ, ㄹㅇ and ㅈㅂ, corrected map, nickname and Korean game-chat misreads, and expanded the built-in glossary.
