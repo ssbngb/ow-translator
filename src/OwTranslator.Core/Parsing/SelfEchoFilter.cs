@@ -51,10 +51,13 @@ public sealed partial class SelfEchoFilter
             configured = TrimName(configured[..tag]);
 
         bool suggestBinding = configured.Length == 0;
-        if (!suggestBinding && !MatchesSenderName(configured, sender))
-            return new(message);
-
         string normalized = NormalizeBody(message.Body);
+        // RapidOCR can collapse a Korean handle into a single Han glyph. Require an
+        // exact, long copied sentence for this case, never a fuzzy or short reply.
+        bool uncertainSender = !suggestBinding && !MatchesSenderName(configured, sender);
+        if (uncertainSender && !(sender.Length == 1 && LanguageDetector.IsHan(sender[0]) &&
+            configured.Length >= 2 && configured.All(c => LanguageDetector.IsHangul(c)) &&
+            normalized.Count(c => c is >= '가' and <= '힣') >= 8)) return new(message);
         string? normalizedFirst = !string.IsNullOrEmpty(firstSpelling) && firstSpelling != message.Body
             ? NormalizeBody(firstSpelling) : null;
         if (suggestBinding && normalized.EnumerateRunes().Count(rune => !Rune.IsWhiteSpace(rune)) < CandidateMinimumLength)
@@ -64,7 +67,7 @@ public sealed partial class SelfEchoFilter
             int index = recent.FindIndex(entry =>
                 message.FirstObservedAtMs >= entry.CopiedAtMs &&
                 unchecked((ulong)(message.FirstObservedAtMs - entry.CopiedAtMs)) <= WindowMs &&
-                (MatchesBody(normalized, entry.Body, suggestBinding) ||
+                (uncertainSender ? normalized == entry.Body : MatchesBody(normalized, entry.Body, suggestBinding) ||
                     normalizedFirst != null && MatchesBody(normalizedFirst, entry.Body, suggestBinding)));
             if (index < 0)
                 return new(message);

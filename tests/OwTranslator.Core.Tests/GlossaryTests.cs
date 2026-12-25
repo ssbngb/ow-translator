@@ -8,6 +8,17 @@ namespace OwTranslator.Core.Tests;
 public sealed class GlossaryTests
 {
     [Theory]
+    [InlineData("화이팅", "加油")]
+    [InlineData("피1", "一丝血")]
+    [InlineData("야타 원힐", "禅雅塔单奶")]
+    [InlineData("잘버텄다", "守得漂亮")]
+    public void KoreanCalloutsUseGameMeanings(string body, string expected)
+    {
+        Assert.True(new GlossaryStore().Snapshot.TryTranslate(body, Korean, Chinese, out var translation));
+        Assert.Equal(expected, translation);
+    }
+
+    [Theory]
     [InlineData("""[{"Source":"x","Translation":"y","SourceLang":0,"TargetLang":1}]""")]
     [InlineData("""[{"Source":"x","Translation":" ","SourceLang":2,"TargetLang":1}]""")]
     [InlineData("""[{"Source":"x","Translation":"译","SourceLang":2,"TargetLang":1},{"Source":"Ｘ","Translation":"另","SourceLang":2,"TargetLang":1}]""")]

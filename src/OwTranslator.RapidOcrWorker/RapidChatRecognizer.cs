@@ -111,8 +111,24 @@ internal sealed class RapidChatRecognizer : IDisposable
                 string resolvedBody = combined.Text.StartsWith(prefix, StringComparison.Ordinal)
                     ? combined.Text[prefix.Length..]
                     : body;
+                string? jamo = resolvedBody.Trim() switch
+                {
+                    "天天" => "ㅈㅈ",
+                    "天日" => "ㅈㅂ",
+                    "20" => "ㄹㅇ",
+                    "L〇人" or "LOㅅ" or "ㄴㅇ스" => "ㄴㅇㅅ",
+                    _ => null
+                };
+                if (jamo != null && HasShortJamoInk(frame, bounds, bodyCrop))
+                {
+                    resolvedBody = jamo;
+                    combined = (prefix + resolvedBody, combined.Score);
+                }
                 bool bodyHasHangul = ContainsHangul(resolvedBody);
-                if (!ContainsHangul(prefix) && !IsPureAsciiPrefix(prefix) && (bodyHasHangul || prefixScore < 0.92f))
+                bool retryPrefix = IsPureAsciiPrefix(prefix)
+                    ? bodyHasHangul && prefixScore < 0.90f && prefix.Count(char.IsAsciiLetterOrDigit) is 1 or 2
+                    : !ContainsHangul(prefix) && (bodyHasHangul || prefixScore < 0.92f);
+                if (retryPrefix)
                 {
                     Interlocked.Increment(ref retries);
                     var prefixCrop = BuildPrefixCrop(frame, bounds, bodyCrop.Left);
@@ -227,6 +243,8 @@ internal sealed class RapidChatRecognizer : IDisposable
 
         var koName = span.Slice(open + 1, close).Trim();
         if (koName.IsEmpty || !ContainsHangul(koName)) return generalPrefix;
+        if (IsPureAsciiPrefix(generalPrefix) && (koName.Length < 2 || koreanPrefix.Score < 0.90f ||
+            koreanPrefix.Score < generalPrefixScore + 0.05f)) return generalPrefix;
 
         var trimmedGeneral = generalPrefix.AsSpan().TrimEnd();
         char colon = trimmedGeneral.EndsWith("：") ? '：' : ':';
@@ -257,6 +275,32 @@ internal sealed class RapidChatRecognizer : IDisposable
                 return matteClean;
         }
         return rawClean;
+    }
+
+    // Bare consonants occupy about half the height of a full Han or Hangul glyph.
+    // Ignore thin colon remnants and background pixels when measuring the ink band.
+    internal static bool HasShortJamoInk(CaptureFrame frame, RectD line, RectD crop)
+    {
+        var channel = RapidImageOps.DominantChatChannel(frame, line, out _);
+        if (channel == ChatChannel.Unknown) return false;
+        var (left, top, right, bottom) = crop.ToDiscretePixelBounds(frame.Width, frame.Height);
+        int first = bottom, last = top;
+        var pixels = frame.BgraData;
+        for (int y = top; y < bottom; y++)
+        {
+            int count = 0;
+            for (int x = left; x < right; x++)
+            {
+                int p = y * frame.Stride + x * 4;
+                if (RapidImageOps.ClassifyChatInk(pixels[p + 2], pixels[p + 1], pixels[p], 165, 105) == channel)
+                    count++;
+            }
+            if (count < 4) continue;
+            first = Math.Min(first, y);
+            last = y;
+        }
+        int height = last - first + 1;
+        return height >= line.Height * 0.2 && height <= line.Height * 0.48;
     }
 
     private static string CleanBodyEdgeNoise(string text)

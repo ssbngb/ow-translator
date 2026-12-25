@@ -135,13 +135,16 @@ public sealed class FeedbackLogTests : IDisposable
             var permit = pipeline.CheckCapture(new(), engine)!;
             var frame = new CaptureFrame(1, 1, 4, [i, 0, 0, 0], pipeline.NowMs, permit.CaptureGeneration, permit.TimelineEpoch);
             Assert.True(pipeline.TryBeginOcr(permit, frame));
-            pipeline.CompleteOcr(permit, frame, [new("[PrivateFox]:等一下", new(0, 0, 180, 20), ChatChannel.All, 1)]);
+            pipeline.CompleteOcr(permit, frame, [new("[PrivateFox]:等一下", new(0, 0, 180, 20), ChatChannel.All, 1),
+                new("[PrivateFox]: tank diff", new(0, 25, 180, 45), ChatChannel.All, 1)]);
             clock.Advance(TimeSpan.FromMilliseconds(250));
         }
         log.Stop();
         using var zip = ZipFile.OpenRead(await log.ExportAsync(folder));
         string data = Read(zip, "events.jsonl");
         Assert.DoesNotContain("PrivateFox", data);
+        Assert.Contains("\"status\":\"Translated\"", data);
+        Assert.DoesNotContain("translatedText", data);
         Assert.DoesNotContain("等一下", data);
         Assert.Contains("\"sourceLang\":\"Chinese\"", data);
         Assert.Contains("未检测到需翻译的外语", Read(zip, "summary.txt"));

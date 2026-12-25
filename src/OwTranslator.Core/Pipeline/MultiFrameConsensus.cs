@@ -11,7 +11,7 @@ public sealed class MultiFrameConsensus
     private sealed record Candidate(ParsedMessage Evidence, long FirstObservedAtMs, long CaptureGeneration, long TimelineEpoch,
         ParsedMessage? Confirmed = null, FilterSettings? ConfirmationSettings = null,
         long? RetryReadyAtMs = null,
-        long? BlockedSince = null, string? Alternate = null)
+        long? BlockedSince = null, string? Alternate = null, long? BeforeSeq = null)
     {
         internal EvidenceKey Key { get; } = new(Evidence.Body);
     }
@@ -41,7 +41,7 @@ public sealed class MultiFrameConsensus
 
     internal sealed record RecordedCandidate(FieldRecording.RecordedRow Evidence, long FirstObservedAtMs,
         long CaptureGeneration, long TimelineEpoch, FieldRecording.RecordedRow? Confirmed,
-        FilterSettings? ConfirmationSettings, long? RetryReadyAtMs, long? BlockedSince, string? Alternate);
+        FilterSettings? ConfirmationSettings, long? RetryReadyAtMs, long? BlockedSince, string? Alternate, long? BeforeSeq = null);
     internal sealed record RecordedRestoration(long Epoch, long Generation, long Seq, string Sender, string Body, long ReadyAtMs);
     internal sealed record RecordingState(TimelineAligner.RecordingState Timeline, long? LastCapturedAt,
         bool ConfirmationExpired, bool RetryingExpiredFrame, RecordedCandidate[] Pending, RecordedRestoration[] Restorations);
@@ -52,7 +52,7 @@ public sealed class MultiFrameConsensus
                 FieldRecording.RecordedRow.From(c.Evidence), c.FirstObservedAtMs, c.CaptureGeneration, c.TimelineEpoch,
                 c.Confirmed == null ? null : FieldRecording.RecordedRow.From(c.Confirmed),
                 c.ConfirmationSettings is { } filters ? filters with { DisplayName = null } : null,
-                c.RetryReadyAtMs, c.BlockedSince, c.Alternate)).ToArray(),
+                c.RetryReadyAtMs, c.BlockedSince, c.Alternate, c.BeforeSeq)).ToArray(),
             restorations.Select(r => new RecordedRestoration(r.Epoch, r.Generation, r.Seq, r.Sender, r.Body, r.ReadyAtMs)).ToArray());
     }
     internal void ImportRecordingState(RecordingState state)
@@ -65,7 +65,7 @@ public sealed class MultiFrameConsensus
             retryingExpiredFrame = state.RetryingExpiredFrame;
             pending = state.Pending.Select(c => new Candidate(c.Evidence.Restore(), c.FirstObservedAtMs,
                 c.CaptureGeneration, c.TimelineEpoch, c.Confirmed?.Restore(), c.ConfirmationSettings,
-                c.RetryReadyAtMs, c.BlockedSince, c.Alternate)).ToList();
+                c.RetryReadyAtMs, c.BlockedSince, c.Alternate, c.BeforeSeq)).ToList();
             restorations = state.Restorations.Select(r => new Restoration(r.Epoch, r.Generation, r.Seq,
                 r.Sender, r.Body, r.ReadyAtMs)).ToList();
         }
@@ -185,6 +185,7 @@ public sealed class MultiFrameConsensus
             if (!ReferenceEquals(frame, inFlight) || !IsCurrent(frame))
                 return [];
             inFlight = null;
+            visible = ResolveMapContext(visible);
             var decisions = Timeline.AlignRows(visible);
             bool IsNew(int index) => decisions[index].Kind == TimelineAligner.RowKind.New;
             Dictionary<int, long>? matches = null;
@@ -209,10 +210,12 @@ public sealed class MultiFrameConsensus
                 AddBetweenAnchors(match, i);
                 Candidate candidate = pending[match];
                 if (candidate.Confirmed == null && candidate.Evidence.Body != row.Body &&
-                    OcrRowMatch.SameHangulJamoSkeleton(candidate.Evidence.Body, row.Body) &&
-                    candidate.Alternate != row.Body)
+                    candidate.Alternate == null &&
+                    (OcrRowMatch.SameHangulJamoSkeleton(candidate.Evidence.Body, row.Body) ||
+                     frame.CapturedAtMs - candidate.FirstObservedAtMs < ConfirmationDeadlineMs &&
+                     IsKoreanReadingConflict(candidate.Evidence, row)))
                 {
-                    next.Add(candidate with { Alternate = row.Body, RetryReadyAtMs = frame.CapturedAtMs });
+                    next.Add(candidate with { Alternate = row.Body, RetryReadyAtMs = clock() });
                     previousIndex = match + 1;
                     firstUnmatched = i + 1;
                     continue;
@@ -220,7 +223,7 @@ public sealed class MultiFrameConsensus
                 next.Add(candidate with
                 {
                     Confirmed = candidate.Confirmed ?? Confirm(row, candidate.Evidence),
-                    ConfirmationSettings = settings
+                    ConfirmationSettings = settings, BeforeSeq = decisions[i].BeforeSeq ?? candidate.BeforeSeq
                 });
                 previousIndex = match + 1;
                 firstUnmatched = i + 1;
@@ -253,9 +256,33 @@ public sealed class MultiFrameConsensus
                 for (int j = firstUnmatched; j < currentEnd; j++)
                     if (IsNew(j))
                         next.Add(new(visible[j], frame.CapturedAtMs, frame.CaptureGeneration, frame.TimelineEpoch,
-                            RetryReadyAtMs: retryReady));
+                            RetryReadyAtMs: retryReady, BeforeSeq: decisions[j].BeforeSeq));
             }
         }
+    }
+
+    private static bool IsKoreanReadingConflict(ParsedMessage first, ParsedMessage next) =>
+        first.SourceLang == DetectedLanguage.Korean && next.SourceLang == DetectedLanguage.Korean &&
+        first.SenderName != null && SameNormalizedSender(first.SenderName, next.SenderName) &&
+        OcrRowMatch.SameHistorySlot(first, next) && !OcrRowMatch.SameWithoutSpaces(first.Body, next.Body) &&
+        new MatchRow(first).IsVariantOf(new MatchRow(next), stationary: true);
+
+    private static IReadOnlyList<ParsedMessage> ResolveMapContext(IReadOnlyList<ParsedMessage> rows)
+    {
+        // 앱 (app) is a real word. Only restore 맵 (map) after a spatial instruction
+        // from the same player, keeping the raw OCR available in the detailed log.
+        ParsedMessage[]? corrected = null;
+        for (int i = 1; i < rows.Count; i++)
+        {
+            var row = rows[i];
+            var above = rows[i - 1];
+            if (row.SenderName == null || !row.Body.StartsWith("앱을", StringComparison.Ordinal) ||
+                row.SenderName != above.SenderName || row.Channel != above.Channel ||
+                !above.Body.Replace(" ", "").Contains("원을그리", StringComparison.Ordinal)) continue;
+            corrected ??= rows.ToArray();
+            corrected[i] = row with { Body = "맵" + row.Body[1..] };
+        }
+        return corrected ?? rows;
     }
 
     private void ConfirmRestorations(Dictionary<int, long>? matches, IReadOnlyList<ParsedMessage> visible,
@@ -315,7 +342,7 @@ public sealed class MultiFrameConsensus
             if (candidate.CaptureGeneration != generation || candidate.TimelineEpoch != Timeline.TimelineEpoch)
                 continue;
             results.Add(Timeline.Append(row, candidate.Evidence.Body, candidate.FirstObservedAtMs,
-                SelfEchoFilter, settings ?? candidate.ConfirmationSettings!));
+                SelfEchoFilter, settings ?? candidate.ConfirmationSettings!, candidate.BeforeSeq));
         }
         pending.RemoveRange(0, count);
         if (count > 0 && restorations.Count > 0)
@@ -424,8 +451,9 @@ public sealed class MultiFrameConsensus
                 pending.Count(other => SameNormalizedSender(other.Evidence.SenderName, earlier.SenderName) &&
                     string.Equals(other.Key.Normalized, pending[i].Key.Normalized, StringComparison.OrdinalIgnoreCase)) == 1) &&
                 string.Equals(pending[i].Key.Normalized, key.Normalized, StringComparison.OrdinalIgnoreCase)) sameSlotMatch = i;
-            if (earlier.Channel == row.Channel && confirmed == null && nearMatch < 0 &&
-                pending[i].Key.Near(key)) nearMatch = i;
+            if (confirmed == null && nearMatch < 0 &&
+                (earlier.Channel == row.Channel && (pending[i].Key.Near(key) || IsKoreanReadingConflict(earlier, row)) ||
+                 channelCompat && pending[i].Alternate == row.Body && OcrRowMatch.SameHistorySlot(earlier, row))) nearMatch = i;
         }
         return sameSlotMatch >= 0 ? sameSlotMatch : nearMatch >= 0 ? nearMatch : senderJitterMatch;
     }

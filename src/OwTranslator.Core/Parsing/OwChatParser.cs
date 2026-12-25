@@ -17,6 +17,17 @@ public static class OwChatParser
 
         if (prefix.Kind == ChatLinePrefixKind.Player && prefix.Body is "ㄹo?" or "ㄹO?" or "ㄹ0?")
             prefix = prefix with { Body = "ㄹㅇ?" };
+        if (prefix.Kind == ChatLinePrefixKind.Player && mode == ChatParseMode.Game)
+        {
+            string body = prefix.Body switch
+            {
+                "LOㅅ" or "L0ㅅ" or "ㄴOㅅ" or "ㄴ0ㅅ" => "ㄴㅇㅅ",
+                _ => prefix.Body
+            };
+            if (body.StartsWith("좁은앱", StringComparison.Ordinal) || body.StartsWith("좁은맵", StringComparison.Ordinal))
+                body = body.Replace("좁은앱", "좁은맵").Replace("정커귄", "정커퀸").Replace("정커퀀", "정커퀸");
+            if (body != prefix.Body) prefix = prefix with { Body = body };
+        }
         var language = LanguageDetector.Analyze(prefix.Body);
         bool playerChannel = row.Channel is ChatChannel.Team or ChatChannel.All
             or ChatChannel.Group or ChatChannel.Whisper;

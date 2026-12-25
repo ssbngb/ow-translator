@@ -242,6 +242,9 @@ public sealed class FieldRecordingTests : IDisposable
         Assert.Contains("replayedPlayers=1 recordedOnly=0 replayOnly=0", report);
         Assert.Contains("replayed +", report);
         Assert.Contains("Translated=1", report);
+        using var terminal = JsonDocument.Parse(File.ReadLines(file).Single(line => line.Contains("\"kind\":\"terminal\"")));
+        Assert.Equal(Assert.Single(pipeline.Messages).TranslatedText,
+            terminal.RootElement.GetProperty("data").GetProperty("translatedText").GetString());
         var edited = File.ReadAllLines(file).Select(row => row.Contains(",\"kind\":\"ocr\"") ? row.Replace("tank diff", "nice try") : row);
         File.WriteAllLines(file, edited);
         var changedReport = new StringWriter();

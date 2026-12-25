@@ -504,6 +504,105 @@ public class ChatReplayTests
         Assert.Equal(expected, new string(commits.ToArray()));
     }
 
+    [Fact]
+    public void LateUpperRowDoesNotRepublishBottomAndScrollStillAllowsAnotherCopy()
+    {
+        var replay = new Replay();
+        var bottom = ("[Blue]: 야타 원힐", 100, ChatChannel.Team);
+        var above = ("[Red]: 아 죄송", 75, ChatChannel.Team);
+        replay.Observe(bottom);
+        Assert.Single(replay.Observe(bottom));
+        replay.Observe(above, bottom);
+        Assert.Equal("아 죄송", Assert.Single(replay.Observe(above, bottom)).Message.Body);
+        Assert.Empty(replay.Observe(above, bottom));
+        Assert.Empty(replay.Observe(above, bottom));
+        var shifted = (bottom.Item1, 75, bottom.Item3);
+        replay.Observe(shifted, bottom);
+        Assert.Equal("야타 원힐", Assert.Single(replay.Observe(shifted, bottom)).Message.Body);
+    }
+
+    [Theory]
+    [InlineData("[Blue]: 윈스 상대로 뭐가 좋아요?", "[Blue]: 윈스 상대로 뭐가 좋아요?2")]
+    [InlineData("[eo]: 굿굿", "[알아]: 굿굿")]
+    [InlineData("[今]: 고양이는 반드시 죽여야 해", "[봄속에]: 고양이는 반드시 죽여야 해")]
+    public void SameKoreanRowSurvivesOcrDriftButAnotherVisibleCopyIsNew(string first, string next)
+    {
+        var replay = new Replay();
+        var a = (first, 100, ChatChannel.Team);
+        var b = (next, 100, ChatChannel.Team);
+        replay.Observe(a);
+        Assert.Single(replay.Observe(a));
+        Assert.Empty(replay.Observe(b));
+        Assert.Empty(replay.Observe(b));
+        var moved = (first, 75, ChatChannel.Team);
+        replay.Observe(moved, b);
+        Assert.Single(replay.Observe(moved, b));
+    }
+
+    [Fact]
+    public void KoreanReadingVotesPreserveKnownChannel()
+    {
+        var replay = new Replay();
+        var a = ("[Kim]: 잘버텄다", 100, ChatChannel.Team);
+        var b = ("[Kim]: 잘버렸다", 100, ChatChannel.Team);
+        Assert.Empty(replay.Observe(a));
+        Assert.Empty(replay.Observe(b));
+        var confirmed = Assert.Single(replay.Observe((a.Item1, 100, ChatChannel.Unknown))).Message;
+        Assert.Equal(("잘버텄다", ChatChannel.Team), (confirmed.Body, confirmed.Channel));
+    }
+
+    [Fact]
+    public void MapCorrectionNeedsSameSenderSpatialContext()
+    {
+        var replay = new Replay();
+        var a = ("[Kim]: 둥글게 원을 그리면서", 75, ChatChannel.Team);
+        var b = ("[Kim]: 앱을 써줄수있을까?", 100, ChatChannel.Team);
+        replay.Observe(a, b);
+        Assert.Equal("맵을 써줄수있을까?", replay.Observe(a, b).Last().Message.Body);
+        var solo = new Replay();
+        solo.Observe(b);
+        Assert.Equal("앱을 써줄수있을까?", Assert.Single(solo.Observe(b)).Message.Body);
+    }
+
+    [Fact]
+    public void IconBleedDoesNotRepublishTeamQuestionAndChangedNumbersStillCommit()
+    {
+        var replay = new Replay();
+        var first = new OcrLine("[Kim]: 윈스 상대로 뭐가 좋아요?", new(70, 330, 380, 360), ChatChannel.Team, 1);
+        var expanded = first with { BBox = new(28, 330, 420, 360), Channel = ChatChannel.All };
+        replay.ObserveLines(first);
+        Assert.Single(replay.ObserveLines(first));
+        Assert.Empty(replay.ObserveLines(expanded));
+        Assert.Empty(replay.ObserveLines(expanded));
+        foreach (string body in new[] { "궁 90", "궁 91" })
+        {
+            var line = first with { Text = "[Kim]: " + body };
+            replay.ObserveLines(line);
+            Assert.Equal(body, Assert.Single(replay.ObserveLines(line)).Message.Body);
+        }
+    }
+
+    [Fact]
+    public void KoreanRowsRetainIdentityAcrossScrollAndClippedSenderRecovery()
+    {
+        var replay = new Replay();
+        var a = ("[Blue]: 접어라", 100, ChatChannel.All);
+        var b = ("[2]: 둠안빼노 ㅉ", 125, ChatChannel.All);
+        replay.Observe(a, b);
+        Assert.Equal(2, replay.Observe(a, b).Count);
+        var moved = (a.Item1, 25, ChatChannel.All);
+        var recovered = ("[헤일리]: 둠안빼노ㅉ", 50, ChatChannel.All);
+        Assert.Empty(replay.Observe(moved, recovered));
+        Assert.Empty(replay.Observe(moved, recovered));
+        var c = ("[aeun]: 메타인지", 100, ChatChannel.Team);
+        var d = ("[aeun]: 박살났노", 125, ChatChannel.Team);
+        replay.Observe(c, d);
+        Assert.Equal(2, replay.Observe(c, d).Count);
+        for (int i = 0; i < 2; i++)
+            Assert.Empty(replay.Observe(("[jaeun]: 메타인지", 100, ChatChannel.Team),
+                ("[jaeun]: 박살났노", 125, ChatChannel.Team)));
+    }
+
     private sealed class Replay
     {
         private readonly FilterSettings settings = new();

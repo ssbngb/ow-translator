@@ -588,8 +588,15 @@ public sealed class PipelineCoordinator : IDisposable
         return terminal;
     }
 
-    private void RecordOutcome(ChatMessage message) => Trace?.Write("terminal", new { message.TimelineEpoch,
-        message.Seq, message.Status, totalMs = NowMs - message.FirstObservedAtMs });
+    private void RecordOutcome(ChatMessage message)
+    {
+        if (Trace is not { } trace) return;
+        long totalMs = NowMs - message.FirstObservedAtMs;
+        if (trace.Detailed && message.Status == MessageStatus.Translated)
+            trace.Write("terminal", new { message.TimelineEpoch, message.Seq, message.Status, totalMs, message.TranslatedText });
+        else
+            trace.Write("terminal", new { message.TimelineEpoch, message.Seq, message.Status, totalMs });
+    }
 
     private static void CancelAndDispose(CancellationTokenSource? source)
     {

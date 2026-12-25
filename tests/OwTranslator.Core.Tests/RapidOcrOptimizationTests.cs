@@ -6,6 +6,24 @@ namespace OwTranslator.Core.Tests;
 
 public sealed class RapidOcrOptimizationTests
 {
+    [Theory]
+    [InlineData(9, true)]
+    [InlineData(20, false)]
+    [InlineData(0, false)]
+    public void ShortJamoInkExcludesFullHeightHanAndEmptyCrops(int height, bool expected)
+    {
+        var pixels = new byte[80 * 30 * 4];
+        for (int y = 5; y < 5 + height; y++)
+            for (int x = 30; x < 65; x += 2)
+            {
+                int p = (y * 80 + x) * 4;
+                pixels[p] = 255;
+                pixels[p + 1] = 200;
+            }
+        var frame = new CaptureFrame(80, 30, 320, pixels, 0, 0, 0);
+        Assert.Equal(expected, RapidChatRecognizer.HasShortJamoInk(frame, new(0, 0, 80, 30), new(28, 0, 80, 30)));
+    }
+
     [Fact]
     public void DetDimensionsScaleToMaxSideAndAlignToMultiplesOf32()
     {

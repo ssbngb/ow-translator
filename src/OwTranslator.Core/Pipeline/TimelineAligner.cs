@@ -13,7 +13,7 @@ public sealed class TimelineAligner
         public MatchRow Observation { get; set; } = Row;
     }
     internal enum RowKind { New, History, HistoricalExpansion, Restore }
-    internal readonly record struct RowDecision(RowKind Kind, long? MatchedSeq = null);
+    internal readonly record struct RowDecision(RowKind Kind, long? MatchedSeq = null, long? BeforeSeq = null);
     private readonly List<Entry> history = [];
     private long epoch;
     private long lastSeq;
@@ -88,12 +88,25 @@ public sealed class TimelineAligner
             current, history.Select(e => e.FirstSpelling).ToArray());
         int matches = mapping.Count(i => i >= 0);
         int last = Array.FindLastIndex(mapping, i => i >= 0);
-        // One new player above a lone anchor is genuinely ambiguous, e.g. [A] -> [B,A].
-        // Expanding two or more rows above that same anchor is historical browsing.
+        // A slow upper row can finish recognition after its lower neighbor. Keep the
+        // neighbor if it stayed in place or both rows scrolled up together.
+        long? beforeSeq = null;
         if (matches == 1 && last == 1 && current[0].Value.SenderName != null)
         {
-            mapping[1] = -1;
-            last = -1;
+            var anchor = history[mapping[1]];
+            var previous = anchor.Observation.Value.PlayerRowAnchor;
+            var bottom = visible[1].PlayerRowAnchor;
+            var top = visible[0].PlayerRowAnchor;
+            if (mapping[1] == history.Count - 1 && OcrRowMatch.HasEnoughLetters(anchor.Row.Body) &&
+                !top.IsEmpty && !bottom.IsEmpty && !previous.IsEmpty &&
+                top.Bottom <= bottom.Top && bottom.Top <= previous.Top + previous.Height * 0.5 &&
+                bottom.Top >= previous.Top - previous.Height * 2 && ExactHistoryText(anchor.Row, current[1]))
+                beforeSeq = anchor.Message.Seq;
+            else
+            {
+                mapping[1] = -1;
+                last = -1;
+            }
         }
         ambiguous = history.Count > 0 && visible.Count > 0 && last < 0;
         RowDecision[] decisions = new RowDecision[current.Length];
@@ -102,7 +115,8 @@ public sealed class TimelineAligner
             int i = mapping[j];
             if (i < 0)
             {
-                decisions[j] = new(j < last ? RowKind.HistoricalExpansion : RowKind.New);
+                decisions[j] = j == 0 && beforeSeq.HasValue ? new(RowKind.New, BeforeSeq: beforeSeq) :
+                    new(j < last ? RowKind.HistoricalExpansion : RowKind.New);
                 continue;
             }
             var entry = history[i];
@@ -165,7 +179,7 @@ public sealed class TimelineAligner
     }
 
     internal CommitResult Append(ParsedMessage confirmed, string firstSpelling, long observedAt,
-        SelfEchoFilter echo, FilterSettings settings)
+        SelfEchoFilter echo, FilterSettings settings, long? beforeSeq = null)
     {
         var message = CreateMessage(++lastSeq, confirmed, observedAt);
         if (history.Count == Capacity)
@@ -177,9 +191,16 @@ public sealed class TimelineAligner
             int index = IsLocalHint(confirmed) ? history.FindIndex(e => IsLocalHint(e.Row.Value)) : 0;
             history.RemoveAt(Math.Max(0, index));
         }
+        int before = beforeSeq.HasValue ? history.FindIndex(e => e.Message.Seq == beforeSeq) : -1;
+        if (before >= 0)
+        {
+            decimal end = history[before].Message.DisplayOrder.Position;
+            decimal start = before == 0 ? end - 1 : history[before - 1].Message.DisplayOrder.Position;
+            message = message with { RecoveredPosition = (start + end) / 2, IsAiContextEligible = false };
+        }
         var result = echo.ApplyCommitted(message, settings, firstSpelling);
-        history.Add(new(result.Message, new(confirmed), firstSpelling));
-        return result;
+        history.Insert(before >= 0 ? before : history.Count, new(result.Message, new(confirmed), firstSpelling));
+        return before >= 0 ? result with { SuppressAutoTargetLangUpdate = true } : result;
     }
 
     internal void SetTerminalMessage(ChatMessage message)

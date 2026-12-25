@@ -190,7 +190,7 @@ internal sealed class FeedbackLog(bool detailed, bool screenshots, string versio
     internal static void WriteSummaryHeader(TextWriter writer, string version, bool detailed, long durationMs,
         int imageCount, int dropped, bool eventsTrimmed, bool imagesCapped, string? failureCode)
     {
-        writer.WriteLine($"OW Translator {version} · {(detailed ? "详细日志（含聊天原文及玩家名）" : "基础日志")}");
+        writer.WriteLine($"OW Translator {version} · {(detailed ? "详细日志（含聊天原文、最终译文及玩家名）" : "基础日志")}");
         writer.WriteLine($"日志时长 {TimeSpan.FromMilliseconds(Math.Max(0, durationMs)):hh\\:mm\\:ss}  截图 {imageCount} 张  丢失事件 {dropped} 条");
         if (eventsTrimmed) writer.WriteLine("已按时间或容量上限移除较早的事件记录。");
         if (imagesCapped) writer.WriteLine("截图已达到容量上限，已滚动覆盖较早的未标记截图。");

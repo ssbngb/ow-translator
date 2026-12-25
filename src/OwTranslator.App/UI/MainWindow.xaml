@@ -839,7 +839,7 @@
                         </Border>
                         <Border Style="{StaticResource InsetGroupCard}" Padding="16,14" Margin="0,0,0,14">
                             <StackPanel>
-                                <CheckBox x:Name="DebugModeCheck" Style="{StaticResource SwitchCheckBox}" Content="详细诊断（含聊天原文和玩家名，流式缓存到本地）"
+                                <CheckBox x:Name="DebugModeCheck" Style="{StaticResource SwitchCheckBox}" Content="详细诊断（含聊天原文、最终译文和玩家名，流式缓存到本地）"
                                           Checked="DebugModeCheck_Changed" Unchecked="DebugModeCheck_Changed" />
                                 <TextBlock Text="排查重复翻译、漏翻或识别误差。由你手动启停，支持游戏模式与演示模式，流式落盘不占高内存。"
                                            Style="{StaticResource MutedHint}" TextWrapping="Wrap" Margin="0,6,0,12" />
@@ -899,7 +899,7 @@
                         <TextBlock Text="记录内容与隐私" Style="{StaticResource GroupHeader}" />
                         <Border Style="{StaticResource InsetGroupCard}" Padding="16,14">
                             <TextBlock x:Name="DebugPrivacyText" TextWrapping="Wrap" LineHeight="23"
-                                       Text="基础日志包含运行环境、引擎设置、处理耗时和错误码，纯内存滚动保留最近 2 小时（最多 32 MiB），不含聊天与玩家名。详细诊断还包含 OCR 原文、玩家名、位置、频道、时间线和手动标记，流式写入本地临时目录，不限时长并按所选容量上限滚动保留（超限时优先覆盖较早未标记截图，保留手动标记原图）。&#10;日志不记录 API 密钥、代理凭据、请求体、翻译响应正文或剪贴板内容，不会自动上传。取消勾选截图会立刻删除临时 PNG；清空缓存或退出软件会自动删除未导出的临时录制，已导出的 ZIP 仍保留。" />
+                                       Text="基础日志包含运行环境、引擎设置、处理耗时和错误码，纯内存滚动保留最近 2 小时（最多 32 MiB），不含聊天与玩家名。详细诊断还包含 OCR 原文、最终译文、玩家名、位置、频道、时间线和手动标记，流式写入本地临时目录，不限时长并按所选容量上限滚动保留（超限时优先覆盖较早未标记截图，保留手动标记原图）。&#10;日志不记录 API 密钥、代理凭据、请求体、服务商原始响应或剪贴板内容，不会自动上传。取消勾选截图会立刻删除临时 PNG；清空缓存或退出软件会自动删除未导出的临时录制，已导出的 ZIP 仍保留。" />
                         </Border>
                     </StackPanel>
                 </ScrollViewer>

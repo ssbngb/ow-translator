@@ -6,6 +6,17 @@ namespace OwTranslator.Core.Tests;
 
 public sealed class SelfEchoFilterTests
 {
+    [Theory]
+    [InlineData("今", "고양이는 반드시 죽여야 해", MessageStatus.SuppressedSelfEcho)]
+    [InlineData("今", "고양이는 반드시 죽여야 돼", MessageStatus.Pending)]
+    [InlineData("다른이", "고양이는 반드시 죽여야 해", MessageStatus.Pending)]
+    public void CollapsedKoreanNameRequiresLongExactCopiedSentence(string sender, string observed, MessageStatus expected)
+    {
+        var replay = new Replay { Settings = MySettings with { DisplayName = "봄속에#123" } };
+        replay.Copy("고양이는 반드시 죽여야 해", 1000);
+        Assert.Equal(expected, replay.Append(sender, observed, 1050).Message.Status);
+    }
+
     private const string Reply = "I need healing";
     private static readonly FilterSettings MySettings = new() { EnableSelfEchoFilter = true, DisplayName = "Kim#1234" };
 

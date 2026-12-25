@@ -87,6 +87,45 @@ internal static class RowAlignment
         }
         return mapping;
 
+        bool IsKoreanDrift(int i, int j, bool sameSlot)
+        {
+            var original = canonical[i];
+            var current = visible[j];
+            if (original.Sender is not { Length: > 0 } sender || current.Sender is not { Length: > 0 } observed)
+                return false;
+            // Never steal an exact occurrence from another history entry.
+            for (int a = 0; a < n; a++)
+                if (a != i && exact[a, j]) return false;
+            if (i == n - 1 && sameSlot && original.Value.Channel == current.Value.Channel)
+            {
+                // Only discard a stray digit after a complete question, never a changed HP or ult count.
+                if (original.SameSender(current) && original.Body.Length >= 6 && original.Body.EndsWith('?') &&
+                    current.Body.Length == original.Body.Length + 1 && char.IsAsciiDigit(current.Body[^1]) &&
+                    current.Body.StartsWith(original.Body, StringComparison.Ordinal)) return true;
+                if (original.Body == current.Body && IsUnstableKoreanSender(original, current)) return true;
+            }
+            if (i == 0 || j == 0) return false;
+            var above = visible[j - 1];
+            var previous = canonical[i - 1];
+            if (!CanIgnoreHistoryColor(previous, above)) return false;
+            // Two stacked messages recover the same clipped initial together.
+            if (sameSlot && original.Body == current.Body && previous.Body == above.Body &&
+                original.Body != previous.Body && original.SameSender(previous) && current.SameSender(above) &&
+                OcrRowMatch.SameHistorySlot(previous.Value, above.Value) && sender.Length >= 3 &&
+                observed.AsSpan(1).SequenceEqual(sender)) return true;
+            if (!exact[i - 1, j - 1]) return false;
+            // The last observation may be from an expanded view. Check both the original
+            // pair's displacement and one line of scroll since the lower row was committed.
+            double offset = above.Value.PlayerRowAnchor.Top - previous.Value.PlayerRowAnchor.Top;
+            double pitch = current.Value.PlayerRowAnchor.Top - above.Value.PlayerRowAnchor.Top;
+            bool movedTogether = OcrRowMatch.SameHistorySlot(original.Value, current.Value, offset);
+            if (original.SameSender(current))
+                return (movedTogether || pitch > 0 && pitch <= current.Value.PlayerRowAnchor.Height * 2 &&
+                    OcrRowMatch.SameHistorySlot(original.Value, current.Value, -pitch)) && original.IsVariantOf(current, true);
+            return movedTogether && sender.Length == 1 && char.IsAsciiDigit(sender[0]) && observed.Length >= 2 &&
+                OcrRowMatch.HasEnoughLetters(original.Body) && OcrRowMatch.SameWithoutSpaces(original.Body, current.Body);
+        }
+
         MatchQuality ClassifyMatch(int i, int j)
         {
             var old = prior[i];
@@ -95,6 +134,19 @@ internal static class RowAlignment
             bool compatible = CompatibleColor(old, current);
             if (exact[i, j] && (compatible || m > 1)) return MatchQuality.Exact;
             bool stationary = OcrRowMatch.SameHistorySlot(old.Value, current.Value);
+            var original = canonical[i];
+            bool originalSlot = OcrRowMatch.SameHistorySlot(original.Value, current.Value);
+            // A widened box includes the channel icon and can pick up its background color.
+            // Keep a genuine known-channel change when both boxes have the same edges.
+            if (m == 1 && i == n - 1 && originalSlot && exact[i, j] &&
+                original.Value.Channel is ChatChannel.Team or ChatChannel.All &&
+                current.Value.Channel is ChatChannel.Team or ChatChannel.All &&
+                original.Value.PlayerRowAnchor.Left - current.Value.PlayerRowAnchor.Left >
+                    current.Value.PlayerRowAnchor.Height * 0.75 && OcrRowMatch.HasEnoughLetters(original.Body))
+                return MatchQuality.Exact;
+            if (original.Value.SourceLang == DetectedLanguage.Korean && original.Value.Status == current.Value.Status &&
+                CompatibleColor(original, current) && CanIgnoreHistoryColor(original, current) &&
+                IsKoreanDrift(i, j, originalSlot)) return MatchQuality.Variant;
             bool iconNoise = IsIconNoise(old, current);
             bool needsSupport = fragments[i, j] || iconNoise;
             bool anchored = stationary;
@@ -125,7 +177,9 @@ internal static class RowAlignment
                 OcrRowMatch.SameHistorySlot(old.Value, visible[^1].Value);
             bool fragment = needsSupport && corroborated ||
                 fragments[i, j] && HasFragmentGeometry(old, canonical[i], current, stationary);
-            if (!anchored && !tailScroll && !fragment) return MatchQuality.None;
+            if (!anchored && !tailScroll && !fragment &&
+                !(originalSlot && original.SameSender(current) && CompatibleColor(original, current) &&
+                  original.Value.SourceLang == DetectedLanguage.Korean)) return MatchQuality.None;
             // Exact row identity takes precedence over explaining it as another row's OCR edit.
             for (int a = 0; a < n; a++)
                 if (a != i && exact[a, j]) return MatchQuality.None;
@@ -153,6 +207,19 @@ internal static class RowAlignment
                             prior[a].IsSameBodySenderVariantOf(visible[b])) return MatchQuality.Variant;
             return MatchQuality.None;
         }
+    }
+
+    private static bool IsUnstableKoreanSender(MatchRow original, MatchRow current)
+    {
+        var a = original.Value.PlayerRowAnchor;
+        var b = current.Value.PlayerRowAnchor;
+        if (Math.Abs(a.Right - b.Right) > Math.Min(a.Height, b.Height) * 0.25) return false;
+        return original.Sender is { Length: 1 } s && LanguageDetector.IsHan(s[0]) &&
+            current.Sender!.Length >= 2 && current.Sender.All(c => LanguageDetector.IsHangul(c)) &&
+            OcrRowMatch.HasEnoughLetters(original.Body) ||
+            original.Sender is { Length: 2 } latin && latin.All(char.IsAsciiLetter) &&
+            current.Sender is { Length: 2 } korean && korean.All(c => LanguageDetector.IsHangul(c)) &&
+            original.Body.Length == 2 && original.Body[0] == original.Body[1];
     }
 
     private static bool IsNarrowInitialJitter(MatchRow canonical, MatchRow old, MatchRow current)
